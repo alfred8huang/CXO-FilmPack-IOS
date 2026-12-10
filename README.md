@@ -24,12 +24,18 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 颗�
 - **iPhone 工作台**：紧凑单行悬浮顶栏、可折叠顶部照片条、底部三胶囊悬浮模块栏与双层停靠编辑面板，支持实时 RGB 直方图、按住对比原图与双指缩放。
 - **iPad 工作台**：Lightroom 风格全画幅深色暗房画布、右侧可收起悬浮 Liquid Glass 检查器（胶片 / 后处理 / 照片）、底部胶片缩略图条、实时 RGB 直方图，以及多选批量同步与索引图（Contact Sheet）制作。
 
-<p align="center">
-  <img src="docs/images/iphone-workbench.jpg" width="320" alt="CXO FilmPack iPhone 香槟金悬浮 Liquid Glass 编辑界面" />
-  <br />
-  <sub><b>iPhone 界面</b> · 悬浮双层工作台与香槟金 Liquid Glass（RAW 实时预览）</sub>
-</p>
-<!-- 待补充 iPad 截图后可切换为双列并排展示：docs/images/ipad-workbench.jpg -->
+<table>
+  <tr>
+    <td align="center" width="30%">
+      <img src="docs/images/iphone-workbench.jpg" alt="CXO FilmPack iPhone 香槟金悬浮 Liquid Glass 编辑界面" />
+      <br /><sub><b>iPhone 界面</b> · 悬浮双层工作台与香槟金 Liquid Glass</sub>
+    </td>
+    <td align="center" width="70%">
+      <img src="docs/images/ipad-workbench.jpg" alt="CXO FilmPack iPad / Mac 香槟金悬浮 Liquid Glass 编辑界面" />
+      <br /><sub><b>iPad / Mac 界面</b> · 全画幅暗房画布、右侧悬浮检查器与底部照片条</sub>
+    </td>
+  </tr>
+</table>
 
 ## RAW 效果展示
 
