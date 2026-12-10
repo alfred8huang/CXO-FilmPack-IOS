@@ -1,20 +1,27 @@
-# --- 构建产物 ---
-build/
+# --- macOS ---
+.DS_Store
+
+# --- Gradle / Kotlin / JDK ---
 .gradle/
+.jdk17/
 .kotlin/
 .cxx/
 local.properties
 *.hprof
 
-# --- 系统垃圾 ---
-.DS_Store
+# --- Build outputs & native caches ---
+build/
+outputs/
+shared/build/
+native/build/
 
-# --- 密钥与本地签名配置：永不提交 ---
-.secrets/
-.cxo-release-signing.properties
+# --- Xcode / iOS ---
+*.log
+*.ipa
+*.xcarchive
+DerivedData/
+iOS/CXOFilmPack.xcodeproj/xcuserdata/
+**/xcuserdata/
 
-# --- 体积大、只留在本机的归档（不进版本库）---
-# releases/ 存历史 APK 与颗粒包；evidence/ 存审查日志与固定包副本。
-# 需要长期保存请另行备份，不要指望 Git。
-releases/
-evidence/
+# --- Large binary asset packs (distributed separately) ---
+*.cxograinpack

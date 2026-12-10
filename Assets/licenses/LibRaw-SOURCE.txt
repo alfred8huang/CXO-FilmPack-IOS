@@ -1,0 +1,15 @@
+LibRaw 0.22.3 (75d1532), selected license: CDDL 1.0.
+Original source: https://github.com/LibRaw/LibRaw/tree/0.22.3
+Android source distribution: https://github.com/Macchen666816/CXO-FilmPack/tree/main/app/src/main/cpp/vendor/libraw
+
+The identical Android-vendored LibRaw core is retained in native/vendor/libraw.
+It is compiled separately at -O3 into the static CxoRaw.xcframework by
+build-libraw.command; it is not compiled by the Xcode app target.
+No optional GPL demosaic packs, RawSpeed or DNG SDK integration are enabled.
+The thin iOS C adapter is native/cxo_raw.h and native/cxo_raw.cpp.
+Apple ProRAW / linear DNG continue to be decoded by Apple's Core Image.
+
+The complete corresponding LibRaw source, including LICENSE.CDDL and COPYRIGHT,
+is distributed with this source project in native/vendor/libraw. When distributing
+binaries separately, provide that source bundle or an equivalent source download
+and retain the CDDL notice. See LibRaw-LICENSE-CDDL.txt and LibRaw-COPYRIGHT.txt.
