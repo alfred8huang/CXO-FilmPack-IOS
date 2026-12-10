@@ -24,21 +24,12 @@ Designed with a **Champagne Gold floating Liquid Glass** workbench (native Liqui
 - **iPhone Workbench:** Compact single-row floating top bar, collapsible photo strip, three-capsule floating module dock with a dual-tier editor panel, live RGB histogram, press-and-hold comparison, and pinch-to-zoom.
 - **iPad Workbench:** Lightroom-style full-bleed darkroom canvas, collapsible floating right-side Liquid Glass inspector (Films / Post / Photos), bottom filmstrip, live RGB histogram, batch copy/paste/sync across photos, and contact sheet generation.
 
-> **Screenshots pending:** Add `docs/images/iphone-workbench.png` and `docs/images/ipad-workbench.png` to display the iPhone and iPad interfaces side by side here.
-<!--
-<table>
-  <tr>
-    <td align="center" width="38%">
-      <img src="docs/images/iphone-workbench.png" alt="CXO FilmPack iPhone Liquid Glass workbench" />
-      <br /><sub><b>iPhone</b> · Floating dual-tier workbench & Champagne Gold Liquid Glass</sub>
-    </td>
-    <td align="center" width="62%">
-      <img src="docs/images/ipad-workbench.png" alt="CXO FilmPack iPad Liquid Glass workbench" />
-      <br /><sub><b>iPad</b> · Full-bleed darkroom canvas, floating inspector & photo strip</sub>
-    </td>
-  </tr>
-</table>
--->
+<p align="center">
+  <img src="docs/images/iphone-workbench.jpg" width="320" alt="CXO FilmPack iPhone Champagne Gold Liquid Glass workbench" />
+  <br />
+  <sub><b>iPhone</b> · Floating dual-tier workbench & Champagne Gold Liquid Glass (RAW live preview)</sub>
+</p>
+<!-- Add docs/images/ipad-workbench.jpg to enable side-by-side iPhone & iPad showcase -->
 
 ## RAW Examples
 
