@@ -3,6 +3,8 @@
 package dev.cxo.filmpack.core
 
 import kotlinx.cinterop.ULongVar
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.plus
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
@@ -63,6 +65,19 @@ private class FileByteSource(path: String) : ByteSource {
             done += n
         }
         return out
+    }
+
+    // Apple arm64 stores ShortArray elements in the camera cache byte order.
+    override fun readShorts(offset: Long, target: ShortArray, count: Int) {
+        require(count in 0..target.size && offset >= 0 && offset <= size - count*2L)
+        target.usePinned { pinned ->
+            var done = 0L
+            while (done < count*2L) {
+                val n = pread(fd, pinned.addressOf(0).reinterpret<ByteVar>() + done, (count*2L-done).convert(), offset+done)
+                require(n > 0) { "Short RGB16 read" }
+                done += n
+            }
+        }
     }
 
     override fun close() { fclose(file) }

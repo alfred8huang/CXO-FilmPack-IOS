@@ -4,7 +4,7 @@ import ImageIO
 import Metal
 
 /// Indigo DNG 渲染：系统解码出线性画面 → 按 Adobe DNG 1.7 规范套增益图和 RGB 表 → 回到线性 sRGB
-/// 顺序：BaselineExposure → 增益图（线性 ProPhoto）→ 影调曲线 → RGBTables（ProPhoto 2.2）
+/// 顺序：BaselineExposure → 增益图（线性 ProPhoto）→ RGBTables（ProPhoto 2.2）
 enum IndigoRender {
     // 线性 sRGB(D65) ↔ 线性 ProPhoto(D50)，含 Bradford 白点转换
     private static let srgbToPP: [Float] = [0.5294, 0.3302, 0.1405,
@@ -16,34 +16,9 @@ enum IndigoRender {
 
     private static let linearSRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
 
-    /// 主入口：返回线性工作空间里、已转正方向的 CIImage
-    static func render(data: Data, profile: DNGProfile, maxSide: CGFloat?) -> CIImage? {
-        guard let base = linearDecode(data: data, baselineExposure: profile.baselineExposure, maxSide: maxSide) else { return nil }
-        return process(base, profile: profile)
-    }
-
-    // MARK: 系统解码（线性、传感器方向）
-
-    private static func linearDecode(data: Data, baselineExposure: Double?, maxSide: CGFloat?) -> CIImage? {
-        guard let raw = CIRAWFilter(imageData: data, identifierHint: nil) else { return nil }
-        raw.boostAmount = 0
-        raw.boostShadowAmount = 0
-        raw.localToneMapAmount = 0
-        raw.isGamutMappingEnabled = false
-        // 线性解码已应用这张 DNG 的 BaselineExposure，增益表以此为输入。
-        if let baselineExposure { raw.baselineExposure = Float(baselineExposure) }
-        raw.orientation = .up
-        if let m = maxSide {
-            let side = max(raw.nativeSize.width, raw.nativeSize.height)
-            if side > m { raw.scaleFactor = Float(m / side) }
-        }
-        guard let out = raw.outputImage else { return nil }
-        return out.transformed(by: CGAffineTransform(translationX: -out.extent.minX, y: -out.extent.minY))
-    }
-
     // MARK: 逐像素处理（优先 Metal Compute Shader，不可用时回退 CPU）
 
-    private static func process(_ input: CIImage, profile: DNGProfile) -> CIImage? {
+    static func process(_ input: CIImage, profile: DNGProfile) -> CIImage? {
         if let metalOut = processMetal(input, profile: profile) {
             return metalOut
         }
@@ -122,7 +97,7 @@ enum IndigoRender {
                   let tablesBuf = args["tables"] as? MTLBuffer,
                   let tableDataBuf = args["tableData"] as? MTLBuffer,
                   let maskDataBuf = args["maskData"] as? MTLBuffer,
-                  let enc = cmdBuf.makeComputeCommandEncoder() else { return }
+                  let enc = cmdBuf.makeComputeCommandEncoder() else { throw AppError.message("Indigo Metal 初始化失败") }
 
             uniforms.regionMinX = Int32(output.region.minX)
             uniforms.regionMinY = Int32(output.region.minY)
@@ -153,7 +128,7 @@ enum IndigoRender {
         guard W > 0, H > 0 else { return nil }
 
         let gm = profile.gainMap
-        let curve = profile.toneCurve ?? []
+        let curve: [Float] = [] // CXO applies the display tone curve.
         let crop = profile.cropInActiveArea
         let stepX = Double(crop.width) / Double(W), stepY = Double(crop.height) / Double(H)
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
@@ -245,7 +220,6 @@ enum IndigoRender {
         var pixels = Data(count: rowBytes * H)
         let gm = profile.gainMap
         let gmGamma = gm.map { PowLUT(gamma: $0.gamma) }
-        let curve = profile.toneCurve
         let crop = profile.cropInActiveArea
         let stepX = Double(crop.width) / Double(W), stepY = Double(crop.height) / Double(H)
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
@@ -262,7 +236,7 @@ enum IndigoRender {
         let a = srgbToPP, b = ppToSRGB
 
         pixels.withUnsafeMutableBytes { bytes in
-            CIContext(options: [.cacheIntermediates: false]).render(input, toBitmap: bytes.baseAddress!, rowBytes: rowBytes,
+            CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAf.rawValue]).render(input, toBitmap: bytes.baseAddress!, rowBytes: rowBytes,
                                            bounds: bounds, format: .RGBAf, colorSpace: linearSRGB)
             let base = bytes.bindMemory(to: Float.self).baseAddress!
             DispatchQueue.concurrentPerform(iterations: H) { y in
@@ -280,10 +254,6 @@ enum IndigoRender {
                     // 增益图（局部影调）
                     if let gm, let gl = gmGamma {
                         rgb *= gainAt(gm, gl, v: vPos, h: hPos, r: rgb.x, g: rgb.y, b: rgb.z)
-                    }
-
-                    if let c = curve {
-                        rgb = SIMD3(applyCurve(c, rgb.x), applyCurve(c, rgb.y), applyCurve(c, rgb.z))
                     }
 
                     // 每张表按自己的 gamma 查表，再在线性 ProPhoto 中混合。
@@ -345,7 +315,7 @@ enum IndigoRender {
             let clamped = SIMD3(min(max(rgb.x, 0), 1), min(max(rgb.y, 0), 1), min(max(rgb.z, 0), 1))
             let (r, g, b) = lookup(table, encoding.map(clamped.x), encoding.map(clamped.y), encoding.map(clamped.z))
             let color = SIMD3(decoding.map(r), decoding.map(g), decoding.map(b))
-            return table.extendsGamut ? color + (rgb - clamped) : color
+            return color + (rgb - clamped)
         }
 
         @inline(__always)

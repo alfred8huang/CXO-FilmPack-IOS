@@ -1,0 +1,53 @@
+lib nofilm: 0 differences vs reference
+lib portra: 0 differences vs reference
+new nofilm: 0 differences vs reference
+new portra: 0 differences vs reference
+work/test/lib-ColorModeArgentiqueFujiSuperia200E6-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakEIR-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakEIR-62-100 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakHIE-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakHIE-62-100 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakPortra400-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakPortra400-100-75 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakPortra400-62-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakTriX400-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeArgentiqueKodakTriX400-100-135 changed=0/7998000 max=0
+work/test/lib-ColorModeCineTealAndPink-100-0 changed=0/7998000 max=0
+work/test/lib-ColorModeCineTealAndPink-62-100 changed=0/7998000 max=0
+work/test/lib-null-100-0 changed=0/7998000 max=0
+work/test/new-ColorModeArgentiqueFujiSuperia200E6-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakEIR-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakEIR-62-100 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakHIE-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakHIE-62-100 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakPortra400-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakPortra400-100-75 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakPortra400-62-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakTriX400-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeArgentiqueKodakTriX400-100-135 changed=0/8004000 max=0
+work/test/new-ColorModeCineTealAndPink-100-0 changed=0/8004000 max=0
+work/test/new-ColorModeCineTealAndPink-62-100 changed=0/8004000 max=0
+work/test/new-null-100-0 changed=0/8004000 max=0
+work/test/srgb-ColorModeArgentiqueKodakEIR-100-0 changed=0/7998000 max=0
+work/test/srgb-ColorModeArgentiqueKodakEIR-62-100 changed=0/7998000 max=0
+work/test/srgb-ColorModeArgentiqueKodakHIE-100-0 changed=0/7998000 max=0
+work/test/srgb-ColorModeArgentiqueKodakHIE-62-100 changed=0/7998000 max=0
+work/test/srgb-ColorModeArgentiqueKodakPortra400-100-75 changed=0/7998000 max=0
+work/test/srgb-ColorModeArgentiqueKodakTriX400-100-135 changed=0/7998000 max=0
+work/test/srgb-ColorModeCineTealAndPink-100-0 changed=0/7998000 max=0
+work/test/srgb-ColorModeCineTealAndPink-62-100 changed=0/7998000 max=0
+work/test/srgb16-ColorModeArgentiqueKodakEIR-150-200 changed=0/1554000 max=0
+work/test/srgb16-ColorModeArgentiqueKodakHIE-150-200 changed=0/1554000 max=0
+work/test/srgb16-ColorModeArgentiqueKodakPortra400-100-75 changed=0/1554000 max=0
+work/test/srgb16-ColorModeArgentiqueKodakTriX400-100-135 changed=0/1554000 max=0
+work/test/srgb16-ColorModeCineTealAndPink-150-200 changed=0/1554000 max=0
+disabled / RAW9 / interactive bypass OK
+log max 4.7683716e-07
+tiles 6 max 9.536743e-07
+Pose(pitch_deg: -0.003767735321797322, roll_deg: 7.99810993493645, yaw_deg: -0.007559828061644481, focal_length_px: 808.9377861617924, confidence: 1.0)
+residual Pose(pitch_deg: -0.0018713846569608284, roll_deg: 0.022356346132422707, yaw_deg: 0.026931632322185053, focal_length_px: 718.6218298950494, confidence: 1.0) crop 739 493
+projective Pose(pitch_deg: 6.937255566905423, roll_deg: 3.4261406281513396, yaw_deg: -5.139720940249039, focal_length_px: 808.9377861617924, confidence: 1.0)
+residual axis 0 0.016999705226892
+residual axis 1 0.016988255333931775
+channel mean drift SIMD3<Double>(-1.8259500845884664e-08, -1.9056929482354058e-09, 4.8914271542149735e-09)
+flat scene + centered crop OK

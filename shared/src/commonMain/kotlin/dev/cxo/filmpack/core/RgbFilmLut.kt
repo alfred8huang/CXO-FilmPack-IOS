@@ -40,6 +40,12 @@ class RgbFilmLut(
         for (i in source.indices step 3) applyUnchecked(source[i], source[i + 1], source[i + 2], destination, i, scratch, strength)
     }
 
+    // Mode 1 uses rational JPEG transfer, mode 2 uses the two original Q15 curves.
+    internal fun metalTables(strength: Float): List<FloatArray> {
+        val header = floatArrayOf(strength, if (runtimeBw) 1f else 0f, 0f, if (jpegToneMode == 1) 1f else 2f)
+        return if (jpegToneMode == 1) listOf(header,grid) else listOf(header,grid,inverse,forward)
+    }
+
     private fun applyUnchecked(r: Float, g: Float, b: Float, out: FloatArray, offset: Int, scratch: FloatArray,
                                strength: Float) {
         val x = scratch
@@ -175,6 +181,14 @@ class FixedSrgbRgbFilmPipeline(
         val internal = FloatArray(source.size)
         entry.renderRgb16(balanced, internal)
         film.renderRgb(internal, destination, renderingStrength)
+    }
+
+    internal fun metalTables() = film.metalTables(renderingStrength)
+    internal fun prepareMetalEntry(source: ShortArray, work: FloatArray, width: Int) {
+        // source is job-local scratch, overwritten by the bridge on every invocation.
+        nativeWhiteBalance?.applySrgb16Carrier(source, source)
+        entry.renderRgb16ExactSampling0(source, work, width, 0)
+        for (i in work.indices) source[i] = Math.rint((work[i]*32767f).toDouble()).toInt().coerceIn(0,32767).toShort()
     }
 
     /** Exact sampling0 entry path with native four-pixel lane selection. */

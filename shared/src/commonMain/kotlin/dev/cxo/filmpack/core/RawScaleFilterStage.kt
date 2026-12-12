@@ -23,6 +23,11 @@ class RawScaleFilterStage(matrix: FloatArray, intent: Float) {
         denominator = ((a * a3) * a3) * 16777216f
     }
 
+    internal fun writeMetalHeader(dst: FloatArray) {
+        matrix.copyInto(dst, 4)
+        dst[13] = lower; dst[14] = upper; dst[15] = denominator
+    }
+
     /** Interleaved linear working RGB. Exact in-place operation is supported. */
     fun renderLinear(source: FloatArray, destination: FloatArray) {
         require(source.size % 3 == 0 && destination.size == source.size)

@@ -1,0 +1,4 @@
+[
+ {"id":"nafnet_rgb_512","channels":3,"file":"nafnet_rgb_512.mlpackage"},
+ {"id":"drunet_rgb_512","channels":4,"file":"drunet_rgb_512.mlpackage"}
+]

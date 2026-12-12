@@ -13,6 +13,12 @@
 #include <vector>
 #include <memory>
 #include <cerrno>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
 #if defined(DEBUG) && DEBUG
 #include <mach/mach.h>
 #endif
@@ -62,8 +68,25 @@ public:
         const int rows = std::max(1, int(1024 * 1024 / (size_t(w) * 6)));
         std::vector<uint16_t> band(size_t(w) * std::min(rows, h) * 3);
         const auto &sizes = imgdata.sizes;
+#if defined(__aarch64__)
+        // Only bypass the scalar LUT after verifying every camera code.
+        bool direct = sizes.flip == 0 && sizes.width == w;
+        for (int i = 0; direct && i < 65536; ++i) direct = imgdata.color.curve[i] == i;
+#endif
         for (int top = 0; top < h; top += rows) {
             const int count = std::min(rows, h - top);
+#if defined(__aarch64__)
+            if (direct) {
+                const auto *src = reinterpret_cast<const uint16_t *>(imgdata.image + size_t(top)*w);
+                int i = 0;
+                for (; i+8 <= count*w; i += 8) {
+                    const auto v = vld4q_u16(src+4*i);
+                    const uint16x8x3_t rgb = {v.val[0], v.val[1], v.val[2]};
+                    vst3q_u16(band.data()+3*i, rgb);
+                }
+                for (; i < count*w; ++i) std::copy_n(src+4*i,3,band.data()+3*i);
+            } else
+#endif
             for (int y = 0; y < count; ++y) for (int x = 0; x < w; ++x) {
                 int sy = top + y, sx = x;
                 if (sizes.flip & 4) std::swap(sy, sx);
@@ -194,22 +217,64 @@ extern "C" int cxo_raw_load_scaled(const char *path, int w, int h, int edge, uin
     try {
         Mapping cache(path, size_t(w) * h * 6, false);
         const auto *pixels = static_cast<const uint16_t *>(cache.data);
-        for (int y = 0; y < dh; ++y) {
-            const int y0 = int(int64_t(y) * h / dh), y1 = int(int64_t(y + 1) * h / dh);
-            for (int x = 0; x < dw; ++x) {
-                const int x0 = int(int64_t(x) * w / dw), x1 = int(int64_t(x + 1) * w / dw);
-                uint64_t sum[3] = {};
-                for (int sy = y0; sy < y1; ++sy) {
-                    const auto *row = pixels + (size_t(sy) * w + x0) * 3;
-                    for (int sx = x0; sx < x1; ++sx, row += 3)
-                        for (int c = 0; c < 3; ++c) sum[c] += row[c];
+        // Precompute exact integer box edges once for all stripes.
+        std::vector<int> edges(dw+1);
+        for (int x=0; x<=dw; ++x) edges[x] = int(int64_t(x)*w/dw);
+        struct Work {
+            const uint16_t *src;
+            uint16_t *dst;
+            const int *edges;
+            int w,h,dw,dh,stripes;
+        } work{pixels,out,edges.data(),w,h,dw,dh,1};
+        auto run = [](void *ctx, size_t index) {
+            const auto &job = *static_cast<Work *>(ctx);
+            const int begin = int(index*job.dh/job.stripes), end = int((index+1)*job.dh/job.stripes);
+            for (int y=begin; y<end; ++y) {
+                const int y0 = int(int64_t(y)*job.h/job.dh), y1 = int(int64_t(y+1)*job.h/job.dh);
+                for (int x=0; x<job.dw; ++x) {
+                    const int x0 = job.edges[x], x1 = job.edges[x+1];
+                    const uint64_t n = uint64_t(x1-x0)*(y1-y0);
+                    uint64_t sums[3] = {};
+#if defined(__aarch64__)
+                    // Larger boxes fall back to 64-bit accumulation to avoid overflow.
+                    if (n <= 65535 && x1-x0 >= 4) {
+                        uint32x4_t r = {}, g = {}, b = {};
+                        for (int sy=y0; sy<y1; ++sy) {
+                            const auto *row=job.src+(size_t(sy)*job.w+x0)*3;
+                            int left=x1-x0;
+                            for (; left>=8; left-=8,row+=24) {
+                                const auto v=vld3q_u16(row);
+                                r=vpadalq_u16(r,v.val[0]); g=vpadalq_u16(g,v.val[1]); b=vpadalq_u16(b,v.val[2]);
+                            }
+                            if (left>=4) {
+                                const auto v=vld3_u16(row);
+                                r=vaddw_u16(r,v.val[0]); g=vaddw_u16(g,v.val[1]); b=vaddw_u16(b,v.val[2]);
+                                left-=4; row+=12;
+                            }
+                            for (;left>0;--left,row+=3) for (int c=0;c<3;c++) sums[c]+=row[c];
+                        }
+                        sums[0]+=vaddvq_u32(r); sums[1]+=vaddvq_u32(g); sums[2]+=vaddvq_u32(b);
+                    } else
+#endif
+                    {
+                        for (int sy=y0; sy<y1; ++sy) {
+                            const auto *row=job.src+(size_t(sy)*job.w+x0)*3;
+                            for(int sx=x0;sx<x1;++sx,row+=3) for(int c=0;c<3;c++) sums[c]+=row[c];
+                        }
+                    }
+                    auto *dst=job.dst+(size_t(y)*job.dw+x)*4;
+                    for(int c=0;c<3;c++) dst[c]=uint16_t((sums[c]+n/2)/n);
+                    dst[3]=65535;
                 }
-                const uint64_t n = uint64_t(x1 - x0) * (y1 - y0);
-                auto *dst = out + (size_t(y) * dw + x) * 4;
-                for (int c = 0; c < 3; ++c) dst[c] = uint16_t((sum[c] + n / 2) / n);
-                dst[3] = 65535;
             }
-        }
+        };
+#if defined(__APPLE__)
+        if (uint64_t(w)*h >= 8000000 && dh >= 16) {
+            work.stripes = 3;
+            dispatch_apply_f(work.stripes,DISPATCH_APPLY_AUTO,&work,run);
+        } else
+#endif
+        run(&work,0);
         return 0;
     } catch (...) { return -1; }
 }

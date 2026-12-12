@@ -4,7 +4,7 @@ import SwiftUI
 /// RGB histogram + render status bar on the canvas, collapsible bottom photo strip, and slim top bar.
 struct PadLayout: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case films = "胶片", customize = "后处理", photos = "照片"
+        case films = "胶片", denoise = "降噪", customize = "后处理", photos = "照片"
         var id: String { rawValue }
     }
 
@@ -116,6 +116,7 @@ struct PadLayout: View {
                 .padding(.horizontal, 18).frame(height: 44).glass()
                 Spacer(minLength: 0)
                 GlassIconButton(systemName: showStrip ? "rectangle.bottomhalf.inset.filled" : "rectangle") { showStrip.toggle() }
+                GlassIconButton(systemName: "crop.rotate", prominent: model.look.hasPerspectiveChanges) { model.enterCompositionMode() }
                 CompareButton()
                 moreMenu
                 GlassIconButton(systemName: "sidebar.right") { showPanel.toggle() }
@@ -242,6 +243,11 @@ struct PadLayout: View {
             case .films:
                 filmInspectorHeader
                 FilmLibraryView(columns: 2)
+            case .denoise:
+                ScrollView {
+                    DenoiseSection().padding(.bottom, 12)
+                }
+                .scrollIndicators(.hidden)
             case .customize:
                 ScrollView {
                     CustomizeView().padding(.bottom, 12)

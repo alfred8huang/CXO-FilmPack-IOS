@@ -24,6 +24,9 @@ class RawRgbFilmRenderer(
         }
     }
 
+    internal fun metalTables(intensity: Int) =
+        listOf(floatArrayOf(min(intensity,100)/100f, if (runtimeBw) 1f else 0f, 0f, 0f), grid)
+
     /** Interleaved nonnegative signed Q15. Exact in-place use is supported. */
     fun renderQ15(source: ShortArray, destination: ShortArray, intensity: Int = 100) {
         require(intensity in 0..200) { "Expected rendering intensity in 0..200" }

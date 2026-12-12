@@ -5,6 +5,45 @@ private let curveTitles = ["线性", "柔和对比", "强对比", "哑光"]
 private let grainFormatTitles = ["35mm", "中画幅", "大画幅", "手动"]
 private let edgePositionTitles = ["全部", "左", "上", "右", "下"]
 
+struct PerspectiveAspectPreset: Identifiable {
+    let id: String
+    let label: String
+    let value: Double?
+
+    static let all: [PerspectiveAspectPreset] = [
+        .init(id: "orig", label: "原比例", value: nil),
+        .init(id: "3:2", label: "3:2", value: 1.5),
+        .init(id: "4:3", label: "4:3", value: 4.0 / 3.0),
+        .init(id: "1:1", label: "1:1", value: 1.0),
+        .init(id: "16:9", label: "16:9", value: 16.0 / 9.0),
+        .init(id: "2:3", label: "2:3", value: 2.0 / 3.0),
+        .init(id: "3:4", label: "3:4", value: 3.0 / 4.0),
+        .init(id: "9:16", label: "9:16", value: 9.0 / 16.0),
+    ]
+
+    static func match(_ aspect: Double?) -> String {
+        guard let aspect else { return "orig" }
+        return all.first { preset in
+            guard let v = preset.value else { return false }
+            return abs(v - aspect) < 0.005
+        }?.id ?? "orig"
+    }
+}
+
+extension PerspectiveConfig.Mode: CaseIterable, Identifiable {
+    static var allCases: [PerspectiveConfig.Mode] { [.off, .auto, .vertical, .horizontal, .full] }
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .off: "关闭"
+        case .auto: "自动"
+        case .vertical: "垂直"
+        case .horizontal: "水平"
+        case .full: "全向"
+        }
+    }
+}
+
 struct StrengthSection: View {
     @Environment(EditorModel.self) private var model
     var body: some View {
@@ -84,13 +123,253 @@ struct ColorSection: View {
     }
 }
 
-/// The single scrolling "Customize" list: Film / Development / Graphical effects.
+struct DenoiseSection: View {
+    @Environment(EditorModel.self) private var model
+    @State private var showSigmaControls = false
+
+    private var route: RawRoute { model.currentRawRoute }
+    private var canEnable: Bool { route == .cameraRaw && model.hasAnyDenoiseModel }
+
+    private func shortModelLabel(_ id: String) -> String {
+        switch id {
+        case "drunet_rgb_512": "DRUNet"
+        case "nafnet_rgb_512": "NAFNet"
+        default: id
+        }
+    }
+
+    var body: some View {
+        @Bindable var m = model
+        VStack(alignment: .leading, spacing: 10) {
+            if route == .raw9Linear {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else if route == .standard {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("仅相机 RAW 支持外挂 AI 降噪，普通照片保持原有管线")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else if !model.hasAnyDenoiseModel {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text("外挂 AI 降噪已暂停，不影响自动透视矫正与原有 CXO 胶片显影。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Single top row: Master toggle + Model capsule + Long-press compare
+                    HStack(spacing: 8) {
+                        Toggle(isOn: Binding(
+                            get: { canEnable && m.look.denoise.enabled },
+                            set: { newValue in
+                                guard canEnable else { return }
+                                if newValue && !model.isDenoiseModelAvailable(m.look.denoise.model) {
+                                    m.look.denoise.model = model.preferredDenoiseModelID
+                                }
+                                m.look.denoise.enabled = newValue
+                            }
+                        )) {
+                            Text("AI 降噪").font(.subheadline.weight(.semibold))
+                        }
+                        .fixedSize()
+
+                        Menu {
+                            ForEach(model.modelSpecs, id: \.id) { spec in
+                                let available = model.isDenoiseModelAvailable(spec.id)
+                                Button {
+                                    m.look.denoise.model = spec.id
+                                } label: {
+                                    let label = shortModelLabel(spec.id)
+                                    if m.look.denoise.model == spec.id {
+                                        Label(available ? label : "\(label)（未安装）", systemImage: "checkmark")
+                                    } else {
+                                        Text(available ? label : "\(label)（未安装）")
+                                    }
+                                }
+                                .disabled(!available)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(shortModelLabel(m.look.denoise.model))
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                        }
+
+                        Spacer(minLength: 0)
+
+                        HStack(spacing: 4) {
+                            Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                                .font(.caption)
+                            Text("长按对比")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                        .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                            model.showOriginal = $0
+                        })
+                    }
+
+                    if m.look.denoise.enabled {
+                        ParamSlider(
+                            title: "色度降噪",
+                            value: model.floatBinding(\.denoise.chroma_strength),
+                            range: 0...1,
+                            step: 0.01,
+                            defaultValue: 0.85,
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+                        ParamSlider(
+                            title: "亮度降噪",
+                            value: model.floatBinding(\.denoise.luma_strength),
+                            range: 0...1,
+                            step: 0.01,
+                            defaultValue: 0.35,
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+
+                        if m.look.denoise.model == "drunet_rgb_512" {
+                            DisclosureGroup(isExpanded: $showSigmaControls) {
+                                VStack(spacing: 6) {
+                                    Toggle("Auto ISO 噪点估计", isOn: Binding(
+                                        get: { m.look.denoise.sigma == nil },
+                                        set: { auto in m.look.denoise.sigma = auto ? nil : 0.02 }
+                                    ))
+                                    .font(.footnote)
+                                    if m.look.denoise.sigma != nil {
+                                        ParamSlider(
+                                            title: "Sigma",
+                                            value: Binding(
+                                                get: { Double(m.look.denoise.sigma ?? 0.02) },
+                                                set: { m.look.denoise.sigma = Float($0) }
+                                            ),
+                                            range: 0.005...0.5,
+                                            step: 0.005,
+                                            defaultValue: 0.02,
+                                            format: { String(format: "%.3f", $0) }
+                                        )
+                                    }
+                                }
+                                .padding(.top, 4)
+                            } label: {
+                                HStack {
+                                    Text("Sigma / Auto ISO").font(.footnote.weight(.medium))
+                                    Spacer()
+                                    Text(m.look.denoise.sigma.map { String(format: "%.3f", $0) } ?? "Auto")
+                                        .font(.caption)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .tint(.secondary)
+                        }
+
+                        Text("可双指放大画布检查暗部；导出时将执行全分辨率降噪。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+        }
+    }
+}
+
+struct CompositionEntryCard: View {
+    @Environment(EditorModel.self) private var model
+
+    private var summary: String {
+        let p = model.look.perspective
+        if p.mode == .off { return "未调整" }
+        var parts: [String] = []
+        if p.mode != .full || p.manual_pitch != 0 || p.manual_roll != 0 || p.manual_yaw != 0 {
+            parts.append("透视 \(p.mode.title) \(Int((p.strength * 100).rounded()))%")
+        }
+        if abs(p.rotation_deg) > 0.05 {
+            parts.append(String(format: "旋转 %+.1f°", p.rotation_deg))
+        }
+        if let aspect = p.aspect {
+            parts.append(String(format: "画幅 %.2f", aspect))
+        }
+        return parts.isEmpty ? "已开启" : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button { model.enterCompositionMode() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "crop.rotate")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("裁切与自动透视")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(summary)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The single scrolling "Customize" list: Film / Composition / Development / Graphical effects.
 struct CustomizeView: View {
     var body: some View {
         VStack(spacing: 12) {
             GroupHeader("胶片")
             StrengthSection()
             GrainView()
+            GroupHeader("构图与降噪")
+            CompositionEntryCard()
+            DenoiseSection()
             GroupHeader("显影")
             LightSection()
             ColorSection()
@@ -357,10 +636,19 @@ struct ExportView: View {
 
             PanelSection(title: "导出") {
                 if m.isExporting {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(m.exportProgress.isEmpty ? "正在处理全尺寸照片…" : "正在处理 \(m.exportProgress)").font(.footnote)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(m.exportStageLabel.isEmpty ? (m.exportProgress.isEmpty ? "正在处理全尺寸照片…" : "正在处理 \(m.exportProgress)") : m.exportStageLabel)
+                                .font(.footnote.weight(.medium))
+                                .monospacedDigit()
+                        }
+                        if let fraction = m.exportStageFraction {
+                            ProgressView(value: fraction, total: 1.0)
+                                .tint(Color.accentColor)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     GlassTextButton(title: m.exportedURLs.isEmpty ? "渲染并导出" : "重新渲染", systemName: "wand.and.stars", prominent: true) {
                         Task {
@@ -542,18 +830,34 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    LabeledContent("ProRAW", value: "苹果 Core Image RAW（16-bit）")
-                    LabeledContent("Indigo DNG", value: "DNG 1.7 Metal（增益图 / RGB 表）")
-                    Picker("相机 RAW", selection: $m.cameraRawPipeline) {
-                        Text("原版管线（默认）").tag("original")
-                        Text("苹果 RAW").tag("apple")
-                    }
+                    LabeledContent("相机 RAW", value: "LibRaw · 机身标定")
+                    LabeledContent("ProRAW", value: "Core Image · 线性浮点")
+                    LabeledContent("Indigo DNG", value: "Core Image + Adobe 增益图与色彩表")
                 } header: { Text("RAW 处理管线") } footer: {
-                    Text("Indigo DNG 自动走 Adobe DNG 1.7 增益图与 RGB 表渲染；Apple ProRAW 走 16-bit Core Image RAW，所有调色均在胶片前以 16-bit 执行。")
+                    Text("手机 DNG 优先使用系统支持的最高 RAW 解码版本。相机 RAW 需要对应机身标定。")
+                }
+                Section {
+                    if model.modelSpecs.isEmpty {
+                        Text(model.modelInventoryError ?? "未检测到模型清单")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.modelSpecs, id: \.id) { spec in
+                            let installed = model.isDenoiseModelAvailable(spec.id)
+                            LabeledContent(model.denoiseModelDisplayName(spec.id)) {
+                                Text(installed ? "已内置" : "未安装")
+                                    .foregroundStyle(installed ? Color.green : Color.secondary)
+                            }
+                        }
+                    }
+                } header: { Text("AI 降噪模型") } footer: {
+                    Text("仅标准相机 RAW 启用外挂 AI 降噪；RAW 9（ProRAW / Indigo）保持端侧直通旁路。")
                 }
                 Section("关于") {
+                    #if canImport(CxoRaw)
                     Text("LibRaw 0.22.3 · CDDL 1.0。相机 RAW 解码组件，许可与版权声明随应用提供。")
                         .font(.footnote)
+                    #endif
                     Text("本应用基于 Macchen666816 的 CXO FilmPack（非商用、源码可见授权），已获作者同意。iOS 版为移植与重写界面，保留原授权与修改说明。")
                         .font(.footnote)
                     Text("胶片边框与索引图的片基、齿孔和边字比例参照 film-index-generator（MIT 许可，Copyright (c) 2026 Judian99，ohsobrkn 的 fork），以 Core Graphics 重新实现。")

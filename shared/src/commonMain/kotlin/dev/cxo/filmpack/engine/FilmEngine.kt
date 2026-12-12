@@ -27,13 +27,77 @@ class PostEditingRenderer(assets: AssetProvider, loadTexture: (String) -> Textur
  */
 class RenderJob internal constructor(
     val width: Int, val height: Int,
-    private val apply: (ShortArray, FloatArray, Int, Int) -> Unit,
+    private val apply: ((ShortArray, FloatArray, Int, Int) -> Unit)?,
     private val grain: PhotoGrainLayer?,
     private val outputCmm: FixedWideGamutToSrgb,
     private val post: PostEditingRenderer?,
     private val bypassCmm: Boolean = false,
     private val entry: FixedSrgbEntryLut? = null,
+    private val staticRgb: FixedSrgbRgbFilmPipeline? = null,
+    private val staticDevelopment: PostProcessTransform? = null,
+    internal val metal: RawMetalStage? = null,
+    private val applyLinear: ((FloatArray, FloatArray) -> Unit)? = null,
 ) {
+    // Only the serial iOS queue uses these buffers. Edge textures require CPU sRGB compositing.
+    internal val supportsMetalOutput get() = !bypassCmm && post == null && (grain == null || grain.sourceExifOrientation == 1)
+    internal val metalGrain get() = grain?.kernel
+    internal val displayInput get() = metal == null
+    internal fun rgbTables(): List<FloatArray>? {
+        if (!supportsMetalOutput) return null
+        return staticRgb?.metalTables() ?: metal?.rgb?.metalTables(metal.intensity)
+    }
+    private var raw16 = ShortArray(0)
+    private var rawFloat = FloatArray(0)
+    private var working = FloatArray(0)
+
+    internal fun input16(n: Int): ShortArray {
+        if (raw16.size != n) raw16 = ShortArray(n)
+        return raw16
+    }
+    internal fun inputFloat(n: Int): FloatArray {
+        if (rawFloat.size != n) rawFloat = FloatArray(n)
+        return rawFloat
+    }
+    internal fun filmParameters(): FloatArray? {
+        if (!supportsMetalOutput) return null
+        return metal?.renderer?.metalParameters(metal.intensity)
+    }
+
+    // Return only camera-normalized linear Q15. The caller copies it synchronously to Metal.
+    internal fun filmInput(linear: Boolean, rows: Int): ShortArray {
+        require(supportsMetalOutput)
+        val n = width * rows * 3
+        if (working.size != n) working = FloatArray(n)
+        if (staticRgb != null) {
+            require(!linear && raw16.size == n)
+            staticDevelopment?.applyRgb16InPlace(raw16)
+            staticRgb.prepareMetalEntry(raw16, working, width)
+            return raw16
+        }
+        val stage = requireNotNull(metal)
+        require(stage.renderer != null || stage.rgb != null)
+        stage.capture = true
+        return try {
+            if (linear) requireNotNull(applyLinear)(rawFloat, working)
+            else requireNotNull(apply)(raw16, working, width, 0)
+            requireNotNull(stage.pixels).also { require(it.size == n) }
+        } finally {
+            stage.capture = false
+            stage.pixels = null
+        }
+    }
+
+    internal fun wideBand(linear: Boolean, top: Int, rows: Int): FloatArray {
+        require(supportsMetalOutput && rows > 0 && top in 0..height-rows)
+        val n = width * rows * 3
+        if (working.size != n) working = FloatArray(n)
+        if (linear) requireNotNull(applyLinear)(rawFloat, working)
+        else requireNotNull(apply)(raw16, working, width, 0)
+        // GPU output stage applies the grain exactly once, immediately before ICC.
+        require(working.all { it in 0f..1f }) { "Invalid wide gamut RGB" }
+        return working
+    }
+
     /** [argb]: straight-alpha ARGB for rows [top, top+rows). Returns opaque ARGB for the same rows. */
     fun renderBand(argb: IntArray, top: Int, rows: Int): IntArray {
         require(rows > 0 && top >= 0 && top + rows <= height && argb.size >= width * rows)
@@ -57,10 +121,21 @@ class RenderJob internal constructor(
         return finish(rgb16, null, top, rows)
     }
 
+    fun renderBandRgbFloat(rgb: FloatArray, top: Int, rows: Int): IntArray {
+        require(rows > 0 && top >= 0 && top + rows <= height && rgb.size == width * rows * 3)
+        val output = FloatArray(rgb.size)
+        requireNotNull(applyLinear)(rgb, output)
+        return finishOutput(output, null, top, rows)
+    }
+
     private fun finish(input: ShortArray, alphas: IntArray?, top: Int, rows: Int): IntArray {
+        val output = FloatArray(width * rows * 3)
+        requireNotNull(apply)(input, output, width, 0)
+        return finishOutput(output, alphas, top, rows)
+    }
+
+    private fun finishOutput(output: FloatArray, alphas: IntArray?, top: Int, rows: Int): IntArray {
         val count = width * rows
-        val output = FloatArray(count * 3)
-        apply(input, output, width, 0)
         if (!bypassCmm) {
             grain?.renderSourceLayout(output, output, width, 0, top)
             outputCmm.render(output, output)
@@ -108,6 +183,7 @@ class FilmEngine(private val assets: AssetProvider, grainPackPath: String? = nul
     private val grainLoader: PhotoGrainLoader? = grainResources?.let { PhotoGrainLoader.fromResources(it) }
     private val edgeChoices by lazy { EdgeDefects.catalog(assets) }
 
+    private var cachedRgbPipeline: FixedSrgbRgbFilmPipeline? = null
     private var cachedId: String? = null
     private var cachedLut: Any? = null
     private var cachedIntensity = -1
@@ -136,15 +212,17 @@ class FilmEngine(private val assets: AssetProvider, grainPackPath: String? = nul
         }
         val t = intensity.toFloat() / 100f
         val gains = NativeWhiteBalanceRgb.fromGains((1f - t) + t * film.baseRed, (1f - t) + t * film.baseGreen, (1f - t) + t * film.baseBlue)
+        cachedRgbPipeline = null
         val render: (ShortArray, FloatArray, Int, Int) -> Unit = when (lut) {
             is RgbFilmLut -> {
                 val pipeline = FixedSrgbRgbFilmPipeline(entry, lut, gains, minOf(t, 1f))
+                cachedRgbPipeline = pipeline
                 val function: (ShortArray, FloatArray, Int, Int) -> Unit =
                     { src, dst, width, x -> pipeline.renderRgb16ExactSampling0(src, dst, width, x) }
                 function
             }
             is HsvFilmLut -> {
-                val pipeline = FixedSrgbRgbFilmPipeline(entry, lut, gains, minOf(t, 1f))
+                val pipeline = FixedSrgbFilmPipeline(entry, lut, gains, minOf(t, 1f))
                 val function: (ShortArray, FloatArray, Int, Int) -> Unit =
                     { src, dst, width, x -> pipeline.renderRgb16ExactSampling0(src, dst, width, x) }
                 function
@@ -189,18 +267,50 @@ class FilmEngine(private val assets: AssetProvider, grainPackPath: String? = nul
         val postRenderer = if (post.edge.id.isEmpty() || post.edge.intensity == 0) null
             else PostEditingRenderer(assets, loadTexture, post, width, height, 1)
         val bypassCmm = intensity == 0
-        return RenderJob(width, height, developedRgbTransform(film, intensity, post.development), layer, outputCmm,
-            postRenderer, bypassCmm, if (bypassCmm && layer != null) entry else null)
+        val apply = developedRgbTransform(film, intensity, post.development)
+        val rgb = if (film.model == "rgb" && !bypassCmm) cachedRgbPipeline else null
+        return RenderJob(width, height, apply, layer, outputCmm,
+            postRenderer, bypassCmm, if (bypassCmm && layer != null) entry else null,
+            staticRgb = rgb, staticDevelopment = if (rgb != null && !post.development.isIdentity)
+                PostProcessTransform.cached(post.development) else null)
     }
 
     fun prepareRaw(source: RawSource, width: Int, height: Int, film: FilmChoice?, intensity: Int,
                    grain: GrainSettings, post: PostEditingSettings, loadTexture: (String) -> Texture): RenderJob {
         require(width > 0 && height > 0)
-        val apply = raw.transform(source, film, intensity, post.development)
+        val stage = RawMetalStage()
+        val apply = raw.transform(source, film, intensity, post.development, metal = stage)
         val layer = film?.let { grainLayer(grain, it, width, height) }
         val postRenderer = if (post.edge.id.isEmpty() || post.edge.intensity == 0) null
             else PostEditingRenderer(assets, loadTexture, post, width, height, 1)
-        return RenderJob(width, height, apply, layer, outputCmm, postRenderer)
+        return RenderJob(width, height, apply, layer, outputCmm, postRenderer, metal = stage)
+    }
+
+    fun prepareLinearRaw(
+        sourceId: String, width: Int, height: Int,
+        temperatureKelvin: Float, exposureBiasEv: Float, matrix: FloatArray?,
+        decoderRecoveryEv: Float, sampleRgb: FloatArray?,
+        film: FilmChoice?, intensity: Int, grain: GrainSettings,
+        post: PostEditingSettings, loadTexture: (String) -> Texture,
+    ): RenderJob {
+        require(width > 0 && height > 0)
+        val stage = RawMetalStage()
+        val apply = raw.transformLinear(
+            metal = stage,
+            sourceId = sourceId,
+            temperatureKelvin = temperatureKelvin,
+            exposureBiasEv = exposureBiasEv,
+            matrixOverride = matrix,
+            decoderRecoveryEv = decoderRecoveryEv,
+            sampleRgb = sampleRgb,
+            film = film,
+            intensity = intensity,
+            development = post.development,
+        )
+        val layer = film?.let { grainLayer(grain, it, width, height) }
+        val postRenderer = if (post.edge.id.isEmpty() || post.edge.intensity == 0) null
+            else PostEditingRenderer(assets, loadTexture, post, width, height, 1)
+        return RenderJob(width, height, null, layer, outputCmm, postRenderer, metal = stage, applyLinear = apply)
     }
 
     /** Convenience: render a whole image serially in bounded row batches. */

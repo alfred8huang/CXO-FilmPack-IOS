@@ -53,11 +53,21 @@ class RawSensorToWorking(matrix: FloatArray, exposureEv: Float, highlightControl
     fun renderQ15(source: ShortArray, destination: ShortArray) {
         require(source.size % 3 == 0 && destination.size == source.size)
         require(source.all { it >= 0 }) { "Expected camera-linear Q15, not unsigned RGB16" }
+        render(destination) { source[it].toFloat() * (1f / 32767f) }
+    }
+
+    /** Float camera-linear input, with quantization only at the native film-grid interface. */
+    fun renderLinear(source: FloatArray, destination: ShortArray) {
+        require(source.size % 3 == 0 && destination.size == source.size)
+        render(destination) { source[it] }
+    }
+
+    private inline fun render(destination: ShortArray, channel: (Int) -> Float) {
         var i = 0
-        while (i < source.size) {
-            val r = source[i].toFloat() * (1f / 32767f)
-            val g = source[i + 1].toFloat() * (1f / 32767f)
-            val b = source[i + 2].toFloat() * (1f / 32767f)
+        while (i < destination.size) {
+            val r = channel(i)
+            val g = channel(i + 1)
+            val b = channel(i + 2)
             val first = min(r, min(g, b))
             val last = max(r, max(g, b))
             val eFirst = exposure(first)

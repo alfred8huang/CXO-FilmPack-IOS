@@ -178,7 +178,7 @@ static inline float3 applyTable(IndigoTableMeta m, device const float* data, flo
     float3 color = float3(applyGammaDecode(out.x, m.gammaType),
                           applyGammaDecode(out.y, m.gammaType),
                           applyGammaDecode(out.z, m.gammaType));
-    return m.extendsGamut != 0 ? color + (rgb - clamped) : color;
+    return color + (rgb - clamped); // Preserve out-of-table headroom for CXO.
 }
 
 kernel void indigoProcess(

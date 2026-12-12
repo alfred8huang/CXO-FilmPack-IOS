@@ -27,6 +27,12 @@ enum RenderStatus: Equatable {
     case error(String)
 }
 
+enum RawRoute: Equatable {
+    case cameraRaw   // standard camera RAW (LibRaw): denoise + perspective supported
+    case raw9Linear  // ProRAW / Indigo (Apple linear RAW): denoise bypassed, perspective supported
+    case standard    // JPEG/HEIC/PNG: ordinary renderer
+}
+
 /// One open photograph with its own film and look.
 struct Photo: Identifiable {
     let id = UUID()
@@ -37,8 +43,15 @@ struct Photo: Identifiable {
     var look = Look()
     var filmID: String
     var stripImage: UIImage?         // small render with this photo's look
+    var analyzedPose: Pose?          // latest perspective pose estimated by backend
     var sheetVertical = false        // contact sheet: stay upright (centre-cropped) instead of turning into the window
     var sheetCrop = SheetCrop()      // contact sheet: the user's framing
+
+    var rawRoute: RawRoute {
+        if thumb.linearRaw != nil { return .raw9Linear }
+        if thumb.cameraRaw != nil { return .cameraRaw }
+        return .standard
+    }
 }
 
 @MainActor @Observable
@@ -80,23 +93,26 @@ final class EditorModel {
 
     var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
     var exportOptions = ExportOptions()
-    var cameraRawPipeline = UserDefaults.standard.string(forKey: "cameraRawPipeline") ?? "original" {
-        didSet {
-            guard cameraRawPipeline != oldValue else { return }
-            UserDefaults.standard.set(cameraRawPipeline, forKey: "cameraRawPipeline")
-            thumbs.removeAll()
-            queue.cancel(keyPrefix: "strip-")
-            for i in photos.indices { photos[i].stripImage = nil }
-            if let id = currentID { selectPhoto(id) }
-            for photo in photos { refreshStrip(photo.id) }
-        }
-    }
+    let cameraRawPipeline = RawPipeline.original.rawValue
 
     var isExporting = false
     var exportProgress = ""
+    var exportStageLabel = ""
+    var exportStageFraction: Double? = nil
     var exportedURLs: [URL] = []
     var exportStatus: ExportStatus?
     var clipboard: SettingsClipboard?
+
+    // AI denoise model inventory & perspective analysis state
+    let modelsDirectory = Bundle.main.bundleURL.appendingPathComponent("Assets")
+    var modelSpecs: [ModelSpec] = []
+    var modelInventory: [String: Bool] = [:]
+    var modelInventoryError: String? = nil
+    var currentPose: Pose? = nil
+
+    // Full-screen composition mode (crop + auto perspective)
+    var isCompositionMode = false
+    @ObservationIgnored private var compositionSnapshot: PerspectiveConfig? = nil
 
     // Multi-select (batch apply settings / batch export)
     var selection: Set<UUID> = []
@@ -112,6 +128,8 @@ final class EditorModel {
     @ObservationIgnored private var thumbs: [String: UIImage] = [:]
 
     init() {
+        reloadModelInventory()
+        look.denoise.model = preferredDenoiseModelID
         do {
             let rt = try FilmRuntime()
             runtime = rt
@@ -119,6 +137,131 @@ final class EditorModel {
         } catch {
             startupError = error.localizedDescription
         }
+    }
+
+    func reloadModelInventory() {
+        do {
+            modelSpecs = try ModelSpec.manifest()
+            modelInventory = try ModelSpec.inventory(modelsDirectory)
+            modelInventoryError = nil
+        } catch {
+            modelSpecs = []
+            modelInventory = [:]
+            modelInventoryError = describeError(error)
+        }
+    }
+
+    var preferredDenoiseModelID: String {
+        if modelInventory["drunet_rgb_512"] == true { return "drunet_rgb_512" }
+        if let first = modelSpecs.first(where: { modelInventory[$0.id] == true }) { return first.id }
+        return modelSpecs.first?.id ?? "drunet_rgb_512"
+    }
+
+    var hasAnyDenoiseModel: Bool {
+        modelInventory.values.contains(true)
+    }
+
+    func isDenoiseModelAvailable(_ id: String) -> Bool {
+        modelInventory[id] == true
+    }
+
+    func denoiseModelDisplayName(_ id: String) -> String {
+        switch id {
+        case "drunet_rgb_512": "DRUNet RGB 512"
+        case "nafnet_rgb_512": "NAFNet RGB 512"
+        default: id
+        }
+    }
+
+    func describeError(_ error: Error) -> String {
+        if let hookError = error as? HookError {
+            switch hookError {
+            case .missing(let id): return "缺少降噪模型：\(id)"
+            case .shape: return "模型输出格式不兼容或包含无效数值"
+            case .unsafeWarp: return "透视矫正角度过大或投影不稳定，请调小角度或强度"
+            case .invalid: return "参数或图像缓冲区无效"
+            case .storage: return "显存或临时文件映射失败"
+            case .cancelled: return "已取消"
+            }
+        }
+        return error.localizedDescription
+    }
+
+    private func stageDisplayName(_ stage: String) -> String {
+        switch stage {
+        case "capture": "读取 RAW"
+        case "denoise": "AI 降噪"
+        case "film": "胶片显影"
+        case "analysis": "透视分析"
+        case "output": "几何渲染与输出"
+        default: stage
+        }
+    }
+
+    private func recordAnalyzedPose(_ pose: Pose, for photoID: UUID) {
+        if let i = photos.firstIndex(where: { $0.id == photoID }) {
+            photos[i].analyzedPose = pose
+        }
+        if currentID == photoID {
+            currentPose = pose
+        }
+    }
+
+    func lockCurrentPoseToManual() {
+        guard let pose = currentPose else { return }
+        look.perspective.manual_pitch = min(45, max(-45, pose.pitch_deg))
+        look.perspective.manual_roll = min(45, max(-45, pose.roll_deg))
+        look.perspective.manual_yaw = min(45, max(-45, pose.yaw_deg))
+        message = "已锁定当前透视角度，导出时将保持一致"
+    }
+
+    func clearManualPerspectiveAngles() {
+        look.perspective.manual_pitch = nil
+        look.perspective.manual_roll = nil
+        look.perspective.manual_yaw = nil
+    }
+
+    func enterCompositionMode() {
+        guard currentPhoto != nil else { return }
+        compositionSnapshot = look.perspective
+        isCompositionMode = true
+    }
+
+    func cancelCompositionMode() {
+        if let snapshot = compositionSnapshot {
+            look.perspective = snapshot
+        }
+        compositionSnapshot = nil
+        isCompositionMode = false
+    }
+
+    func commitCompositionMode() {
+        compositionSnapshot = nil
+        isCompositionMode = false
+    }
+
+    func resetComposition() {
+        look.resetPerspective()
+        currentPose = nil
+    }
+
+    private func makePhotoOptions(
+        look: Look,
+        route: RawRoute,
+        photoID: UUID,
+        onProgress: ((String, Double) -> Void)? = nil
+    ) -> PhotoOptions {
+        var o = PhotoOptions()
+        o.denoise = (route == .cameraRaw) ? look.denoise : DenoiseConfig()
+        o.perspective = look.perspective
+        o.models = modelsDirectory
+        o.progress = onProgress
+        o.analyzed = { [weak self] pose in
+            Task { @MainActor [weak self] in
+                self?.recordAnalyzedPose(pose, for: photoID)
+            }
+        }
+        return o
     }
 
     /// Toasts clear themselves: confirmations quickly, errors a bit later.
@@ -138,6 +281,7 @@ final class EditorModel {
 
     var currentIndex: Int? { photos.firstIndex { $0.id == currentID } }
     var currentPhoto: Photo? { currentIndex.map { photos[$0] } }
+    var currentRawRoute: RawRoute { currentPhoto?.rawRoute ?? .standard }
     var source: SourceImage? { currentIndex.map { photos[$0].source } }
     private var thumbBuffer: PixelBuffer? { currentIndex.map { photos[$0].thumb } }
 
@@ -184,7 +328,7 @@ final class EditorModel {
     /// Files are already on disk (temporary copies); decoding the full image waits until a photo is selected.
     func importPhotos(_ items: [(url: URL, name: String)]) {
         guard let runtime, let defaultFilm = runtime.films.first?.id else { return }
-        let originalRaw = cameraRawPipeline == "original"
+        let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         Task {
             defer { importProgress = nil }
             var added: [Photo] = []
@@ -193,7 +337,7 @@ final class EditorModel {
                 do {
                     let source = try await Task.detached(priority: .userInitiated) { try SourceImage(url: item.url) }.value
                     let decoded = await queue.run(priority: .strip, runtime: runtime, film: nil, look: Look(),
-                                                  input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, originalRaw: originalRaw) },
+                                                  input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline) },
                                                   finish: { $0 })
                     let thumb: PixelBuffer
                     switch decoded {
@@ -201,7 +345,9 @@ final class EditorModel {
                     case .success(nil): continue
                     case .failure(let error): throw error
                     }
-                    let photo = Photo(source: source, name: item.name, thumb: thumb, originalThumb: thumb.uiImage(), filmID: defaultFilm)
+                    var initialLook = Look()
+                    initialLook.denoise.model = preferredDenoiseModelID
+                    let photo = Photo(source: source, name: item.name, thumb: thumb, originalThumb: thumb.uiImage(), look: initialLook, filmID: defaultFilm)
                     added.append(photo)
                 } catch {
                     message = "\(item.name)：\(error.localizedDescription)"
@@ -219,11 +365,13 @@ final class EditorModel {
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
         renderStatusTask?.cancel()
         queue.cancel(keyPrefix: "preview")
+        queue.cancel(keyPrefix: "photo-preview")
         isRendering = true
         renderStatus = .rendering
         isSwitching = true
         currentID = id
         look = photo.look
+        currentPose = photo.analyzedPose
         selectedFilm = runtime.films.first { $0.id == photo.filmID } ?? runtime.films.first
         isSwitching = false
         previewBuffer = nil
@@ -232,13 +380,13 @@ final class EditorModel {
         photoToken += 1
         let selectionToken = photoToken
         message = nil
-        let originalRaw = cameraRawPipeline == "original"
+        let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         Task {
             do {
                 var decoded: PixelBuffer?
                 let r = await queue.run(priority: .preview, key: "preview-original", runtime: runtime, film: nil, look: Look(),
                                         input: {
-                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, originalRaw: originalRaw)
+                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline)
                                             decoded = buffer
                                             return buffer
                                         }, finish: { ($0.uiImage(), decoded!) })
@@ -272,8 +420,9 @@ final class EditorModel {
         guard wasCurrent else { return }
         renderTask?.cancel()
         queue.cancel(keyPrefix: "preview")
+        queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
-            currentID = nil; previewBuffer = nil; original = nil; result = nil; isRendering = false; renderStatus = .idle
+            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; isRendering = false; renderStatus = .idle
         } else {
             selectPhoto(photos[min(i, photos.count - 1)].id)
         }
@@ -403,10 +552,11 @@ final class EditorModel {
               let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return }
         let source = photos[i].source, look = photos[i].look
         let pipeline = cameraRawPipeline
+        let rawMode = RawPipeline(rawValue: pipeline) ?? .original
         Task { [weak self] in
             guard let self else { return }
             let r = await self.queue.run(priority: .strip, key: "strip-\(id)", runtime: runtime, film: film, look: look,
-                                         input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, originalRaw: pipeline == "original") }, finish: { $0.uiImage() })
+                                         input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
             if case .success(let image?) = r, let j = self.photos.firstIndex(where: { $0.id == id }),
                self.photos[j].look == look, self.photos[j].filmID == film.id, self.cameraRawPipeline == pipeline {
                 self.photos[j].stripImage = image
@@ -430,10 +580,11 @@ final class EditorModel {
     func thumbnail(for film: FilmEntry) async -> UIImage? {
         guard let runtime, let source, let id = currentID else { return nil }
         let pipeline = cameraRawPipeline
+        let rawMode = RawPipeline(rawValue: pipeline) ?? .original
         let key = "\(id)-\(film.id)-\(pipeline)"
         if let cached = thumbs[key] { return cached }
         let r = await queue.run(priority: .thumbnail, runtime: runtime, film: film, look: Look(),
-                                input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, originalRaw: pipeline == "original") }, finish: { $0.uiImage() })
+                                input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
         guard case .success(let image?) = r else { return nil }
         guard photos.contains(where: { $0.id == id }), cameraRawPipeline == pipeline else { return nil }
         thumbs[key] = image
@@ -443,8 +594,15 @@ final class EditorModel {
     // MARK: Preview
 
     func scheduleRender() {
-        guard let runtime, let film = selectedFilm, let buffer = previewBuffer, let photoID = currentID else { return }
+        guard let runtime, let film = selectedFilm, let photo = currentPhoto, let photoID = currentID else { return }
         let look = self.look
+        let route = photo.rawRoute
+        let perspectiveActive = route != .standard && look.perspective.mode != .off && look.perspective.strength != 0
+        let denoiseActive = route == .cameraRaw && look.denoise.enabled
+        let usePhotoPreview = perspectiveActive || denoiseActive
+        if !perspectiveActive { currentPose = nil }
+        guard usePhotoPreview || previewBuffer != nil else { return }
+        let buffer = previewBuffer
         renderTask?.cancel()                     // supersedes a queued or running preview (latest wins)
         renderStatusTask?.cancel()
         isRendering = true
@@ -454,32 +612,80 @@ final class EditorModel {
             try? await Task.sleep(nanoseconds: 40_000_000)   // coalesce slider drags
             if Task.isCancelled { return }
             guard let self else { return }
-            let r = await self.queue.run(priority: .preview, key: "preview", runtime: runtime, film: film, look: look,
-                                         input: { buffer },
-                                         finish: { (full: PixelBuffer) -> (UIImage?, UIImage?) in
-                                             (full.uiImage(), full.downscaled(maxEdge: 360)?.uiImage())
-                                         })
-            guard !Task.isCancelled, self.currentID == photoID else { return }
-            switch r {
-            case .success(let pair?):
-                self.result = pair.0
-                self.renderVersion += 1
-                self.message = nil
-                if let i = self.currentIndex { self.photos[i].stripImage = pair.1 }
-                self.isRendering = false
-                self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
-            case .success(nil):
-                self.isRendering = false
-                self.renderStatus = .idle
-            case .failure(let error):
-                self.message = error.localizedDescription
-                self.isRendering = false
-                self.setRenderError(error.localizedDescription)
+            if usePhotoPreview {
+                let o = self.makePhotoOptions(look: look, route: route, photoID: photoID)
+                let r = await self.queue.photo(
+                    source: photo.source,
+                    runtime: runtime,
+                    film: film,
+                    look: look,
+                    options: o,
+                    previewEdge: 1024,
+                    key: "photo-preview-\(photoID)"
+                )
+                guard !Task.isCancelled, self.currentID == photoID else { return }
+                switch r {
+                case .success(let rendered?):
+                    let pair: (UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
+                        (rendered.uiImage(), rendered.downscaled(maxEdge: 360)?.uiImage())
+                    }.value
+                    guard !Task.isCancelled, self.currentID == photoID else { return }
+                    self.result = pair.0
+                    self.renderVersion += 1
+                    self.message = nil
+                    if let i = self.currentIndex { self.photos[i].stripImage = pair.1 }
+                    self.isRendering = false
+                    self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
+                case .success(nil):
+                    self.isRendering = false
+                    self.renderStatus = .idle
+                case .failure(HookError.cancelled):
+                    self.isRendering = false
+                    self.renderStatus = .idle
+                case .failure(let error):
+                    let text = self.describeError(error)
+                    self.message = text
+                    self.isRendering = false
+                    self.setRenderError(text)
+                }
+            } else if let buffer {
+                let r = await self.queue.run(priority: .preview, key: "preview", runtime: runtime, film: film, look: look,
+                                             input: { buffer },
+                                             finish: { (full: PixelBuffer) -> (UIImage?, UIImage?) in
+                                                 (full.uiImage(), full.downscaled(maxEdge: 360)?.uiImage())
+                                             })
+                guard !Task.isCancelled, self.currentID == photoID else { return }
+                switch r {
+                case .success(let pair?):
+                    self.result = pair.0
+                    self.renderVersion += 1
+                    self.message = nil
+                    if let i = self.currentIndex { self.photos[i].stripImage = pair.1 }
+                    self.isRendering = false
+                    self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
+                case .success(nil):
+                    self.isRendering = false
+                    self.renderStatus = .idle
+                case .failure(let error):
+                    let text = self.describeError(error)
+                    self.message = text
+                    self.isRendering = false
+                    self.setRenderError(text)
+                }
             }
         }
     }
 
     // MARK: Export
+
+    private func updateExportStage(index: Int, total: Int, stage: String, fraction: Double) {
+        let prefix = total > 1 ? "\(index + 1) / \(total) · " : ""
+        let clamped = min(1, max(0, fraction))
+        let pct = Int((clamped * 100).rounded())
+        exportStageLabel = "\(prefix)\(stageDisplayName(stage)) \(pct)%"
+        exportStageFraction = clamped
+        exportProgress = exportStageLabel
+    }
 
     func export(scope: ExportScope) async {
         guard let runtime, !isExporting else { return }
@@ -491,44 +697,109 @@ final class EditorModel {
         }
         guard !targets.isEmpty else { return }
         isExporting = true
-        defer { isExporting = false }
+        defer {
+            isExporting = false
+            exportStageLabel = ""
+            exportStageFraction = nil
+        }
         message = nil
         exportStatus = nil
         exportedURLs = []
         exportProgress = ""
+        exportStageLabel = ""
+        exportStageFraction = nil
         var failures = 0
         var lastError = ""
         let options = exportOptions
-        let originalRaw = cameraRawPipeline == "original"
+        let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         var urls: [URL] = []
         for (n, photo) in targets.enumerated() {
             guard !Task.isCancelled else { return }
             guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
-            if targets.count > 1 { exportProgress = "\(n + 1) / \(targets.count)" }
+            let prefix = targets.count > 1 ? "\(n + 1) / \(targets.count) · " : ""
+            exportProgress = targets.count > 1 ? "\(n + 1) / \(targets.count)" : "正在准备全分辨率渲染…"
+            exportStageLabel = "\(prefix)正在准备…"
+            exportStageFraction = nil
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
             let edge = options.maxEdge > 0 ? min(options.maxEdge, longest) : Int.max
             let base = (photo.name + "-" + film.name)
                 .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: " ", with: "_")
             let stamp = UUID().uuidString
-            // Decode, render and encode all happen on the single render worker, one photo at a time.
-            let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
-                                    input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, originalRaw: originalRaw) },
-                                    finish: { (rendered: PixelBuffer) -> URL in
-                let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
-                let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
-                let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
-                try data.write(to: url, options: .atomic)
-                return url
-            })
-            switch r {
-            case .success(let url?): urls.append(url)
-            case .success(nil): break
-            case .failure(let error):
-                failures += 1
-                lastError = error.localizedDescription
-                message = lastError
+            let route = photo.rawRoute
+            let usePhotoPipeline = route != .standard && (
+                (route == .cameraRaw && photo.look.denoise.enabled) ||
+                (photo.look.perspective.mode != .off && photo.look.perspective.strength != 0)
+            )
+            if usePhotoPipeline {
+                let photoOptions = makePhotoOptions(look: photo.look, route: route, photoID: photo.id) { [weak self] stage, fraction in
+                    Task { @MainActor [weak self] in
+                        self?.updateExportStage(index: n, total: targets.count, stage: stage, fraction: fraction)
+                    }
+                }
+                let r = await queue.photo(
+                    source: source,
+                    runtime: runtime,
+                    film: film,
+                    look: photo.look,
+                    options: photoOptions,
+                    previewEdge: nil,
+                    key: nil
+                )
+                switch r {
+                case .success(let rendered?):
+                    exportStageLabel = "\(prefix)正在编码输出…"
+                    exportStageFraction = 1
+                    exportProgress = exportStageLabel
+                    do {
+                        let url = try await Task.detached(priority: .userInitiated) { () -> URL in
+                            let sized: PixelBuffer
+                            if options.maxEdge > 0 && max(rendered.width, rendered.height) > options.maxEdge,
+                               let scaled = rendered.downscaled(maxEdge: options.maxEdge) {
+                                sized = scaled
+                            } else {
+                                sized = rendered
+                            }
+                            let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
+                            let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
+                            let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
+                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
+                            try data.write(to: url, options: .atomic)
+                            return url
+                        }.value
+                        urls.append(url)
+                    } catch {
+                        failures += 1
+                        lastError = describeError(error)
+                        message = lastError
+                    }
+                case .success(nil), .failure(HookError.cancelled):
+                    break
+                case .failure(let error):
+                    failures += 1
+                    lastError = describeError(error)
+                    message = lastError
+                }
+            } else {
+                // Decode, render and encode all happen on the single render worker, one photo at a time.
+                let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
+                                        input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: rawMode) },
+                                        finish: { (rendered: PixelBuffer) -> URL in
+                    let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
+                    let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
+                    let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
+                    try data.write(to: url, options: .atomic)
+                    return url
+                })
+                switch r {
+                case .success(let url?): urls.append(url)
+                case .success(nil): break
+                case .failure(let error):
+                    failures += 1
+                    lastError = describeError(error)
+                    message = lastError
+                }
             }
         }
         exportedURLs = urls
@@ -588,7 +859,7 @@ final class EditorModel {
         exportedURLs = []
         exportProgress = ""
         let options = exportOptions
-        let originalRaw = cameraRawPipeline == "original"
+        let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         let cols = max(1, min(options.sheetColumns, targets.count))
         let edge = Int(min(1000.0, 6000.0 / Double(cols)))
         var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
@@ -599,7 +870,7 @@ final class EditorModel {
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
             let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
-                                    input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, originalRaw: originalRaw) },
+                                    input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, pipeline: rawMode) },
                                     finish: { (b: PixelBuffer) -> PixelBuffer in b })
             switch r {
             case .success(let buffer?):
@@ -655,5 +926,8 @@ final class EditorModel {
     }
     func floatBinding(_ path: WritableKeyPath<Look, Float>) -> Binding<Double> {
         Binding(get: { Double(self.look[keyPath: path]) }, set: { self.look[keyPath: path] = Float($0) })
+    }
+    func doubleBinding(_ path: WritableKeyPath<Look, Double>) -> Binding<Double> {
+        Binding(get: { self.look[keyPath: path] }, set: { self.look[keyPath: path] = $0 })
     }
 }

@@ -1,5 +1,28 @@
 import Foundation
 
+extension DenoiseConfig: Equatable {
+    static func == (lhs: DenoiseConfig, rhs: DenoiseConfig) -> Bool {
+        lhs.enabled == rhs.enabled && lhs.model == rhs.model && lhs.sigma == rhs.sigma &&
+        lhs.k == rhs.k && lhs.luma_strength == rhs.luma_strength && lhs.chroma_strength == rhs.chroma_strength
+    }
+}
+
+extension PerspectiveConfig: Equatable {
+    static func == (lhs: PerspectiveConfig, rhs: PerspectiveConfig) -> Bool {
+        lhs.mode == rhs.mode && lhs.strength == rhs.strength &&
+        lhs.manual_pitch == rhs.manual_pitch && lhs.manual_roll == rhs.manual_roll && lhs.manual_yaw == rhs.manual_yaw &&
+        lhs.rotation_deg == rhs.rotation_deg && lhs.auto_crop == rhs.auto_crop && lhs.aspect == rhs.aspect &&
+        lhs.zoom == rhs.zoom && lhs.pan_x == rhs.pan_x && lhs.pan_y == rhs.pan_y
+    }
+}
+
+extension Pose: Equatable {
+    static func == (lhs: Pose, rhs: Pose) -> Bool {
+        lhs.pitch_deg == rhs.pitch_deg && lhs.roll_deg == rhs.roll_deg && lhs.yaw_deg == rhs.yaw_deg &&
+        lhs.focal_length_px == rhs.focal_length_px && lhs.confidence == rhs.confidence
+    }
+}
+
 /// Everything the user can change about the look. Equatable so edits can be coalesced.
 struct Look: Equatable {
     var strength = 100                 // 0...200
@@ -29,6 +52,8 @@ struct Look: Equatable {
     var edgeIntensity = 50
     var edgePosition = 0
     var edgeSeed: Int64 = 0
+    var denoise = DenoiseConfig()
+    var perspective = PerspectiveConfig()
 
     mutating func resetLight() {
         exposure = 0; brightness = 0; contrast = 0; highlights = 0; shadows = 0; whites = 0; blacks = 0; curve = 0
@@ -60,12 +85,22 @@ struct Look: Equatable {
         edgeIntensity = 50
         edgePosition = 0
     }
+    mutating func resetDenoise(defaultModel: String? = nil) {
+        let model = defaultModel ?? denoise.model
+        denoise = DenoiseConfig()
+        denoise.model = model
+    }
+    mutating func resetPerspective() {
+        perspective = PerspectiveConfig()
+    }
     mutating func resetAdjustments() {
         lightOn = true
         colorOn = true
         resetLight()
         resetColor()
         resetEdge()
+        resetDenoise()
+        resetPerspective()
     }
 
     var hasLightChanges: Bool {
@@ -84,8 +119,14 @@ struct Look: Equatable {
     var hasGrainChanges: Bool {
         grainOn || !grainID.isEmpty || grainIntensity != 100 || grainFormat != 0 || abs(grainSize - 1) > 0.0001
     }
+    var hasDenoiseChanges: Bool {
+        denoise.enabled
+    }
+    var hasPerspectiveChanges: Bool {
+        perspective.mode != .off
+    }
     var hasAnyAdjustChanges: Bool {
-        hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges
+        hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges || hasDenoiseChanges || hasPerspectiveChanges
     }
 
     mutating func apply(from source: Look, modules: CopyModules) {
@@ -121,6 +162,8 @@ struct Look: Equatable {
             edgeIntensity = source.edgeIntensity
             edgePosition = source.edgePosition
             edgeSeed = source.edgeSeed
+            denoise = source.denoise
+            perspective = source.perspective
         }
     }
 }
@@ -214,6 +257,6 @@ struct ExportOptions: Equatable {
 }
 
 enum RawPipeline: String, CaseIterable, Identifiable {
-    case apple, original
+    case original, appleLinear, apple
     var id: String { rawValue }
 }

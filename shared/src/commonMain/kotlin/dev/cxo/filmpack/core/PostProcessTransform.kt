@@ -88,6 +88,41 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         rawResidual.applyLinearQ15InPlace(destination)
     }
 
+    /**
+     * Linear RAW development with decoder headroom. RGB ratios are preserved through the
+     * shoulder, including when exposure or relative WB pushes a channel above display white.
+     */
+    fun applyExtendedLinearRgb(source: FloatArray, destination: FloatArray, decoderScale: Double) {
+        require(source.size % 3 == 0 && destination.size == source.size)
+        require(decoderScale.isFinite() && decoderScale > 0.0)
+        val gains = rawGains
+        val rGain = (decoderScale * gains[0]).toFloat()
+        val gGain = (decoderScale * gains[1]).toFloat()
+        val bGain = (decoderScale * gains[2]).toFloat()
+        val residual = rawResidual
+        val table = residual.linearGrid
+        val result = FloatArray(3)
+        val knee = .9f
+        for (i in source.indices step 3) {
+            val r = source[i] * rGain
+            val g = source[i + 1] * gGain
+            val b = source[i + 2] * bGain
+            val peak = max(r, max(g, b))
+            val scale = if (peak <= knee) 1f else {
+                val excess = peak - knee
+                (knee + excess / (1f + excess / (1f - knee))) / peak
+            }
+            destination[i] = r * scale
+            destination[i + 1] = g * scale
+            destination[i + 2] = b * scale
+            if (table.isNotEmpty()) {
+                residual.sample(linearCoordinate(destination[i]), linearCoordinate(destination[i + 1]),
+                    linearCoordinate(destination[i + 2]), table, result)
+                for (c in 0..2) destination[i + c] = result[c] + min(0f, destination[i + c])
+            }
+        }
+    }
+
     /** Linear RAW Q15 input, before the native shoulder/film stage. */
     fun applyLinearQ15InPlace(pixels: ShortArray) {
         if (settings.isIdentity) return
@@ -118,11 +153,12 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         }
 
         private fun decode(x: Float): Float = if (x <= .04045f) x / 12.92f else ((x + .055f) / 1.055f).pow(2.4f)
+        private fun linearCoordinate(value: Float): Float {
+            val x = value.coerceIn(0f, 1f)
+            return 64f * if (x <= .0031308f) 12.92f * x else 1.055f * x.pow(1f / 2.4f) - .055f
+        }
         private val linearCoordinates by lazy {
-            FloatArray(32768) { i ->
-                val x = i / 32767f
-                64f * if (x <= .0031308f) 12.92f * x else 1.055f * x.pow(1f / 2.4f) - .055f
-            }
+            FloatArray(32768) { i -> linearCoordinate(i / 32767f) }
         }
     }
 

@@ -30,6 +30,7 @@ struct DNGProfile {
         var values: [Float]       // 0...1，按传感器方向，从上到下
     }
 
+    var isIndigo = false
     var orientation: Int = 1
     var baselineExposure: Double?
     var cropInActiveArea = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -64,6 +65,7 @@ struct DNGProfile {
             String(decoding: r.bytes($0).prefix { $0 != 0 }, as: UTF8.self)
         }
         let isIndigoSDR = profileName == "Bonsai Embedded Color Profile SDR"
+        p.isIndigo = isIndigoSDR
 
         // DNG 可以把 RAW 放在 IFD0，或把预览放在 IFD0、RAW 放在 SubIFD。
         let subIFDs = (ifd0[330].map { r.uints($0) } ?? []).compactMap { r.ifd(at: Int($0)) }

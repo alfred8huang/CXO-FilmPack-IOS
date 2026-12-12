@@ -106,8 +106,24 @@ object RawColorIntentEstimator {
         estimateRenderingIntent: Boolean = true,
         isCancelled: () -> Boolean = { false },
     ): Intents {
-        require(source.size % 3 == 0 && source.size / 3 >= 10)
         require(source.all { it >= 0 }) { "Expected nonnegative camera-linear Q15" }
+        return estimateIntents(source.size, sensorMatrix, nativeExposureEv, scaleMatrix, estimateRenderingIntent,
+            isCancelled) { source[it] * (1f / 32767f) }
+    }
+
+    /** The Apple decoder's 256px sample already fits the native estimator's subsampling limit. */
+    fun estimateIntentsLinear(
+        source: FloatArray, sensorMatrix: FloatArray, nativeExposureEv: Float,
+        scaleMatrix: FloatArray? = null, estimateRenderingIntent: Boolean = true,
+        isCancelled: () -> Boolean = { false },
+    ): Intents = estimateIntents(source.size, sensorMatrix, nativeExposureEv, scaleMatrix, estimateRenderingIntent,
+        isCancelled) { source[it] }
+
+    private fun estimateIntents(
+        size: Int, sensorMatrix: FloatArray, nativeExposureEv: Float, scaleMatrix: FloatArray?,
+        estimateRenderingIntent: Boolean, isCancelled: () -> Boolean, channel: (Int) -> Float,
+    ): Intents {
+        require(size % 3 == 0 && size / 3 >= 10)
         require(sensorMatrix.size == 9 && sensorMatrix.all(Float::isFinite))
         require(scaleMatrix == null || (scaleMatrix.size == 9 && scaleMatrix.all(Float::isFinite)))
         require(nativeExposureEv.isFinite())
@@ -135,9 +151,9 @@ object RawColorIntentEstimator {
             return (max(nr, max(ng, nb)) * 100f).coerceIn(0f, 199f).toInt()
         }
         if (renderingHistogram == null && scalesHistogram == null) return Intents(null, null)
-        for (i in source.indices step 3) {
+        for (i in 0 until size step 3) {
             if (i % 3072 == 0 && isCancelled()) throw CancellationException("RAW color intent cancelled")
-            val r = source[i] * (1f / 32767f); val g = source[i + 1] * (1f / 32767f); val b = source[i + 2] * (1f / 32767f)
+            val r = channel(i); val g = channel(i + 1); val b = channel(i + 2)
             val lo = min(r, min(g, b)); val hi = max(r, max(g, b))
             val a = exposure(lo); val extent = exposure(hi) - a
             val span = max(hi - lo, 1.1920928955078125e-7f)

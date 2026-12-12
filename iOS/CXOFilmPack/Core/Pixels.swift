@@ -1,47 +1,63 @@
 import Foundation
+import Darwin
 import CoreImage
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 import CxoShared
+#if canImport(CxoRaw)
 import CxoRaw
+#endif
 
-/// Tightly packed RGBA, 8 bit (A ignored/opaque) or 16 bit little-endian, in sRGB.
+struct LinearRawMeta: Sendable {
+    let sourceId: String
+    let temperatureKelvin: Float
+    let exposureBiasEv: Float
+    let decoderRecoveryEv: Float
+    let sampleRgbaFloat: Data?
+    let sampleWidth: Int
+    let sampleHeight: Int
+}
+
+/// Tightly packed RGBA. Apple linear RAW uses Float32 ROMM RGB. Other paths use RGB8 or RGB16.
 struct PixelBuffer: @unchecked Sendable {
     let width: Int
     let height: Int
     let data: Data
     let is16: Bool
+    var isFloat = false
     var cameraRaw: CameraRawSource? = nil
+    var linearRaw: LinearRawMeta? = nil
     var cacheBacked = false
 
-    func bandData(top: Int, rows: Int) throws -> Data {
-        guard cacheBacked, let raw = cameraRaw else {
-            return data.subdata(in: (top * width * bytesPerPixel)..<((top + rows) * width * bytesPerPixel))
-        }
-        let file = try FileHandle(forReadingFrom: raw.cacheURL)
-        defer { try? file.close() }
-        try file.seek(toOffset: UInt64(top * width * 6))
-        let count = rows * width
-        guard let rgb = try file.read(upToCount: count * 6), rgb.count == count * 6 else {
-            throw AppError.message("RAW 缓存读取失败")
-        }
-        var rgba = Data(count: count * 8)
-        rgba.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-            rgb.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-                for i in 0..<count {
-                    for c in 0..<6 { dst[i * 8 + c] = src[i * 6 + c] }
-                    dst[i * 8 + 6] = 255; dst[i * 8 + 7] = 255
-                }
-            }
-        }
-        return rgba
+    /// Large exports use a file-backed bitmap so the OS can reclaim completed pages under memory pressure.
+    static func fileBackedBitmap(count: Int) -> Data? {
+        if count <= 64 * 1024 * 1024 { return Data(count: count) }
+        var template = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cxo-export-bitmap-XXXXXX").path.utf8CString
+        let fd = template.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard template.withUnsafeBufferPointer({ unlink($0.baseAddress!) }) == 0 else { return nil }
+        var reservation = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
+                                   fst_offset: 0, fst_length: off_t(count), fst_bytesalloc: 0)
+        guard fcntl(fd, F_PREALLOCATE, &reservation) != -1, ftruncate(fd, off_t(count)) == 0,
+              let mapped = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
+              mapped != MAP_FAILED else { return nil }
+        return Data(bytesNoCopy: mapped, count: count, deallocator: .custom { pointer, length in
+            munmap(pointer, length)
+        })
     }
 
-    var bytesPerPixel: Int { is16 ? 8 : 4 }
+    func bandData(top: Int, rows: Int) throws -> Data {
+        guard !cacheBacked else { throw AppError.message("RGB16 缓存需要按 RAW 分带读取") }
+        return data.subdata(in: (top * width * bytesPerPixel)..<((top + rows) * width * bytesPerPixel))
+    }
+
+    var bytesPerPixel: Int { isFloat ? 16 : (is16 ? 8 : 4) }
 
     func cgImage() -> CGImage? {
-        guard cameraRaw == nil else { return nil }
+        guard cameraRaw == nil && !isFloat else { return nil }
         guard let provider = CGDataProvider(data: data as CFData),
               let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         if is16 {
@@ -81,6 +97,7 @@ final class CameraRawSource: @unchecked Sendable {
     let rawBps: Int32, maximumAfterProcess: Int32
     let camMul: [Float]
 
+#if canImport(CxoRaw)
     init(cacheURL: URL, info: cxo_raw_info) {
         self.cacheURL = cacheURL
         width = Int(info.width); height = Int(info.height)
@@ -90,6 +107,13 @@ final class CameraRawSource: @unchecked Sendable {
         rawBps = info.raw_bps; maximumAfterProcess = Int32(info.maximum_after_process)
         camMul = [info.cam_mul.0, info.cam_mul.1, info.cam_mul.2, info.cam_mul.3]
     }
+#else
+    private init() {
+        cacheURL = URL(fileURLWithPath: "/dev/null")
+        width = 0; height = 0; model = ""; make = ""
+        rawBps = 0; maximumAfterProcess = 0; camMul = [1, 1, 1, 1]
+    }
+#endif
 
     deinit { try? FileManager.default.removeItem(at: cacheURL) }
 }
@@ -103,12 +127,11 @@ final class SourceImage: @unchecked Sendable {
     let properties: [String: Any]
     let pixelSize: (width: Int, height: Int)
     private var cameraCache: CameraRawSource?
-    private var appleOnly = false
     private var rawBuffers: [Int: PixelBuffer] = [:]
+    private var linearBuffers: [Int: PixelBuffer] = [:]
+    private var linearSample: (data: Data, width: Int, height: Int, temperature: Float)?
     private var indigoChecked = false
     private var indigoProfile: DNGProfile?
-    private var indigoData: Data?
-    private var indigoBuffers: [Int: PixelBuffer] = [:]
 
 
 
@@ -127,62 +150,47 @@ final class SourceImage: @unchecked Sendable {
         self.url = url
         self.properties = props
         self.pixelSize = (w, h)
-        self.isRaw = raw
+        self.isRaw = raw || (CGImageSourceGetType(src) as String?) == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
     }
 
     /// Decode only on the single render worker.
-    /// Indigo DNG (with Adobe RGBTables / GainMap) uses DNG 1.7 Metal rendering;
-    /// Apple ProRAW uses Core Image RAW (16-bit sRGB); camera Bayer RAW optionally uses LibRaw.
-    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, originalRaw: Bool) throws -> PixelBuffer {
+    /// Camera RAW stays on LibRaw, independently of legacy stored settings.
+    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline) throws -> PixelBuffer {
         let longest = max(pixelSize.width, pixelSize.height)
         let edge = max(16, min(maxEdge, longest))
         if isRaw {
+            let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+            let make = tiff?[kCGImagePropertyTIFFMake as String] as? String ?? ""
+            let apple = make.lowercased().contains("apple")
             if !indigoChecked {
                 indigoChecked = true
                 if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                   CGImageSourceGetType(src) as String? == "com.adobe.raw-image",
+                   ((CGImageSourceGetType(src) as String?) == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"),
                    let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                    let profile = DNGProfile.parse(data), profile.needsAdobeRender {
-                    indigoProfile = profile
-                    indigoData = data
+                    if apple || profile.isIndigo { indigoProfile = profile }
                 }
             }
-            if let profile = indigoProfile, let data = indigoData {
-                if let cached = indigoBuffers[edge] { return cached }
-                let limit: CGFloat? = edge < longest ? CGFloat(edge) : nil
-                if let rendered = IndigoRender.render(data: data, profile: profile, maxSide: limit),
-                   let buffer = renderCIImageTo16Bit(rendered) {
-                    if maxEdge == 180 || maxEdge == 360 || maxEdge == 2000 { indigoBuffers[edge] = buffer }
-                    return buffer
+            if indigoProfile != nil || apple {
+                guard let result = try linearRawBuffer(edge: edge, longest: longest) else {
+                    throw AppError.message("无法解码手机 RAW，请检查 DNG 配置和系统版本")
                 }
+                return result
             }
         }
-        if isRaw, originalRaw, !appleOnly {
+        #if canImport(CxoRaw)
+        if isRaw {
             if cameraCache == nil {
-                let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
-                let make = tiff?[kCGImagePropertyTIFFMake as String] as? String ?? ""
-                // Apple ProRAW stays on Apple's decoder regardless of the camera-RAW preference.
-                let probe = make.lowercased().contains("apple") ? 2 : cxo_raw_probe(url.path)
-                if probe == 1 {
-                    var info = cxo_raw_info()
-                    var error = [CChar](repeating: 0, count: 512)
-                    let cache = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-raw-\(UUID().uuidString).rgb16")
-                    let status = cxo_raw_decode_camera(url.path, cache.path, &info, &error, Int32(error.count))
-                    let raw = CameraRawSource(cacheURL: cache, info: info)
-                    do {
-                        let supported = try IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: raw.model, make: raw.make)
-                        if supported || raw.model.isEmpty {
-                            guard status == 0 else { throw AppError.message(String(cString: error)) }
-                            cameraCache = raw
-                        } else {
-                            try? FileManager.default.removeItem(at: cache)
-                            appleOnly = true
-                        }
-                    } catch {
-                        try? FileManager.default.removeItem(at: cache)
-                        throw error
-                    }
-                } else { appleOnly = true } // includes linear DNG; never demosaic it with LibRaw
+                // decode_camera checks CFA and dimensions before unpack. Avoid opening the file twice.
+                var info = cxo_raw_info()
+                var error = [CChar](repeating: 0, count: 512)
+                let cache = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-raw-\(UUID().uuidString).rgb16")
+                let status = cxo_raw_decode_camera(url.path, cache.path, &info, &error, Int32(error.count))
+                guard status == 0 else { throw AppError.message(String(cString: error)) }
+                let raw = CameraRawSource(cacheURL: cache, info: info)
+                guard try IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: raw.model, make: raw.make)
+                else { throw AppError.message("尚无 \(raw.make) \(raw.model) 的机身标定") }
+                cameraCache = raw
             }
             if let raw = cameraCache {
                 let fullEdge = max(raw.width, raw.height)
@@ -202,33 +210,116 @@ final class SourceImage: @unchecked Sendable {
                 }
                 guard status == 0 else { throw AppError.message("RAW 缓存读取失败") }
                 let buffer = PixelBuffer(width: Int(w), height: Int(h), data: data, is16: true, cameraRaw: raw)
-                if maxEdge == 180 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
+                if maxEdge == 180 || maxEdge == 360 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
                 return buffer
             }
         }
-        if isRaw, let buffer = rawBuffer(edge: edge, longest: longest) { return buffer }
+        #endif
+        if isRaw { throw AppError.message("LibRaw 不支持该格式或缺少机身标定") }
         return try bitmapBuffer(edge: edge)
     }
 
-    private func renderCIImageTo16Bit(_ image: CIImage) -> PixelBuffer? {
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let extent = image.extent.integral
-        let w = Int(extent.width), h = Int(extent.height)
-        guard w > 0, h > 0, w < 1 << 15, h < 1 << 15 else { return nil }
-        var out = Data(count: w * h * 8)
-        let context = CIContext(options: [.cacheIntermediates: false])
-        out.withUnsafeMutableBytes { p in
-            context.render(image, toBitmap: p.baseAddress!, rowBytes: w * 8, bounds: extent, format: .RGBA16, colorSpace: cs)
+    private static let linearProPhotoSpace = CGColorSpace(name: CGColorSpace.rommrgb)
+        .flatMap { CGColorSpaceCreateLinearized($0) }
+    private static let linearRawContext = CIContext(options: [
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
+        .workingFormat: CIFormat.RGBAf.rawValue,
+        .cacheIntermediates: false,
+    ])
+    private static let rawDecoderExposure: Float = -2.0
+
+    private static func highestDecoderVersion(for filter: CIRAWFilter) -> CIRAWDecoderVersion? {
+        filter.supportedDecoderVersions.max { a, b in
+            let na = Double(a.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
+            let nb = Double(b.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
+            if na != nb { return na < nb }
+            return a.rawValue < b.rawValue
         }
-        return PixelBuffer(width: w, height: h, data: out, is16: true)
     }
 
-    private func rawBuffer(edge: Int, longest: Int) -> PixelBuffer? {
-        guard let filter = CIRAWFilter(imageURL: url) else { return nil }
-        if edge < longest { filter.scaleFactor = Float(edge) / Float(longest) }
-        filter.extendedDynamicRangeAmount = 0
-        guard let image = filter.outputImage else { return nil }
-        return renderCIImageTo16Bit(image)
+    /// Decode the main image and analysis sample with the same linear exposure and RAW settings.
+    private func linearRawBuffer(edge: Int, longest: Int) throws -> PixelBuffer? {
+        if let cached = linearBuffers[edge] { return cached }
+        defer { Self.linearRawContext.clearCaches() }
+        return try autoreleasepool {
+            guard let filter = CIRAWFilter(imageURL: url) else { return nil }
+            if let best = Self.highestDecoderVersion(for: filter) {
+                filter.decoderVersion = best
+            }
+            let adobe = indigoProfile
+            filter.isGamutMappingEnabled = true
+            filter.baselineExposure = Float(adobe?.baselineExposure ?? 0)
+            if adobe != nil { filter.orientation = .up }
+            filter.boostAmount = 0
+            filter.boostShadowAmount = 0
+            filter.localToneMapAmount = 0
+            filter.extendedDynamicRangeAmount = 0
+            filter.exposure = Self.rawDecoderExposure
+
+            func decoded() -> CIImage? {
+                guard let image = filter.outputImage else { return nil }
+                guard let adobe else { return image }
+                // Restore the profile's expected exposure before the nonlinear Adobe tables.
+                let base = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+                    .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
+                return IndigoRender.process(base, profile: adobe)
+            }
+            let rawTemp = filter.neutralTemperature
+            let tempKelvin: Float = (rawTemp.isFinite && rawTemp > 0) ? min(max(rawTemp, 2000), 15000) : 5500
+
+            // Cache a lightweight 256px linear sample once for RawColorIntentEstimator
+            if linearSample == nil {
+                let sampleEdge = min(256, longest)
+                filter.scaleFactor = sampleEdge < longest ? Float(sampleEdge) / Float(longest) : 1.0
+                guard let sImg = decoded(), let sBuf = try renderLinearProPhotoFloat(sImg) else { return nil }
+                linearSample = (sBuf.data, sBuf.width, sBuf.height, tempKelvin)
+            }
+
+            filter.scaleFactor = edge < longest ? Float(edge) / Float(longest) : 1.0
+            guard let image = decoded(), var buffer = try renderLinearProPhotoFloat(image) else { return nil }
+            let sample = linearSample
+            let recovery: Float = adobe == nil ? -Self.rawDecoderExposure : 0
+            // Neutral engine default until there is a measured, device-specific calibration.
+            let model = (properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFModel as String] as? String ?? ""
+            let family = adobe == nil ? "proraw" : "indigo"
+            let bias: Float = 0.84
+            buffer.linearRaw = LinearRawMeta(
+                sourceId: "\(family):\(model):\(url.path)",
+                temperatureKelvin: sample?.temperature ?? tempKelvin,
+                exposureBiasEv: bias + recovery,
+                decoderRecoveryEv: recovery,
+                sampleRgbaFloat: sample?.data,
+                sampleWidth: sample?.width ?? 0,
+                sampleHeight: sample?.height ?? 0
+            )
+            if edge == 180 || edge == 360 || edge == 2000 { linearBuffers[edge] = buffer }
+            return buffer
+        }
+    }
+
+    private func renderLinearProPhotoFloat(_ image: CIImage) throws -> PixelBuffer? {
+        guard let cs = Self.linearProPhotoSpace else { return nil }
+        let extent = image.extent.integral
+        guard extent.width > 0, extent.height > 0, extent.width < 32768, extent.height < 32768 else {
+            return nil
+        }
+        let w = Int(extent.width), h = Int(extent.height)
+        let rowBytes = w * 16
+        let count = rowBytes * h
+        guard var out = PixelBuffer.fileBackedBitmap(count: count) else {
+            throw AppError.message("无法分配 RAW 浮点缓存")
+        }
+        try out.withUnsafeMutableBytes { p in
+            let destination = CIRenderDestination(bitmapData: p.baseAddress!, width: w, height: h,
+                                                  bytesPerRow: rowBytes, format: .RGBAf)
+            destination.colorSpace = cs
+            let task = try Self.linearRawContext.startTask(toRender: image, from: extent, to: destination, at: .zero)
+            _ = try task.waitUntilCompleted()
+            // A decoded opaque RAW must have real alpha, even for a black frame.
+            let rgba = p.bindMemory(to: Float.self)
+            guard rgba[((h/2)*w + w/2)*4+3] > 0 else { throw AppError.message("系统未返回有效 RAW 像素") }
+        }
+        return PixelBuffer(width: w, height: h, data: out, is16: false, isFloat: true)
     }
 
     private func bitmapBuffer(edge: Int) throws -> PixelBuffer {

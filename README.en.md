@@ -8,14 +8,14 @@ An iPhone & iPad film photo editor for RAW development, ProRAW / Indigo DNG, gra
 
 [![Release](https://img.shields.io/github/v/release/alfred8huang/CXO-FilmPack-IOS?color=c5a572)](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases)
 ![Platform](https://img.shields.io/badge/iOS%20%7C%20iPadOS-SwiftUI%20%2B%20Liquid%20Glass-c5a572)
-![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20LibRaw-729678)
+![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20Apple%20RAW-729678)
 [![License](https://img.shields.io/badge/License-Non--commercial-a57762)](LICENSE)
 
-[简体中文](README.md) · [LibRaw Pipeline Notes](docs/RAW-LibRaw-接入.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [Report an issue](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
+[简体中文](README.md) · [Historical LibRaw Pipeline Notes](docs/RAW-LibRaw-接入.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [Report an issue](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
 
 </div>
 
-Bring authentic film color and grain to your photos on iPhone and iPad. Powered by a Kotlin Multiplatform port of the CXO FilmPack 1.1.0 core engine and a native LibRaw XCFramework, it develops camera RAW, Apple ProRAW, and Project Indigo DNG alongside JPEG, PNG, and HEIC. All processing runs locally on your device — nothing is uploaded.
+Bring authentic film color and grain to your photos on iPhone and iPad. Powered by a Kotlin Multiplatform port of the CXO FilmPack 1.1.0 core engine, it develops camera RAW, Apple ProRAW, and Project Indigo DNG alongside JPEG, PNG, and HEIC. All processing runs locally on your device — nothing is uploaded.
 
 ## Interface (iPhone & iPad)
 
@@ -56,8 +56,8 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 ## Features
 
 - **CXO FilmPack 1.1.0 Engine:** 153 films and styles with search, favorites, thumbnail previews, and adjustable strength.
-- **Camera RAW Pipeline:** Native LibRaw XCFramework decodes linear RGB16 into 584 calibrated camera profiles, white balance, color matrices, and RAW film curves, with automatic Apple RAW fallback for unlisted cameras.
-- **Apple ProRAW & Indigo DNG:** Linear DNG development path for Apple ProRAW and Project Indigo DNG files.
+- **Linear Camera RAW:** Core Image selects the newest Apple RAW decoder that supports the file and passes floating-point linear ProPhoto RGB to the CXO film engine. Apple RAW (16-bit sRGB) is also available in Settings.
+- **Apple ProRAW & Indigo DNG:** Apple ProRAW uses the Core Image RAW compatibility path (16-bit sRGB). Project Indigo Linear DNG files with Adobe gain maps or RGB tables use the DNG 1.7 Metal renderer.
 - **Grain & Finishing:** 99 bundled grain types, exposure/contrast/tone adjustments, plus light leaks and edge defects.
 - **Batch Tools & Contact Sheet:** Modular copy/paste (film, grain, adjustments & edges), one-tap sync across all photos, batch export, and contact sheet creation.
 - **Histogram & Inspection:** Live RGB histogram overlay, press-and-hold original comparison, pinch zoom, double-tap reset, and live render status/timing bar.
@@ -68,28 +68,26 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 | Input | Support |
 | --- | --- |
 | JPEG / PNG / HEIC | Direct import from Photos or Files |
-| Camera RAW (RW2 / NEF / ARW / CR2 / DNG, etc.) | Native LibRaw + 584 camera calibration profiles by default (switchable to Apple RAW in Settings) |
-| Apple ProRAW / Indigo DNG | Supported via linear DNG development and film color pipeline |
+| Camera RAW (RW2 / NEF / ARW / CR2 / DNG, etc.) | Apple RAW linear by default. Camera and compression support depend on the system decoder |
+| Apple ProRAW | Core Image RAW compatibility path |
+| Project Indigo Linear DNG | DNG 1.7 Metal development via `IndigoRender` |
 
 Exports are SDR sRGB; TIFF output is 8-bit uncompressed RGB. Seven of the 153 film/style models are experimental.
 
 ## Build & Project Layout
 
-The project combines **SwiftUI (iOS / iPadOS)**, **Kotlin Multiplatform (`shared/`)**, and a **native LibRaw C++ XCFramework (`native/`)**.
+The project uses **SwiftUI (iOS / iPadOS)**, **Kotlin Multiplatform (`shared/`)**, and Apple Core Image. The repository keeps `native/` and `Assets/raw/` for historical comparisons. The default IPA strips `Assets/raw/`, and the Xcode project has removed `CxoRaw.xcframework`.
 
 > **Grain pack note:** `Assets/native-grain8-v1.cxograinpack` (~130 MB) exceeds GitHub's per-file limit and is excluded from Git. Before building, obtain the pack from Releases and place it in `Assets/`.
 
 ```sh
-# 1. Build the native LibRaw XCFramework (outputs native/build/CxoRaw.xcframework)
-./build-libraw.command
-
-# 2. Build the Kotlin Multiplatform shared framework (CxoShared)
+# 1. Build the Kotlin Multiplatform shared framework (CxoShared)
 ./build-shared.command
 
-# 3. Build for iOS Simulator (no code signing required)
+# 2. Build for iOS Simulator (no code signing required)
 ./build-ios.command
 
-# 4. Build an IPA archive (or open iOS/CXOFilmPack.xcodeproj in Xcode to sign & run)
+# 3. Build an unsigned IPA (or open iOS/CXOFilmPack.xcodeproj in Xcode to sign & run)
 ./build-ipa.command
 ```
 
@@ -106,4 +104,4 @@ The project combines **SwiftUI (iOS / iPadOS)**, **Kotlin Multiplatform (`shared
 
 Derived from [Macchen666816/CXO-FilmPack](https://github.com/Macchen666816/CXO-FilmPack). Original code and materials are covered by the [non-commercial license](LICENSE); **commercial use without permission is prohibited**, and this notice must be retained when redistributing. Third-party dependencies retain their own terms — see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
-CXO FilmPack is not affiliated with DxO. Film names, trademarks, and third-party resources belong to their respective owners. Built with LibRaw (CDDL 1.0), Adobe DNG SDK, libjpeg-turbo, Little CMS, and related projects. This software is based in part on the work of the Independent JPEG Group.
+CXO FilmPack is not affiliated with DxO. Film names, trademarks, and third-party resources belong to their respective owners. The repository includes source or licensing notices for LibRaw (CDDL 1.0), Adobe DNG SDK, libjpeg-turbo, Little CMS, and related projects. This software is based in part on the work of the Independent JPEG Group.

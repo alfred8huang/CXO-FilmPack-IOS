@@ -8,14 +8,14 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 颗�
 
 [![Release](https://img.shields.io/github/v/release/alfred8huang/CXO-FilmPack-IOS?color=c5a572&label=版本)](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases)
 ![Platform](https://img.shields.io/badge/iOS%20%7C%20iPadOS-SwiftUI%20%2B%20Liquid%20Glass-c5a572)
-![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20LibRaw-729678)
+![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20Apple%20RAW-729678)
 [![License](https://img.shields.io/badge/许可-禁止商用-a57762)](LICENSE)
 
-[English](README.en.md) · [RAW 接入说明](docs/RAW-LibRaw-接入.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [反馈问题](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
+[English](README.en.md) · [LibRaw 历史接入说明](docs/RAW-LibRaw-接入.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [反馈问题](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
 
 </div>
 
-在 iPhone 与 iPad 上给照片加入胶片色彩与颗粒。完整移植 CXO FilmPack 1.1.0 核心引擎（Kotlin Multiplatform + LibRaw），支持相机 RAW、Apple ProRAW 与 Indigo DNG 显影，也可直接编辑 JPEG、PNG 与 HEIC。所有处理均在设备本地完成，无需上传。
+在 iPhone 与 iPad 上给照片加入胶片色彩与颗粒。完整移植 CXO FilmPack 1.1.0 核心引擎（Kotlin Multiplatform），支持相机 RAW、Apple ProRAW 与 Indigo DNG 显影，也可直接编辑 JPEG、PNG 与 HEIC。所有处理均在设备本地完成，无需上传。
 
 ## iOS / iPadOS 界面展示
 
@@ -56,8 +56,8 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 颗�
 ## 核心功能
 
 - **CXO FilmPack 1.1.0 引擎**：153 项胶片与风格，支持搜索、收藏、胶片缩略图预览与强度调整。
-- **相机 RAW 原版管线**：通过原生 LibRaw XCFramework 解码线性 RGB16，结合 584 个机身标定 profile、白平衡、色彩矩阵与 RAW 胶片曲线处理；未收录机型自动回退苹果 RAW 解码。
-- **Apple ProRAW 与 Indigo DNG**：支持 Apple ProRAW 与 Project Indigo DNG 的线性显影与胶片色彩映射。
+- **相机 RAW 线性直通**：默认通过 Core Image 选择该文件支持的最高 Apple RAW 解码器版本，将浮点线性 ProPhoto RGB 交给 CXO 胶片引擎。设置中也可选用苹果 RAW（16-bit sRGB）。
+- **Apple ProRAW 与 Indigo DNG**：Apple ProRAW 使用 Core Image RAW（16-bit sRGB）兼容管线。含 Adobe 增益图或 RGB 表的 Project Indigo Linear DNG 使用 DNG 1.7 Metal 显影。
 - **颗粒与后处理**：99 种内置真实胶片颗粒，支持曝光、对比度、高光/阴影等调色参数，以及漏光与边缘做旧效果。
 - **批量工作流与索引图**：支持分模块复制/粘贴设置（胶片、颗粒、调色与边缘）、一键同步全部照片、批量导出与生成多图索引图（Contact Sheet）。
 - **直方图与预览交互**：实时 RGB 直方图叠层、按住比较原图、捏合缩放、双击复位、底部渲染状态与耗时提示。
@@ -68,28 +68,26 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 颗�
 | 输入 | 支持情况 |
 | --- | --- |
 | JPEG / PNG / HEIC | 直接从系统相册或「文件」导入进入编辑流程 |
-| 相机 RAW（RW2 / NEF / ARW / CR2 / DNG 等） | 默认走 LibRaw + 584 机身标定原版管线（可在设置中切换苹果 RAW 解码） |
-| Apple ProRAW / Indigo DNG | 支持线性 DNG 解码与胶片色彩管线 |
+| 相机 RAW（RW2 / NEF / ARW / CR2 / DNG 等） | 默认使用 Apple RAW 线性直通，机型及压缩格式支持取决于系统解码器 |
+| Apple ProRAW | Core Image RAW 兼容管线 |
+| Project Indigo Linear DNG | `IndigoRender` DNG 1.7 Metal 显影 |
 
 导出为 SDR sRGB；TIFF 为 8 位无压缩 RGB。153 项胶片与风格中包含 7 项实验模型。
 
 ## 构建与项目结构
 
-项目由 **SwiftUI（iOS / iPadOS）**、**Kotlin Multiplatform（共享核心）** 与 **LibRaw C++ XCFramework** 三部分组成。
+项目使用 **SwiftUI（iOS / iPadOS）**、**Kotlin Multiplatform（共享核心）** 和苹果 Core Image。`native/` 与 `Assets/raw/` 保留作历史对照，默认 IPA 会剔除机身标定资源 `Assets/raw/`，工程也已移除 `CxoRaw.xcframework`。
 
 > **颗粒资源包说明**：`Assets/native-grain8-v1.cxograinpack`（约 130 MB）超过 GitHub 单文件限制，未纳入 Git 版本库。首次构建前请从 Release 获取该文件并放置到项目 `Assets/` 目录中。
 
 ```sh
-# 1. 编译 LibRaw 原生 XCFramework（输出到 native/build/CxoRaw.xcframework）
-./build-libraw.command
-
-# 2. 编译 Kotlin Multiplatform 共享框架（CxoShared）
+# 1. 编译 Kotlin Multiplatform 共享框架（CxoShared）
 ./build-shared.command
 
-# 3. 编译 iOS 模拟器版本（无需签名）
+# 2. 编译 iOS 模拟器版本（无需签名）
 ./build-ios.command
 
-# 4. 打包真机 IPA（或在 Xcode 中打开 iOS/CXOFilmPack.xcodeproj 签名安装）
+# 3. 打包无签名真机 IPA（或在 Xcode 中打开 iOS/CXOFilmPack.xcodeproj 签名安装）
 ./build-ipa.command
 ```
 
@@ -106,4 +104,4 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 颗�
 
 本项目衍生自 [Macchen666816/CXO-FilmPack](https://github.com/Macchen666816/CXO-FilmPack)，原创代码和材料遵循[非商业使用协议](LICENSE)，**禁止未经授权的商业使用**；再分发时请保留本声明。第三方依赖与资源遵循各自许可，详见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 
-CXO FilmPack 与 DxO 无隶属关系，胶片名称、商标及第三方资源归各自权利人所有。使用了 LibRaw（CDDL 1.0）、Adobe DNG SDK、libjpeg-turbo、Little CMS 等开源项目。This software is based in part on the work of the Independent JPEG Group.
+CXO FilmPack 与 DxO 无隶属关系，胶片名称、商标及第三方资源归各自权利人所有。仓库包含 LibRaw（CDDL 1.0）、Adobe DNG SDK、libjpeg-turbo、Little CMS 等开源项目的代码或许可说明。This software is based in part on the work of the Independent JPEG Group.

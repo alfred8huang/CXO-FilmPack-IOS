@@ -51,6 +51,20 @@ class RawHsvFilmRenderer(
         }
     }
 
+    // ABI shared with OutputCMM.metal. All offsets count Float32 elements.
+    internal fun metalParameters(intensity: Int): FloatArray {
+        val curves = channelPost ?: arrayOf(post)
+        val dst = FloatArray(16 + grid.size + curves.size * 32769)
+        dst[0] = min(intensity,100) / 100f
+        dst[1] = if (runtimeBw) 1f else 0f
+        dst[2] = curves.size.toFloat()
+        dst[3] = if (colorStage == null) 0f else 1f
+        colorStage?.writeMetalHeader(dst)
+        grid.copyInto(dst,16)
+        curves.forEachIndexed { i, c -> c.copyInto(dst,16+grid.size+i*32769) }
+        return dst
+    }
+
     /** Interleaved RGB codes0..32767. Supports exact in-place use; no per-pixel allocation.
      * Parameters are copied at construction; rendering has no shared mutable scratch.
      * The source must be the RawSensorToWorking output, never encoded sRGB or unsigned RGB16.

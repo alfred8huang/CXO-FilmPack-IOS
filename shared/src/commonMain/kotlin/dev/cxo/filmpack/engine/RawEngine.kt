@@ -1,5 +1,6 @@
 package dev.cxo.filmpack.engine
 
+import kotlin.math.pow
 import dev.cxo.filmpack.core.*
 import java.io.ByteArrayInputStream
 
@@ -10,6 +11,41 @@ import java.io.ByteArrayInputStream
  * orientation by LibRaw; output is the same wide-gamut Q15 the RGB film path produces, so grain,
  * the output CMM and post-editing are shared with RenderJob.
  */
+
+/** Optional residual in linear ROMM, fitted against CXO before film development.
+ * Keys include capture family AND model. Never reuse a Bayer camera fit here. */
+internal class MobileRawCalibration(
+    val evDelta: Float, private val residual: FloatArray,
+    private val start: Float, private val end: Float,
+) {
+    init {
+        require(evDelta.isFinite() && residual.size == 9 && residual.all { it.isFinite() })
+        require(start.isFinite() && end.isFinite() && start >= 0 && end > start)
+    }
+
+    fun correct(src: FloatArray, dst: FloatArray, recovery: Float) {
+        require(src.size == dst.size && src.size % 3 == 0)
+        val m = residual
+        for (i in src.indices step 3) {
+            val r = src[i]; val g = src[i+1]; val b = src[i+2]
+            val t = ((maxOf(r,g,b) * recovery - start) / (end-start)).coerceIn(0f,1f)
+            val weight = 1f - t*t*(3f-2f*t)
+            dst[i] = r + weight * (m[0]*r + m[1]*g + m[2]*b - r)
+            dst[i+1] = g + weight * (m[3]*r + m[4]*g + m[5]*b - g)
+            dst[i+2] = b + weight * (m[6]*r + m[7]*g + m[8]*b - b)
+        }
+    }
+
+    companion object {
+        // Only add measured profiles after independent chart and highlight validation.
+        private val profiles = emptyMap<String, MobileRawCalibration>()
+        fun forSource(id: String): MobileRawCalibration? {
+            val family = id.substringBefore(':')
+            if (family != "proraw" && family != "indigo") return null
+            return profiles[family + ":" + id.substringAfter(':').substringBefore(':')]
+        }
+    }
+}
 
 /** A decoded camera-linear RGB16LE cache on disk (headerless, width*height*6 bytes). */
 class RawSource(
@@ -153,6 +189,14 @@ internal class RawCameraBwCatalog(assets: AssetProvider) {
 }
 
 /** Camera-linear RAW → film, with per-body calibration. Single-threaded use (the app renders serially). */
+class RawMetalStage internal constructor() {
+    internal var rgb: RawRgbFilmRenderer? = null
+    internal var renderer: RawHsvFilmRenderer? = null
+    internal var intensity = 0
+    internal var capture = false
+    internal var pixels: ShortArray? = null
+}
+
 class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
     private val cameraProfiles = RawCameraProfiles(assets)
     private val runtimeBakes = LinkedHashMap<String, RawNegativeProviderCatalog.Bake>()
@@ -210,10 +254,23 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
             val raw = ShortArray(source.width * 3)
             val adjustment = PostProcessTransform.cached(development)
             val scale = RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps)
-            RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
-                source.readRows(y, 1, raw)
-                adjustment.applyScaledLinearRgb16ToQ15(raw, normalized, scale)
-            }, cancelled).also { intentSample = it }
+            // Adjacent sample windows may overlap. Cache aligned bands, not one handle per row.
+            val stride = raw.size
+            val rows = (524288 / stride).coerceIn(1,64)
+            val band = ShortArray(rows * stride)
+            val file = openFileSource(source.path)
+            var top = -rows
+            try {
+                RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
+                    if (y < top || y >= top + rows) {
+                        top = y / rows * rows
+                        file.readShorts(top.toLong()*stride*2, band, minOf(rows,source.height-top)*stride)
+                    }
+                    val offset = (y-top)*stride
+                    band.copyInto(raw,0,offset,offset+stride)
+                    adjustment.applyScaledLinearRgb16ToQ15(raw, normalized, scale)
+                }, cancelled).also { intentSample = it }
+            } finally { file.close() }
         }
     }
 
@@ -246,9 +303,9 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
     /** Camera-linear RGB16 rows → wide-gamut film output in 0..1 floats. */
     fun transform(source: RawSource, film: FilmChoice?, intensity: Int,
                   development: PostProcessSettings = PostProcessSettings(),
-                  cancelled: () -> Boolean = { false }): (ShortArray, FloatArray, Int, Int) -> Unit {
+                  cancelled: () -> Boolean = { false }, metal: RawMetalStage? = null): (ShortArray, FloatArray, Int, Int) -> Unit {
         require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
-        if (intensity == 0 && film != null) return transform(source, null, 100, development, cancelled)
+        if (intensity == 0 && film != null) return transform(source, null, 100, development, cancelled, metal)
         requireSupported(source, film)
         val camera = requireNotNull(cameraProfiles.forModel(source.model, source.make))
         val temperature = camera.whiteBalance.estimate(source.camMul).temperatureKelvin
@@ -271,29 +328,148 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
         val rgbRenderer = rgbContext?.let { context ->
             rgbRenderers.bounded(2, requireNotNull(rgbKey)) { RawRgbFilmRenderer(RawRgbGridBaker.bake(context.bakeParameters()), context.runtimeBw) }
         }
+        metal?.rgb = rgbRenderer
+        metal?.intensity = intensity
         val renderer = bake?.let { prepared ->
             val selected = requireNotNull(film)
             val stage = providerFor(selected)?.let { provider ->
                 if (provider.requiresAdditionalColorStage && intensity > 0) provider.colorStage(colorIntent(source, selected, intensity, development, cancelled), intensity) else null
             }
-            prepared.renderer(stage)
+            prepared.renderer(stage).also { metal?.renderer = it }
         }
         val scale = RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps)
         var normalized = ShortArray(0); var working = ShortArray(0); var encoded = ShortArray(0)
         return { input, output, _, _ ->
             val n = output.size
             if (normalized.size != n) {
-                normalized = ShortArray(n); working = ShortArray(n); encoded = ShortArray(n)
+                normalized = ShortArray(n); working = ShortArray(n)
             }
             val raw = if (input.size == n) input else input.copyOf(n)
             adjustment.applyScaledLinearRgb16ToQ15(raw, normalized, scale)
             sensor.renderQ15(normalized, working)
-            when {
-                rgbRenderer != null -> rgbRenderer.renderQ15(working, encoded, intensity)
-                renderer != null -> renderer.renderQ15(working, encoded, intensity)
-                else -> RawOriginalTone.renderQ15(working, encoded)
+            if (metal?.capture == true) {
+                metal.pixels = working
+            } else {
+                if (encoded.size != n) encoded = ShortArray(n)
+                when {
+                    rgbRenderer != null -> rgbRenderer.renderQ15(working, encoded, intensity)
+                    renderer != null -> renderer.renderQ15(working, encoded, intensity)
+                    else -> RawOriginalTone.renderQ15(working, encoded)
+                }
+                for (i in 0 until n) output[i] = encoded[i].toInt().coerceIn(0, 32767) / 32767f
             }
-            for (i in 0 until n) output[i] = encoded[i].toInt().coerceIn(0, 32767) / 32767f
+        }
+    }
+
+    /** Float linear ROMM RGB to the recovered RAW film core and wide-gamut film output. */
+    fun transformLinear(
+        sourceId: String,
+        temperatureKelvin: Float,
+        exposureBiasEv: Float = 0.84f,
+        matrixOverride: FloatArray? = null,
+        decoderRecoveryEv: Float = 0f,
+        sampleRgb: FloatArray? = null,
+        film: FilmChoice?,
+        intensity: Int,
+        development: PostProcessSettings = PostProcessSettings(),
+        cancelled: () -> Boolean = { false },
+        metal: RawMetalStage? = null,
+    ): (FloatArray, FloatArray) -> Unit {
+        require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
+        if (intensity == 0 && film != null) {
+            return transformLinear(sourceId, temperatureKelvin, exposureBiasEv, matrixOverride, decoderRecoveryEv, sampleRgb, null, 100, development, cancelled, metal)
+        }
+        val provider = film?.let { selected ->
+            providerFor(selected) ?: throw IllegalStateException("「${selected.name}」需要相机机身标定，暂不支持手机 RAW")
+        }
+        val temperature = temperatureKelvin.takeIf { it.isFinite() && it > 0f }?.coerceIn(2000f, 15000f) ?: 5500f
+        require(decoderRecoveryEv.isFinite())
+        val decoderScale = 2.0.pow(decoderRecoveryEv.toDouble())
+        require(decoderScale.isFinite() && decoderScale > 0.0)
+        // Transport compensation restores scene RGB before development. Film bake and intent
+        // continue to use the creative exposure bias, independent of the decoder setting.
+        val profile = MobileRawCalibration.forSource(sourceId)
+        val ev = ((exposureBiasEv - decoderRecoveryEv).takeIf { it.isFinite() } ?: 0.84f) + (profile?.evDelta ?: 0f)
+        val matrix = matrixOverride?.also { require(it.size == 9 && it.all(Float::isFinite)) } ?: DngRenderingProfile.sensorToWorking()
+        val extra = DngRenderingProfile.filmExtraMatrix()
+        val adjustment = PostProcessTransform.cached(development)
+
+        val rgbKey = film?.takeIf { it.id in RGB_IDS }?.let { "linear:${it.id}@rgb:${temperature.toRawBits()}:${ev.toRawBits()}" }
+        val rgbContext = rgbKey?.let { key ->
+            rgbContexts.bounded(2, key) { requireNotNull(provider).rgbContext(temperature, ev, extra, ::readCurve) }
+        }
+        val bake = film?.takeIf { rgbContext == null }?.let { selected ->
+            runtimeBakes.bounded(3, "linear:${selected.id}@${temperature.toRawBits()}:${ev.toRawBits()}") {
+                requireNotNull(provider).bake(temperature, ev, extra, ::readCurve)
+            }
+        }
+        val runtimeBw = rgbContext?.runtimeBw ?: bake?.runtimeBw ?: false
+
+        val intentId = "linear:$sourceId:$development:$ev:$decoderRecoveryEv:${matrix.contentToString()}"
+        if (intentSourceId != intentId) {
+            intentSourceId = intentId; intentSample = null; sceneRenderingIntent = null; sceneIntents.clear()
+        }
+        val sampled = sampleRgb?.takeIf { it.size >= 30 }?.let {
+            val calibrated = if (profile == null) it else FloatArray(it.size).also { dst ->
+                profile.correct(it, dst, decoderScale.toFloat())
+            }
+            FloatArray(it.size).also { sample -> adjustment.applyExtendedLinearRgb(calibrated, sample, decoderScale) }
+        }
+        val highlightControl = if (film != null && !runtimeBw && sampled != null) {
+            sceneRenderingIntent ?: run {
+                val intents = RawColorIntentEstimator.estimateIntentsLinear(
+                    sampled, matrix, ev - .84f, isCancelled = cancelled)
+                RawColorIntentEstimator.throughNativePercent(requireNotNull(intents.rendering)).also { sceneRenderingIntent = it }
+            }
+        } else 0f
+
+        val sensor = RawSensorToWorking(matrix, exposureEv = ev, highlightControl = highlightControl)
+        val rgbRenderer = rgbContext?.let { context ->
+            rgbRenderers.bounded(2, requireNotNull(rgbKey)) { RawRgbFilmRenderer(RawRgbGridBaker.bake(context.bakeParameters()), context.runtimeBw) }
+        }
+        metal?.rgb = rgbRenderer
+        metal?.intensity = intensity
+        val renderer = bake?.let { prepared ->
+            val selected = requireNotNull(film)
+            val stage = provider?.let { p ->
+                if (p.requiresAdditionalColorStage && intensity > 0) {
+                    val cIntent = if (sampled != null) {
+                        val key = "${selected.id}:${minOf(intensity, 100)}"
+                        sceneIntents[key] ?: run {
+                            val intents = RawColorIntentEstimator.estimateIntentsLinear(
+                                sampled, matrix, ev - .84f,
+                                p.scaleFilterMatrix(intensity), estimateRenderingIntent = sceneRenderingIntent == null, isCancelled = cancelled)
+                            intents.rendering?.let { sceneRenderingIntent = RawColorIntentEstimator.throughNativePercent(it) }
+                            RawColorIntentEstimator.throughNativePercent(requireNotNull(intents.scalesAndFilter)).also { sceneIntents[key] = it }
+                        }
+                    } else 0f
+                    p.colorStage(cIntent, intensity)
+                } else null
+            }
+            prepared.renderer(stage).also { metal?.renderer = it }
+        }
+
+        var developed = FloatArray(0); var working = ShortArray(0); var encoded = ShortArray(0)
+        return { input, output ->
+            val n = output.size
+            if (developed.size != n) {
+                developed = FloatArray(n); working = ShortArray(n)
+            }
+            // Output is scratch until final Q15 packing. Never mutate the shared input.
+            profile?.correct(input, output, decoderScale.toFloat())
+            adjustment.applyExtendedLinearRgb(if (profile == null) input else output, developed, decoderScale)
+            sensor.renderLinear(developed, working)
+            if (metal?.capture == true) {
+                metal.pixels = working
+            } else {
+                if (encoded.size != n) encoded = ShortArray(n)
+                when {
+                    rgbRenderer != null -> rgbRenderer.renderQ15(working, encoded, intensity)
+                    renderer != null -> renderer.renderQ15(working, encoded, intensity)
+                    else -> RawOriginalTone.renderQ15(working, encoded)
+                }
+                for (i in 0 until n) output[i] = encoded[i].toInt().coerceIn(0, 32767) / 32767f
+            }
         }
     }
 

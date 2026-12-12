@@ -4,6 +4,12 @@ package dev.cxo.filmpack.core
 interface ByteSource {
     val size: Long
     fun read(offset: Long, length: Int): ByteArray
+    /** Direct little-endian RGB16 read into caller-owned scratch. */
+    fun readShorts(offset: Long, target: ShortArray, count: Int) {
+        require(count in 0..target.size)
+        val bytes = read(offset, count * 2)
+        for (i in 0 until count) target[i] = ((bytes[2*i].toInt() and 255) or (bytes[2*i+1].toInt() shl 8)).toShort()
+    }
     fun close()
 }
 

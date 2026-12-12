@@ -30,6 +30,19 @@ class NativeGrain8Patch(
         }
     }
 
+    // Transfer the already seeded, oriented, periodic patch once per job. The
+    // callback is synchronous and treats both arrays as read-only.
+    internal val metalByteCount: Int get() = 260 * 4 + pixels.size
+    internal fun withMetalPatch(width: Int, copy: (IntArray, ByteArray) -> Unit) {
+        val header = IntArray(260)
+        header[0] = patchWidth
+        header[1] = period
+        header[2] = if (monochrome) 1 else 0
+        header[3] = width
+        amplitude.copyInto(header, 4)
+        copy(header, pixels)
+    }
+
     /**
      * Bridge from the film core's normalized internal encoded RGB to the Q15
      * grain node. This performs no ICC conversion: input and output stay in

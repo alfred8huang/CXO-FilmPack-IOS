@@ -18,12 +18,16 @@ struct RootView: View {
                 }.padding()
             } else if model.photos.isEmpty {
                 EmptyStateView()
+            } else if model.isCompositionMode {
+                CompositionModeView()
+                    .transition(.opacity)
             } else if sizeClass == .regular {
                 PadLayout()
             } else {
                 PhoneLayout()
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: model.isCompositionMode)
         .photosPicker(isPresented: $m.showPhotoPicker, selection: $pickerItems, matching: .images)
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }

@@ -9,6 +9,7 @@ private let warmGoldDot = Color(red: 0.87, green: 0.74, blue: 0.52)
 enum PhoneModule: String, CaseIterable, Identifiable {
     case film = "胶片"
     case grain = "颗粒"
+    case denoise = "降噪"
     case adjust = "后处理"
 
     var id: String { rawValue }
@@ -16,6 +17,7 @@ enum PhoneModule: String, CaseIterable, Identifiable {
         switch self {
         case .film: "film.stack"
         case .grain: "circle.dotted"
+        case .denoise: "sparkles"
         case .adjust: "slider.horizontal.3"
         }
     }
@@ -123,6 +125,7 @@ struct PhoneWorkbench: View {
     @State private var activeAdjustTab: AdjustSubTab? = .light
     @State private var filmCategory = "全部"
     @State private var confirmResetAll = false
+    @State private var showDenoiseSigma = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -135,23 +138,26 @@ struct PhoneWorkbench: View {
         .animation(.smooth(duration: 0.22), value: activeModule)
         .animation(.smooth(duration: 0.2), value: activeAdjustTab)
         .confirmationDialog("重置调色参数", isPresented: $confirmResetAll, titleVisibility: .visible) {
-            Button("重置调色与边缘（光效、颜色、曲线、边缘）", role: .destructive) {
+            Button("重置后处理（光效、颜色、曲线、降噪、透视、边缘）", role: .destructive) {
                 model.look.resetAdjustments()
-                model.message = "已重置调色与边缘"
+                model.look.denoise.model = model.preferredDenoiseModelID
+                model.message = "已重置后处理参数"
             }
             Button("重置全部参数（含胶片强度与颗粒）", role: .destructive) {
-                model.look = Look()
+                var fresh = Look()
+                fresh.denoise.model = model.preferredDenoiseModelID
+                model.look = fresh
                 model.message = "已重置全部参数"
             }
             Button("取消", role: .cancel) {}
         }
     }
 
-    // MARK: - Bottom Fixed Module Bar (3 spacious Liquid Glass capsules)
+    // MARK: - Bottom Fixed Module Bar (4 tabs + dedicated Composition entry)
 
     private var mainModuleBar: some View {
-        GlassGroup(spacing: 10) {
-            HStack(spacing: 10) {
+        GlassGroup(spacing: 6) {
+            HStack(spacing: 6) {
                 ForEach(PhoneModule.allCases) { module in
                     let selected = activeModule == module
                     let modified = isModuleModified(module)
@@ -165,11 +171,11 @@ struct PhoneWorkbench: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        VStack(spacing: 2) {
                             Image(systemName: module.icon)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: 13, weight: .semibold))
                             Text(module.rawValue)
-                                .font(.subheadline.weight(selected ? .semibold : .medium))
+                                .font(.caption2.weight(selected ? .semibold : .medium))
                         }
                         .foregroundStyle(selected ? Color.white : Color.primary)
                         .frame(maxWidth: .infinity)
@@ -179,8 +185,8 @@ struct PhoneWorkbench: View {
                                 Circle()
                                     .fill(warmGoldDot)
                                     .frame(width: 5, height: 5)
-                                    .padding(.top, 8)
-                                    .padding(.trailing, 12)
+                                    .padding(.top, 6)
+                                    .padding(.trailing, 8)
                             }
                         }
                         .contentShape(Capsule())
@@ -192,6 +198,34 @@ struct PhoneWorkbench: View {
                         tint: selected ? Color.accentColor : nil
                     )
                 }
+
+                // Dedicated Composition Mode (full-screen crop + perspective)
+                Button {
+                    activeModule = nil
+                    model.enterCompositionMode()
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "crop.rotate")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("构图")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(Color.primary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .overlay(alignment: .topTrailing) {
+                        if model.look.hasPerspectiveChanges {
+                            Circle()
+                                .fill(warmGoldDot)
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 6)
+                                .padding(.trailing, 8)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glass(in: Capsule(), interactive: true)
             }
         }
     }
@@ -200,7 +234,8 @@ struct PhoneWorkbench: View {
         switch module {
         case .film: model.look.strength != 100
         case .grain: model.look.hasGrainChanges
-        case .adjust: model.look.hasAnyAdjustChanges
+        case .denoise: model.look.hasDenoiseChanges
+        case .adjust: model.look.hasLightChanges || model.look.hasColorChanges || model.look.hasCurveChanges || model.look.hasEdgeChanges
         }
     }
 
@@ -232,9 +267,215 @@ struct PhoneWorkbench: View {
             filmInlinePanel
         case .grain:
             grainInlinePanel
+        case .denoise:
+            denoiseInlinePanel
         case .adjust:
             adjustDualTierPanel
         }
+    }
+
+    // MARK: Denoise Inline Panel (Lightweight tab on main canvas for 100-200% pinch-zoom inspection)
+
+    private func shortDenoiseModelName(_ id: String) -> String {
+        switch id {
+        case "drunet_rgb_512": "DRUNet"
+        case "nafnet_rgb_512": "NAFNet"
+        default: id
+        }
+    }
+
+    private var denoiseInlinePanel: some View {
+        let route = model.currentRawRoute
+        let canEnable = route == .cameraRaw && model.hasAnyDenoiseModel
+
+        return VStack(spacing: 8) {
+            collapseHandle
+
+            if route == .raw9Linear {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if route == .standard {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("仅相机 RAW 支持外挂 AI 降噪，普通照片保持原有管线")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else if !model.hasAnyDenoiseModel {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text("外挂 AI 降噪已暂停，不影响自动透视矫正与胶片显影。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                let enableDenoise = {
+                    if !model.isDenoiseModelAvailable(model.look.denoise.model) {
+                        model.look.denoise.model = model.preferredDenoiseModelID
+                    }
+                    if !model.look.denoise.enabled { model.look.denoise.enabled = true }
+                }
+
+                // Top single row: Master switch + Model capsule + Long-press compare
+                HStack(spacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: { canEnable && model.look.denoise.enabled },
+                        set: { newValue in
+                            guard canEnable else { return }
+                            if newValue && !model.isDenoiseModelAvailable(model.look.denoise.model) {
+                                model.look.denoise.model = model.preferredDenoiseModelID
+                            }
+                            model.look.denoise.enabled = newValue
+                        }
+                    )) {
+                        Text("AI 降噪").font(.subheadline.weight(.semibold))
+                    }
+                    .controlSize(.mini)
+                    .fixedSize()
+
+                    Menu {
+                        ForEach(model.modelSpecs, id: \.id) { spec in
+                            let available = model.isDenoiseModelAvailable(spec.id)
+                            Button {
+                                model.look.denoise.model = spec.id
+                                enableDenoise()
+                            } label: {
+                                let name = shortDenoiseModelName(spec.id)
+                                if model.look.denoise.model == spec.id {
+                                    Label(available ? name : "\(name)（未安装）", systemImage: "checkmark")
+                                } else {
+                                    Text(available ? name : "\(name)（未安装）")
+                                }
+                            }
+                            .disabled(!available)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(shortDenoiseModelName(model.look.denoise.model))
+                                .font(.caption2.weight(.semibold))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                    }
+
+                    Spacer(minLength: 0)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                            .font(.caption2)
+                        Text("长按对比")
+                            .font(.caption2.weight(.medium))
+                    }
+                    .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+                    .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                        model.showOriginal = $0
+                    })
+                }
+
+                if model.look.denoise.enabled {
+                    VStack(spacing: 6) {
+                        CompactParamSlider(
+                            title: "色度降噪",
+                            value: model.floatBinding(\.denoise.chroma_strength),
+                            range: 0...1,
+                            step: 0.01,
+                            defaultValue: 0.85,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enableDenoise
+                        )
+                        CompactParamSlider(
+                            title: "亮度降噪",
+                            value: model.floatBinding(\.denoise.luma_strength),
+                            range: 0...1,
+                            step: 0.01,
+                            defaultValue: 0.35,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enableDenoise
+                        )
+
+                        if model.look.denoise.model == "drunet_rgb_512" {
+                            DisclosureGroup(isExpanded: $showDenoiseSigma) {
+                                VStack(spacing: 6) {
+                                    Toggle("Auto ISO 噪点估计", isOn: Binding(
+                                        get: { model.look.denoise.sigma == nil },
+                                        set: { auto in
+                                            model.look.denoise.sigma = auto ? nil : 0.02
+                                            enableDenoise()
+                                        }
+                                    ))
+                                    .font(.caption)
+                                    .controlSize(.mini)
+
+                                    if model.look.denoise.sigma != nil {
+                                        CompactParamSlider(
+                                            title: "Sigma",
+                                            value: Binding(
+                                                get: { Double(model.look.denoise.sigma ?? 0.02) },
+                                                set: { model.look.denoise.sigma = Float($0) }
+                                            ),
+                                            range: 0.005...0.5,
+                                            step: 0.005,
+                                            defaultValue: 0.02,
+                                            format: { String(format: "%.3f", $0) },
+                                            onModify: enableDenoise
+                                        )
+                                    }
+                                }
+                                .padding(.top, 4)
+                            } label: {
+                                HStack {
+                                    Text("Sigma / Auto ISO")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(model.look.denoise.sigma.map { String(format: "%.3f", $0) } ?? "Auto")
+                                        .font(.caption2)
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .tint(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     // MARK: Film Inline Panel

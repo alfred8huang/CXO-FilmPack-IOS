@@ -1,0 +1,68 @@
+{
+  "DSC01791": {
+    "maxReconstructionError": 3.054828360316009e-05,
+    "baseline": {
+      "meanDE76": 3.86174,
+      "p95": 4.77916,
+      "midEV": -0.08328,
+      "highCount": 166,
+      "highDE76": 25.9803,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "candidate": {
+      "meanDE76": 2.12196,
+      "p95": 2.86655,
+      "midEV": -0.0872,
+      "highCount": 166,
+      "highDE76": 26.17323,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "evDelta": 0.0
+  },
+  "DSC01841": {
+    "maxReconstructionError": 3.054799437507416e-05,
+    "baseline": {
+      "meanDE76": 2.95325,
+      "p95": 5.32606,
+      "midEV": 0.01306,
+      "highCount": 270,
+      "highDE76": 0.60496,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "candidate": {
+      "meanDE76": 0.94536,
+      "p95": 2.39385,
+      "midEV": 0.0006,
+      "highCount": 270,
+      "highDE76": 0.32128,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "evDelta": 0.0
+  },
+  "DSC01842": {
+    "maxReconstructionError": 3.054789432754834e-05,
+    "baseline": {
+      "meanDE76": 2.98512,
+      "p95": 5.24936,
+      "midEV": 0.00913,
+      "highCount": 0,
+      "highDE76": null,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "candidate": {
+      "meanDE76": 0.90859,
+      "p95": 2.30357,
+      "midEV": 0.00328,
+      "highCount": 0,
+      "highDE76": null,
+      "skinDE76": null,
+      "nearWhiteFraction": 0.0
+    },
+    "evDelta": 0.0
+  }
+}

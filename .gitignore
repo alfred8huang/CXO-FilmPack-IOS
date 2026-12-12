@@ -25,3 +25,4 @@ iOS/CXOFilmPack.xcodeproj/xcuserdata/
 
 # --- Large binary asset packs (distributed separately) ---
 *.cxograinpack
+*.mlpackage/
