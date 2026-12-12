@@ -56,7 +56,7 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 
 ## Features
 
-- **CXO FilmPack 1.1.0 Engine + Metal Acceleration:** 153 films and styles with search, favorites, thumbnail previews, adjustable strength, and Metal GPU color/grain acceleration.
+- **CXO FilmPack 1.1.0 Engine + Metal GPU Rendering Optimization:** 153 films and styles with search, favorites, thumbnail previews, and adjustable strength. A fused Metal compute pipeline (`cxoFilm` / `cxoOutput` / `cxoNoiseMix`) offloads RGB/HSV film shading, grain synthesis, tetrahedral WideGamut-to-sRGB output CMM, and luma/chroma denoise blending to the GPU using double-buffered tiles (overlapping CPU tile prep with GPU shading), backed by startup SHA-256 kernel verification and automatic CPU fallback.
 - **Dual RAW Pipelines:**
   - **Standard Camera RAW (LibRaw + Body Calibration):** Decodes into the calibrated linear working space with full support for open-source AI denoising and automatic perspective correction.
   - **RAW 9 (Apple ProRAW / Project Indigo DNG):** Uses Apple linear floating-point RAW and DNG 1.7 Metal development; supports automatic perspective correction while bypassing external AI denoising by design.

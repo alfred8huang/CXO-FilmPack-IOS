@@ -56,7 +56,7 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 
 ## 核心功能
 
-- **CXO FilmPack 1.1.0 引擎与 Metal 加速**：153 项胶片与风格，支持搜索、收藏、胶片缩略图预览、强度调整以及 Metal GPU 色彩与颗粒渲染加速。
+- **CXO FilmPack 1.1.0 引擎与 Metal GPU 渲染优化**：153 项胶片与风格，支持搜索、收藏、胶片缩略图预览与强度调整；新增融合式 Metal Compute 管线（`cxoFilm` / `cxoOutput` / `cxoNoiseMix`），将 RGB/HSV 胶片显影、颗粒叠加、WideGamut → sRGB 四面体输出 CMM 及 AI 降噪亮度/色度混合下沉至 GPU，并通过双缓冲瓦片实现 CPU 准备与 GPU 着色并行，启动时执行内核 SHA-256 精度自检并在异常时无缝回退 CPU。
 - **双轨 RAW 显影管线**：
   - **标准相机 RAW（LibRaw + 机身标定）**：使用 LibRaw 与机身标定数据进入线性工作空间，完整支持开源 AI 降噪与自动透视矫正。
   - **RAW 9（Apple ProRAW / Project Indigo DNG）**：走 Apple 线性浮点直通与 DNG 1.7 Metal 显影，支持自动透视矫正，外挂 AI 降噪自动旁路（界面提示 `RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路`）。
