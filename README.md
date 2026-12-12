@@ -60,7 +60,7 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 - **双轨 RAW 显影管线**：
   - **标准相机 RAW（LibRaw + 机身标定）**：使用 LibRaw 与机身标定数据进入线性工作空间，完整支持开源 AI 降噪与自动透视矫正。
   - **RAW 9（Apple ProRAW / Project Indigo DNG）**：走 Apple 线性浮点直通与 DNG 1.7 Metal 显影，支持自动透视矫正，外挂 AI 降噪自动旁路（界面提示 `RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路`）。
-- **开源 AI 降噪（Core ML）**：基于线性对数域 `512×512` 重叠分块与可分离 Hann 融合，支持亮度/色度独立降噪强度与 `DRUNet` Auto ISO / Sigma 控制；拖动滑块时跳过推理以保持流畅交互，全分辨率导出时异步执行并实时展示阶段进度。未检测到权重时自动安全降级，不影响透视与显影。
+- **开源 AI 降噪（Core ML）**：支持 `DRUNet` 与 `NAFNet` 双模型，基于线性对数域 `512×512` 重叠分块与可分离 Hann 融合，支持亮度/色度独立降噪强度与 `DRUNet` Auto ISO / Sigma 控制；拖动滑块时跳过推理以保持流畅交互，全分辨率导出时异步执行并实时展示阶段进度。未检测到权重时自动安全降级，不影响透视与显影。
 - **全屏构图与自动透视矫正**：集成可拖拽裁切框、12 种画幅预设与一键横竖翻转、回零吸附旋转拨盘（`-45° ~ +45°`），以及基于 LSD 消失点的自动透视分析（`关闭 / 垂直 / 水平 / 全自动`、矫正强度、自动去黑边、一键锁定预览角度与手动俯仰/滚转/偏航微调）。
 - **颗粒与后处理**：99 种内置真实胶片颗粒，支持曝光、对比度、高光/阴影、色温/色调等调色参数，以及漏光与边缘做旧效果。
 - **批量工作流与索引图**：支持分模块复制/粘贴设置、一键同步全部照片、批量导出与生成多图索引图（Contact Sheet）。
@@ -80,7 +80,7 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 
 项目使用 **SwiftUI（iOS / iPadOS）**、**Kotlin Multiplatform（共享核心）**、**Metal** 与 **Core ML**。
 
-> **大体积资源包说明**：`Assets/native-grain8-v1.cxograinpack`（约 130 MB）与 `Assets/drunet_rgb_512.mlpackage`（约 125 MB）均超过 GitHub 单文件 100 MB 限制，已通过 `.gitignore` 排除。首次构建前请从 Release 获取并放入 `Assets/` 目录，或使用 `scripts/export_denoise_models.py` 自行转换导出 Core ML 模型。
+> **大体积资源包说明**：`Assets/native-grain8-v1.cxograinpack`（约 124 MB）、`Assets/drunet_rgb_512.mlpackage`（约 125 MB）与 `Assets/nafnet_rgb_512.mlpackage`（约 112 MB，NAFNet-SIDD-width32）均超过 GitHub 单文件 100 MB 限制，已通过 `.gitignore` 排除。首次构建前请从 Release 获取并放入 `Assets/` 目录，或使用 `scripts/export_denoise_models.py` 自行转换导出 Core ML 模型。
 
 ```sh
 # 1. 编译 Kotlin Multiplatform 共享框架（CxoShared）

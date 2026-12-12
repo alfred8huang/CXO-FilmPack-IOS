@@ -60,7 +60,7 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 - **Dual RAW Pipelines:**
   - **Standard Camera RAW (LibRaw + Body Calibration):** Decodes into the calibrated linear working space with full support for open-source AI denoising and automatic perspective correction.
   - **RAW 9 (Apple ProRAW / Project Indigo DNG):** Uses Apple linear floating-point RAW and DNG 1.7 Metal development; supports automatic perspective correction while bypassing external AI denoising by design.
-- **Open-Source AI Denoising (Core ML):** Linear log-encoded `512×512` tiled inference with separable Hann blending, independent chroma/luma strength sliders, and `DRUNet` Auto ISO / Sigma control. Skips neural inference during interactive slider drags and runs asynchronously at full resolution with stage progress on export.
+- **Open-Source AI Denoising (Core ML):** Dual-model support (`DRUNet` and `NAFNet`) using linear log-encoded `512×512` tiled inference with separable Hann blending, independent chroma/luma strength sliders, and `DRUNet` Auto ISO / Sigma control. Skips neural inference during interactive slider drags and runs asynchronously at full resolution with stage progress on export.
 - **Full-Screen Composition & Auto Perspective:** Interactive crop frame, 12 aspect presets + orientation flip, snap-to-zero rotation dial (`-45° ~ +45°`), and LSD vanishing-point perspective rectification (`Off / Vertical / Horizontal / Auto`, strength, auto-crop, pose lock, and manual pitch/roll/yaw fine-tune).
 - **Grain & Finishing:** 99 bundled grain types, exposure/contrast/tone adjustments, plus light leaks and edge defects.
 - **Batch Tools & Contact Sheet:** Modular copy/paste, one-tap sync across all photos, batch export, and contact sheet creation.
@@ -80,7 +80,7 @@ Exports are SDR sRGB; TIFF output is 8-bit uncompressed RGB. Seven of the 153 fi
 
 The project uses **SwiftUI (iOS / iPadOS)**, **Kotlin Multiplatform (`shared/`)**, **Metal**, and **Core ML**.
 
-> **Large asset packs:** `Assets/native-grain8-v1.cxograinpack` (~130 MB) and `Assets/drunet_rgb_512.mlpackage` (~125 MB) exceed GitHub's 100 MB per-file limit and are excluded via `.gitignore`. Obtain them from Releases and place them in `Assets/`, or convert Core ML weights with `scripts/export_denoise_models.py`.
+> **Large asset packs:** `Assets/native-grain8-v1.cxograinpack` (~124 MB), `Assets/drunet_rgb_512.mlpackage` (~125 MB), and `Assets/nafnet_rgb_512.mlpackage` (~112 MB, NAFNet-SIDD-width32) exceed GitHub's 100 MB per-file limit and are excluded via `.gitignore`. Obtain them from Releases and place them in `Assets/`, or convert Core ML weights with `scripts/export_denoise_models.py`.
 
 ```sh
 # 1. Build the Kotlin Multiplatform shared framework (CxoShared)
