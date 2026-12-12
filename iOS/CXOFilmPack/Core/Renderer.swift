@@ -116,8 +116,7 @@ final class QueuedJob: @unchecked Sendable {
             defer { os_signpost(.end, log: rawTrace, name: "Load pixels", signpostID: traceID) }
             src = try input()
         }
-        if let options, src.cameraRaw != nil || src.linearRaw != nil,
-           options.enabled(camera: src.cameraRaw != nil && src.linearRaw == nil, interactive: priority != .export) {
+        if let options, options.enabled(camera: src.supportsAIDenoise, interactive: priority != .export) {
             source = try PhotoBackend.render(src, runtime, film, look, options, priority != .export, ticket)
             return
         }

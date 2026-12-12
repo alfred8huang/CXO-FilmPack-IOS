@@ -54,6 +54,8 @@ struct PixelBuffer: @unchecked Sendable {
         return data.subdata(in: (top * width * bytesPerPixel)..<((top + rows) * width * bytesPerPixel))
     }
 
+    var supportsAIDenoise: Bool { cameraRaw?.isSingleFrame == true && linearRaw == nil }
+
     var bytesPerPixel: Int { isFloat ? 16 : (is16 ? 8 : 4) }
 
     func cgImage() -> CGImage? {
@@ -96,11 +98,13 @@ final class CameraRawSource: @unchecked Sendable {
     let model: String, make: String
     let rawBps: Int32, maximumAfterProcess: Int32
     let camMul: [Float]
+    let isSingleFrame: Bool
 
 #if canImport(CxoRaw)
     init(cacheURL: URL, info: cxo_raw_info) {
         self.cacheURL = cacheURL
         width = Int(info.width); height = Int(info.height)
+        isSingleFrame = info.raw_count == 1
         var modelBytes = info.model, makeBytes = info.make
         model = withUnsafeBytes(of: &modelBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
         make = withUnsafeBytes(of: &makeBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
@@ -126,6 +130,7 @@ final class SourceImage: @unchecked Sendable {
     let isRaw: Bool
     let properties: [String: Any]
     let pixelSize: (width: Int, height: Int)
+    private var bitmapPreview: PixelBuffer?
     private var cameraCache: CameraRawSource?
     private var rawBuffers: [Int: PixelBuffer] = [:]
     private var linearBuffers: [Int: PixelBuffer] = [:]
@@ -210,13 +215,16 @@ final class SourceImage: @unchecked Sendable {
                 }
                 guard status == 0 else { throw AppError.message("RAW 缓存读取失败") }
                 let buffer = PixelBuffer(width: Int(w), height: Int(h), data: data, is16: true, cameraRaw: raw)
-                if maxEdge == 180 || maxEdge == 360 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
+                if maxEdge == 180 || maxEdge == 360 || maxEdge == 1024 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
                 return buffer
             }
         }
         #endif
         if isRaw { throw AppError.message("LibRaw 不支持该格式或缺少机身标定") }
-        return try bitmapBuffer(edge: edge)
+        if maxEdge == 1024, let bitmapPreview { return bitmapPreview }
+        let bitmap = try bitmapBuffer(edge: edge)
+        if maxEdge == 1024 { bitmapPreview = bitmap }
+        return bitmap
     }
 
     private static let linearProPhotoSpace = CGColorSpace(name: CGColorSpace.rommrgb)
@@ -292,7 +300,7 @@ final class SourceImage: @unchecked Sendable {
                 sampleWidth: sample?.width ?? 0,
                 sampleHeight: sample?.height ?? 0
             )
-            if edge == 180 || edge == 360 || edge == 2000 { linearBuffers[edge] = buffer }
+            if edge == 180 || edge == 360 || edge == 1024 || edge == 2000 { linearBuffers[edge] = buffer }
             return buffer
         }
     }

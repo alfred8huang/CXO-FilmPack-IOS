@@ -30,7 +30,15 @@ enum RenderStatus: Equatable {
 enum RawRoute: Equatable {
     case cameraRaw   // standard camera RAW (LibRaw): denoise + perspective supported
     case raw9Linear  // ProRAW / Indigo (Apple linear RAW): denoise bypassed, perspective supported
-    case standard    // JPEG/HEIC/PNG: ordinary renderer
+    case multiFrameRaw
+    case standard    // JPEG/HEIC/PNG
+
+    init(_ buffer: PixelBuffer) {
+        if buffer.linearRaw != nil { self = .raw9Linear }
+        else if buffer.supportsAIDenoise { self = .cameraRaw }
+        else if buffer.cameraRaw != nil { self = .multiFrameRaw }
+        else { self = .standard }
+    }
 }
 
 /// One open photograph with its own film and look.
@@ -47,11 +55,7 @@ struct Photo: Identifiable {
     var sheetVertical = false        // contact sheet: stay upright (centre-cropped) instead of turning into the window
     var sheetCrop = SheetCrop()      // contact sheet: the user's framing
 
-    var rawRoute: RawRoute {
-        if thumb.linearRaw != nil { return .raw9Linear }
-        if thumb.cameraRaw != nil { return .cameraRaw }
-        return .standard
-    }
+    let rawRoute: RawRoute
 }
 
 @MainActor @Observable
@@ -336,18 +340,24 @@ final class EditorModel {
                 importProgress = "正在导入 \(n + 1) / \(items.count)…"
                 do {
                     let source = try await Task.detached(priority: .userInitiated) { try SourceImage(url: item.url) }.value
+                    // Rendering the original produces a display bitmap without RAW metadata.
+                    var route = RawRoute.standard
                     let decoded = await queue.run(priority: .strip, runtime: runtime, film: nil, look: Look(),
-                                                  input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline) },
-                                                  finish: { $0 })
+                                                  input: {
+                        let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
+                        route = RawRoute(buffer)
+                        return buffer
+                    }, finish: { ($0, route) })
                     let thumb: PixelBuffer
+                    let rawRoute: RawRoute
                     switch decoded {
-                    case .success(let buffer?): thumb = buffer
+                    case .success(let pair?): (thumb, rawRoute) = pair
                     case .success(nil): continue
                     case .failure(let error): throw error
                     }
                     var initialLook = Look()
                     initialLook.denoise.model = preferredDenoiseModelID
-                    let photo = Photo(source: source, name: item.name, thumb: thumb, originalThumb: thumb.uiImage(), look: initialLook, filmID: defaultFilm)
+                    let photo = Photo(source: source, name: item.name, thumb: thumb, originalThumb: thumb.uiImage(), look: initialLook, filmID: defaultFilm, rawRoute: rawRoute)
                     added.append(photo)
                 } catch {
                     message = "\(item.name)：\(error.localizedDescription)"
@@ -547,15 +557,25 @@ final class EditorModel {
         }
     }
 
+    private func compositionOptions(for photo: Photo) -> PhotoOptions? {
+        guard photo.look.perspective.appliesGeometry else { return nil }
+        var options = PhotoOptions()
+        options.perspective = photo.look.perspective
+        options.readExif(photo.source)
+        return options
+    }
+
     private func refreshStrip(_ id: UUID) {
         guard let runtime, let i = photos.firstIndex(where: { $0.id == id }),
               let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return }
         let source = photos[i].source, look = photos[i].look
+        let options = compositionOptions(for: photos[i])
         let pipeline = cameraRawPipeline
         let rawMode = RawPipeline(rawValue: pipeline) ?? .original
         Task { [weak self] in
             guard let self else { return }
             let r = await self.queue.run(priority: .strip, key: "strip-\(id)", runtime: runtime, film: film, look: look,
+                                         options: options,
                                          input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
             if case .success(let image?) = r, let j = self.photos.firstIndex(where: { $0.id == id }),
                self.photos[j].look == look, self.photos[j].filmID == film.id, self.cameraRawPipeline == pipeline {
@@ -597,10 +617,10 @@ final class EditorModel {
         guard let runtime, let film = selectedFilm, let photo = currentPhoto, let photoID = currentID else { return }
         let look = self.look
         let route = photo.rawRoute
-        let perspectiveActive = route != .standard && look.perspective.mode != .off && look.perspective.strength != 0
+        let perspectiveActive = look.perspective.appliesGeometry
         let denoiseActive = route == .cameraRaw && look.denoise.enabled
         let usePhotoPreview = perspectiveActive || denoiseActive
-        if !perspectiveActive { currentPose = nil }
+        if !look.perspective.correctsPerspective { currentPose = nil }
         guard usePhotoPreview || previewBuffer != nil else { return }
         let buffer = previewBuffer
         renderTask?.cancel()                     // supersedes a queued or running preview (latest wins)
@@ -727,10 +747,8 @@ final class EditorModel {
                 .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: " ", with: "_")
             let stamp = UUID().uuidString
             let route = photo.rawRoute
-            let usePhotoPipeline = route != .standard && (
-                (route == .cameraRaw && photo.look.denoise.enabled) ||
-                (photo.look.perspective.mode != .off && photo.look.perspective.strength != 0)
-            )
+            let usePhotoPipeline = photo.look.perspective.appliesGeometry ||
+                (route == .cameraRaw && photo.look.denoise.enabled)
             if usePhotoPipeline {
                 let photoOptions = makePhotoOptions(look: photo.look, route: route, photoID: photo.id) { [weak self] stage, fraction in
                     Task { @MainActor [weak self] in
@@ -870,6 +888,7 @@ final class EditorModel {
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
             let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
+                                    options: compositionOptions(for: photo),
                                     input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, pipeline: rawMode) },
                                     finish: { (b: PixelBuffer) -> PixelBuffer in b })
             switch r {

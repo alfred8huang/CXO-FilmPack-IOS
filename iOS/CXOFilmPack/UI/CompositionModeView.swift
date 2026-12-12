@@ -78,10 +78,6 @@ struct CompositionModeView: View {
         isDraggingDial || isDraggingPerspective || isDraggingCrop
     }
 
-    private var isRawSupported: Bool {
-        model.currentRawRoute != .standard
-    }
-
     private var hasChanges: Bool {
         model.look.perspective != PerspectiveConfig()
     }
@@ -200,25 +196,16 @@ struct CompositionModeView: View {
                         .position(x: imgRect.midX, y: imgRect.midY)
                 }
 
-                if isRawSupported {
-                    CropOverlayView(
-                        imageRect: imgRect,
-                        cropBox: $cropBox,
-                        isDraggingCrop: $isDraggingCrop,
-                        lockedAspect: activeLockedAspectForOverlay(imageAspect: Double(imgRatio)),
-                        denseGrid: showArchitecturalGrid,
-                        onCommitCrop: { finalBox in
-                            commitInteractiveCrop(finalBox, imageAspect: Double(imgRatio))
-                        }
-                    )
-                } else {
-                    Text("仅 RAW 照片支持裁切与透视矫正")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.72), in: Capsule())
-                }
+                CropOverlayView(
+                    imageRect: imgRect,
+                    cropBox: $cropBox,
+                    isDraggingCrop: $isDraggingCrop,
+                    lockedAspect: activeLockedAspectForOverlay(imageAspect: Double(imgRatio)),
+                    denseGrid: showArchitecturalGrid,
+                    onCommitCrop: { finalBox in
+                        commitInteractiveCrop(finalBox, imageAspect: Double(imgRatio))
+                    }
+                )
             }
             .overlay(alignment: .topTrailing) {
                 if model.isRendering {
@@ -285,7 +272,6 @@ struct CompositionModeView: View {
                                     )
                             }
                             .buttonStyle(.plain)
-                            .disabled(!isRawSupported)
                         }
                     }
                     .padding(.leading, 16)
@@ -297,12 +283,10 @@ struct CompositionModeView: View {
                 } label: {
                     Image(systemName: "rectangle.portrait.rotate")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isRawSupported ? Color.primary : Color.secondary)
                         .frame(width: 34, height: 30)
                         .background(Color.white.opacity(0.1), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(!isRawSupported)
                 .padding(.trailing, 14)
                 .accessibilityLabel("横竖翻转")
             }
@@ -311,12 +295,10 @@ struct CompositionModeView: View {
                 angle: Binding(
                     get: { model.look.perspective.rotation_deg },
                     set: { newAngle in
-                        ensureGeometryEnabledForCropOrRotate()
                         model.look.perspective.rotation_deg = newAngle
                     }
                 ),
-                isDragging: $isDraggingDial,
-                disabled: !isRawSupported
+                isDragging: $isDraggingDial
             )
             .padding(.horizontal, 16)
         }
@@ -329,32 +311,12 @@ struct CompositionModeView: View {
         let uiMode = Binding<CompositionPerspectiveMode>(
             get: { CompositionPerspectiveMode.from(m.look.perspective) },
             set: { newMode in
-                guard isRawSupported else { return }
-                switch newMode {
-                case .off:
-                    let hasFrameAdjust = abs(m.look.perspective.rotation_deg) > 0.01
-                        || m.look.perspective.aspect != nil
-                        || m.look.perspective.zoom > 1.001
-                    if hasFrameAdjust {
-                        m.look.perspective.mode = .full
-                        m.look.perspective.strength = 1.0
-                        m.look.perspective.manual_pitch = 0
-                        m.look.perspective.manual_roll = 0
-                        m.look.perspective.manual_yaw = 0
-                    } else {
-                        m.look.perspective.mode = .off
-                        m.look.perspective.manual_pitch = nil
-                        m.look.perspective.manual_roll = nil
-                        m.look.perspective.manual_yaw = nil
-                    }
-                case .vertical, .horizontal, .auto:
-                    m.look.perspective.mode = newMode.backendMode
-                    m.look.perspective.manual_pitch = nil
-                    m.look.perspective.manual_roll = nil
-                    m.look.perspective.manual_yaw = nil
-                    if m.look.perspective.strength <= 0.001 {
-                        m.look.perspective.strength = 0.85
-                    }
+                m.look.perspective.mode = newMode.backendMode
+                m.look.perspective.manual_pitch = nil
+                m.look.perspective.manual_roll = nil
+                m.look.perspective.manual_yaw = nil
+                if newMode != .off && m.look.perspective.strength <= 0.001 {
+                    m.look.perspective.strength = 0.85
                 }
             }
         )
@@ -367,9 +329,8 @@ struct CompositionModeView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .disabled(!isRawSupported)
 
-                if uiMode.wrappedValue != .off && isRawSupported {
+                if uiMode.wrappedValue != .off {
                     GridAwareSlider(
                         title: "矫正强度",
                         value: model.doubleBinding(\.perspective.strength),
@@ -469,15 +430,6 @@ struct CompositionModeView: View {
 
     // MARK: - Geometry Helpers
 
-    private func ensureGeometryEnabledForCropOrRotate() {
-        guard model.look.perspective.mode == .off else { return }
-        model.look.perspective.mode = .full
-        model.look.perspective.strength = 1.0
-        model.look.perspective.manual_pitch = 0
-        model.look.perspective.manual_roll = 0
-        model.look.perspective.manual_yaw = 0
-    }
-
     private func syncSelectedAspectFromModel() {
         guard let aspect = model.look.perspective.aspect else {
             selectedAspectID = isFreeAspect ? "free" : "orig"
@@ -501,7 +453,6 @@ struct CompositionModeView: View {
     }
 
     private func applyAspectOption(_ option: CompositionAspectOption) {
-        guard isRawSupported else { return }
         selectedAspectID = option.id
         isFreeAspect = option.isFree
         if option.id == "orig" {
@@ -509,10 +460,7 @@ struct CompositionModeView: View {
             model.look.perspective.zoom = 1.0
             model.look.perspective.pan_x = 0.0
             model.look.perspective.pan_y = 0.0
-        } else if option.isFree {
-            ensureGeometryEnabledForCropOrRotate()
         } else if let ratio = option.ratio {
-            ensureGeometryEnabledForCropOrRotate()
             model.look.perspective.aspect = ratio
         }
         cropBox = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -520,8 +468,6 @@ struct CompositionModeView: View {
     }
 
     private func flipAspectOrientation() {
-        guard isRawSupported else { return }
-        ensureGeometryEnabledForCropOrRotate()
         let current = model.look.perspective.aspect ?? sourceAspectRatio
         let flipped = min(20.0, max(0.05, 1.0 / max(0.05, current)))
         model.look.perspective.aspect = flipped
@@ -530,13 +476,11 @@ struct CompositionModeView: View {
     }
 
     private func commitInteractiveCrop(_ box: CGRect, imageAspect: Double) {
-        guard isRawSupported else { return }
         let w = max(0.12, min(1.0, Double(box.width)))
         let h = max(0.12, min(1.0, Double(box.height)))
         let moved = abs(w - 1.0) > 0.005 || abs(h - 1.0) > 0.005 || abs(Double(box.minX)) > 0.005 || abs(Double(box.minY)) > 0.005
         guard moved else { return }
 
-        ensureGeometryEnabledForCropOrRotate()
         if isFreeAspect {
             let newAspect = min(20.0, max(0.05, (w * imageAspect) / h))
             model.look.perspective.aspect = newAspect
@@ -778,7 +722,6 @@ private struct CropOverlayView: View {
 private struct RotationDialView: View {
     @Binding var angle: Double
     @Binding var isDragging: Bool
-    var disabled = false
 
     @State private var startAngle: Double?
     @State private var lastSnapZero = false
@@ -791,7 +734,7 @@ private struct RotationDialView: View {
     var body: some View {
         VStack(spacing: 4) {
             Button {
-                guard !disabled, abs(angle) > 0.01 else { return }
+                guard abs(angle) > 0.01 else { return }
                 angle = 0
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             } label: {
@@ -844,7 +787,6 @@ private struct RotationDialView: View {
                 .gesture(
                     DragGesture(minimumDistance: 1)
                         .onChanged { value in
-                            guard !disabled else { return }
                             if startAngle == nil {
                                 startAngle = angle
                                 isDragging = true
@@ -878,7 +820,6 @@ private struct RotationDialView: View {
                 )
             }
             .frame(height: 30)
-            .opacity(disabled ? 0.35 : 1)
         }
     }
 }

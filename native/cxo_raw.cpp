@@ -169,6 +169,7 @@ extern "C" int cxo_raw_decode_camera(const char *in, const char *out, cxo_raw_in
         check(raw.open_file(in), "RAW metadata");
         const auto sizes = raw.imgdata.sizes;
         info->raw_bps = raw.imgdata.color.raw_bps;
+        info->raw_count = raw.imgdata.idata.raw_count;
         std::snprintf(info->model, sizeof(info->model), "%s", raw.imgdata.idata.model);
         std::snprintf(info->make, sizeof(info->make), "%s", raw.imgdata.idata.make);
         if (!raw.imgdata.idata.filters || !validSize(sizes.width, sizes.height))

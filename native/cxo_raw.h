@@ -10,6 +10,7 @@ typedef struct {
     uint32_t black, maximum_after_process, data_maximum, warnings;
     float cam_mul[4], pre_mul[4];
     char model[128], make[128];
+    unsigned raw_count;
 } cxo_raw_info;
 
 /* Metadata only: 1 = mosaic camera RAW, 2 = linear RAW (always Apple decode), 0 = not recognized. */

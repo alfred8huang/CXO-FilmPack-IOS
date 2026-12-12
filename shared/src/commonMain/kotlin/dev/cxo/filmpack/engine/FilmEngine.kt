@@ -88,7 +88,7 @@ class RenderJob internal constructor(
     }
 
     internal fun wideBand(linear: Boolean, top: Int, rows: Int): FloatArray {
-        require(supportsMetalOutput && rows > 0 && top in 0..height-rows)
+        require(rows > 0 && top in 0..height-rows)
         val n = width * rows * 3
         if (working.size != n) working = FloatArray(n)
         if (linear) requireNotNull(applyLinear)(rawFloat, working)
@@ -134,7 +134,7 @@ class RenderJob internal constructor(
         return finishOutput(output, alphas, top, rows)
     }
 
-    private fun finishOutput(output: FloatArray, alphas: IntArray?, top: Int, rows: Int): IntArray {
+    internal fun finishOutput(output: FloatArray, alphas: IntArray?, top: Int, rows: Int): IntArray {
         val count = width * rows
         if (!bypassCmm) {
             grain?.renderSourceLayout(output, output, width, 0, top)

@@ -304,12 +304,12 @@ struct PhoneWorkbench: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if route == .standard {
+            } else if route != .cameraRaw {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("仅相机 RAW 支持外挂 AI 降噪，普通照片保持原有管线")
+                    Text("仅 LibRaw 单帧相机 RAW 支持外挂 AI 降噪")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)

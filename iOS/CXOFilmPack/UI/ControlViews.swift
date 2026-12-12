@@ -154,12 +154,12 @@ struct DenoiseSection: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            } else if route == .standard {
+            } else if route != .cameraRaw {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("仅相机 RAW 支持外挂 AI 降噪，普通照片保持原有管线")
+                    Text("仅 LibRaw 单帧相机 RAW 支持外挂 AI 降噪")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -318,9 +318,9 @@ struct CompositionEntryCard: View {
 
     private var summary: String {
         let p = model.look.perspective
-        if p.mode == .off { return "未调整" }
+        if !p.appliesGeometry { return "未调整" }
         var parts: [String] = []
-        if p.mode != .full || p.manual_pitch != 0 || p.manual_roll != 0 || p.manual_yaw != 0 {
+        if p.correctsPerspective && (p.mode != .full || p.manual_pitch != 0 || p.manual_roll != 0 || p.manual_yaw != 0) {
             parts.append("透视 \(p.mode.title) \(Int((p.strength * 100).rounded()))%")
         }
         if abs(p.rotation_deg) > 0.05 {

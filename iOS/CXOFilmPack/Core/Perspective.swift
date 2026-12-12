@@ -14,6 +14,12 @@ struct PerspectiveConfig: Codable {
   var auto_crop = true
   var aspect: Double? = nil
   var zoom = 1.0, pan_x = 0.0, pan_y = 0.0
+
+  var correctsPerspective: Bool { mode != .off && strength != 0 }
+  var appliesGeometry: Bool {
+    correctsPerspective || rotation_deg != 0 || aspect != nil || zoom != 1
+      || pan_x != 0 || pan_y != 0
+  }
 }
 struct Pose {
   var pitch_deg = 0.0, roll_deg = 0.0, yaw_deg = 0.0, focal_length_px = 0.0, confidence = 0.0
@@ -251,14 +257,14 @@ struct Warp {
     guard (0...1).contains(c.strength), (0.05...20).contains(aspect), (1...50).contains(c.zoom),
       [c.pan_x, c.pan_y].allSatisfy({ abs($0) <= 1 }), pose.focal_length_px > 0
     else { throw HookError.invalid }
-    let pitch = c.manual_pitch ?? (c.mode == .horizontal ? 0 : pose.pitch_deg)
-    let yaw = c.manual_yaw ?? (c.mode == .vertical ? 0 : pose.yaw_deg)
-    let roll = c.manual_roll ?? pose.roll_deg
+    let pitch = c.correctsPerspective ? (c.manual_pitch ?? (c.mode == .horizontal ? 0 : pose.pitch_deg)) : 0
+    let yaw = c.correctsPerspective ? (c.manual_yaw ?? (c.mode == .vertical ? 0 : pose.yaw_deg)) : 0
+    let roll = c.correctsPerspective ? (c.manual_roll ?? pose.roll_deg) : 0
     guard [pitch, yaw, roll, c.rotation_deg].allSatisfy({ abs($0) <= 45 }) else {
       throw HookError.unsafeWarp
     }
     let t = c.strength * deg
-    let R = rotation(0, 0, c.rotation_deg * t) * rotation(yaw * t, pitch * t, roll * t).transpose
+    let R = rotation(0, 0, c.rotation_deg * deg) * rotation(yaw * t, pitch * t, roll * t).transpose
     let k = Mat(
       columns: (
         V(pose.focal_length_px, 0, 0), V(0, pose.focal_length_px, 0),

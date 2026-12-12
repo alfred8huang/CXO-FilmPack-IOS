@@ -123,7 +123,7 @@ struct Look: Equatable {
         denoise.enabled
     }
     var hasPerspectiveChanges: Bool {
-        perspective.mode != .off
+        perspective.appliesGeometry
     }
     var hasAnyAdjustChanges: Bool {
         hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges || hasDenoiseChanges || hasPerspectiveChanges

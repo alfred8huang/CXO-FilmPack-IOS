@@ -22,7 +22,7 @@ struct PhotoOptions {
   }
   func enabled(camera: Bool, interactive: Bool) -> Bool {
     denoise.active(camera: camera, interactive: interactive)
-      || (perspective.mode != .off && perspective.strength != 0)
+      || perspective.appliesGeometry
   }
 }
 
@@ -32,10 +32,13 @@ enum PhotoBackend {
   {
     let p = Proxy(frame, mm: mm)
     var pose = try Lines(fallback: fallback).solve(p)
-    pose.focal_length_px =
-      hypot(Double(frame.w), Double(frame.h)) * (mm > 0 ? mm : 35) / hypot(36, 24)
+    pose.focal_length_px = focalLength(frame, mm: mm)
     return pose
   }
+  private static func focalLength(_ frame: LinearFrame, mm: Double) -> Double {
+    hypot(Double(frame.w), Double(frame.h)) * (mm > 0 ? mm : 35) / hypot(36, 24)
+  }
+
   // RAW film cores all finish with the same rational transfer. Undo it
   // for geometric filtering, then restore the encoded domain for grain/ICC.
   static func transfer(_ a: RGB, inverse: Bool) -> RGB {
@@ -73,6 +76,8 @@ enum PhotoBackend {
     let w = src.width
     let h = src.height
     let band = max(1, min(96, 262144 / w))
+    let raw = src.cameraRaw != nil || src.linearRaw != nil
+    let geometry = o.perspective.appliesGeometry
     var f = try LinearFrame(w, h)
     let bytes: Data
     if src.cacheBacked, let raw = src.cameraRaw {
@@ -83,36 +88,49 @@ enum PhotoBackend {
     let pitch = src.cacheBacked ? 6 : src.bytesPerPixel
     guard bytes.count >= w * h * pitch else { throw HookError.invalid }
     try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
-      var codes = [UInt16](repeating: 0, count: w * band * 3)
+      var codes = [UInt16](repeating: 0, count: raw ? w * band * 3 : 0)
       for top in stride(from: 0, to: h, by: band) {
-        try report("capture", Double(top) / Double(h))
+        try report(raw ? "capture" : "film", Double(top) / Double(h))
         let rows = min(band, h - top)
-        try codes.withUnsafeMutableBytes { dst in
-          try hook.capture(
-            input: UnsafeMutableRawPointer(
-              mutating: input.baseAddress!.advanced(by: top * w * pitch)),
-            stride: Int32(pitch), linear: src.isFloat, top: Int32(top), rows: Int32(rows),
-            dest: dst.baseAddress!)
+        let pixels = w * rows
+        let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * w * pitch))
+        if raw {
+          try codes.withUnsafeMutableBytes { dst in
+            try hook.capture(
+              input: ptr, stride: Int32(pitch), linear: src.isFloat, top: Int32(top),
+              rows: Int32(rows), dest: dst.baseAddress!)
+          }
+          for i in 0..<pixels * 3 { f.data[top * w * 3 + i] = Float(codes[i]) / 32767 }
+        } else {
+          // The display plan develops RGB8/RGB16 into its native output color space.
+          try IosBridgeKt.rawTile(
+            job: job, input: ptr, inputBytes: Int32(pixels * pitch), channels: 4,
+            linear: false, top: Int32(top), rows: Int32(rows), wide: true, preFilm: false,
+            dest: f.data.advanced(by: top * w * 3), capacity: Int32(pixels * 12))
         }
-        for i in 0..<w * rows * 3 { f.data[top * w * 3 + i] = Float(codes[i]) / 32767 }
       }
     }
-    f = try Noise.apply(
-      f, o.denoise, camera: src.cameraRaw != nil && src.linearRaw == nil, interactive: interactive,
-      iso: o.iso,
-      model: { try CoreTile(o.models, o.denoise.model) }, progress: { try report("denoise", $0) })
-    let geometry = o.perspective.mode != .off && o.perspective.strength != 0
-    for top in stride(from: 0, to: h, by: band) {
-      try report("film", Double(top) / Double(h))
-      let n = min(band, h - top) * w
-      try hook.filmBand(buffer: f.data.advanced(by: top * w * 3), count: Int32(n))
-      if geometry { for i in top * w..<top * w + n { f[i] = transfer(f[i], inverse: true) } }
+    if raw {
+      f = try Noise.apply(
+        f, o.denoise, camera: src.supportsAIDenoise, interactive: interactive, iso: o.iso,
+        model: { try CoreTile(o.models, o.denoise.model) }, progress: { try report("denoise", $0) })
+      for top in stride(from: 0, to: h, by: band) {
+        try report("film", Double(top) / Double(h))
+        let n = min(band, h - top) * w
+        try hook.filmBand(buffer: f.data.advanced(by: top * w * 3), count: Int32(n))
+        if geometry { for i in top * w..<top * w + n { f[i] = transfer(f[i], inverse: true) } }
+      }
     }
     var warp: Warp?
     if geometry {
-      try report("analysis", 0)
-      let pose = try analyze(f, mm: o.mm, fallback: o.fallback)
-      o.analyzed?(pose)
+      let pose: Pose
+      if o.perspective.correctsPerspective {
+        try report("analysis", 0)
+        pose = try analyze(f, mm: o.mm, fallback: o.fallback)
+        o.analyzed?(pose)
+      } else {
+        pose = Pose(focal_length_px: focalLength(f, mm: o.mm))
+      }
       warp = try Warp(f, pose, o.perspective)
     }
     let width = warp?.w ?? w
@@ -132,7 +150,7 @@ enum PhotoBackend {
       edgePosition: Int32(look.edgePosition), edgeSeed: look.edgeSeed)
     try hook.effects(
       engine: runtime.engine, film: film?.choice, settings: grain, post: post, w: Int32(width),
-      h: Int32(height),
+      h: Int32(height), intensity: Int32(look.strength),
       load: { TextureLoader.load(path: $0, root: runtime.assetsRoot) })
     let size = width * height * 4
     var result = PixelBuffer.fileBackedBitmap(count: size) ?? Data(count: size)
@@ -149,7 +167,8 @@ enum PhotoBackend {
         if let warp {
           for y in 0..<rows {
             for x in 0..<width {
-              let v = transfer(warp.sample(f, x, top + y), inverse: false)
+              let sample = warp.sample(f, x, top + y)
+              let v = raw ? transfer(sample, inverse: false) : sample
               for c in 0..<3 { scratch[(y * width + x) * 3 + c] = v[c] }
             }
           }
