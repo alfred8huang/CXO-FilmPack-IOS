@@ -516,8 +516,27 @@ struct ExportView: View {
         let mode: ExportMode, style: WatermarkStyle, orientation: StripOrientation, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>
     }
 
+    private var currentExportSignature: String {
+        let o = model.exportOptions
+        let targetIDs: String
+        if mode == .sheet {
+            targetIDs = model.sheetPhotos.map { "\($0.id.uuidString):\($0.filmID):\($0.sheetVertical):\($0.sheetCrop.x):\($0.sheetCrop.y):\($0.sheetCrop.zoom)" }.joined(separator: ",")
+        } else {
+            switch effectiveScope {
+            case .current:
+                targetIDs = "\(model.currentID?.uuidString ?? "none"):\(model.selectedFilm?.id ?? ""):\(model.renderVersion)"
+            case .selected:
+                targetIDs = model.photos.filter { model.selection.contains($0.id) }.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
+            case .all:
+                targetIDs = model.photos.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
+            }
+        }
+        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)"
+    }
+
     var body: some View {
         let o = model.exportOptions
+        let signature = currentExportSignature
         Group {
             if embedded {
                 content
@@ -530,7 +549,13 @@ struct ExportView: View {
                 }
             }
         }
-        .onAppear { if model.photos.count > 1, !model.selection.isEmpty { scope = .selected } }
+        .onAppear {
+            if model.photos.count > 1, !model.selection.isEmpty { scope = .selected }
+            model.clearStaleExport(matching: currentExportSignature)
+        }
+        .onChange(of: signature) { _, newSignature in
+            model.clearStaleExport(matching: newSignature)
+        }
         .sheet(item: $editing) { ref in
             SheetCropEditor(photoID: ref.id, windowAspect: model.exportOptions.sheetFormat == .f135 ? 1.5 : 1.0)
                 .environment(model)
@@ -642,6 +667,9 @@ struct ExportView: View {
                             Text(m.exportStageLabel.isEmpty ? (m.exportProgress.isEmpty ? "正在处理全尺寸照片…" : "正在处理 \(m.exportProgress)") : m.exportStageLabel)
                                 .font(.footnote.weight(.medium))
                                 .monospacedDigit()
+                            Spacer(minLength: 0)
+                            Button("取消", role: .destructive) { m.cancelExport() }
+                                .font(.footnote.weight(.semibold))
                         }
                         if let fraction = m.exportStageFraction {
                             ProgressView(value: fraction, total: 1.0)
@@ -650,11 +678,9 @@ struct ExportView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    GlassTextButton(title: m.exportedURLs.isEmpty ? "渲染并导出" : "重新渲染", systemName: "wand.and.stars", prominent: true) {
-                        Task {
-                            if mode == .sheet { await m.exportSheet() }
-                            else { await m.export(scope: effectiveScope) }
-                        }
+                    let hasFreshExport = !m.exportedURLs.isEmpty && m.exportSignature == currentExportSignature
+                    GlassTextButton(title: hasFreshExport ? "重新渲染" : "渲染并导出", systemName: "wand.and.stars", prominent: true) {
+                        m.startExport(mode: mode, scope: effectiveScope, signature: currentExportSignature)
                     }
                     .disabled(m.photos.isEmpty)
                 }
@@ -667,9 +693,20 @@ struct ExportView: View {
                 if !m.exportedURLs.isEmpty, !m.isExporting {
                     HStack(spacing: 10) {
                         ShareLink(items: m.exportedURLs) { Label("分享 / 存到文件", systemImage: "square.and.arrow.up").font(.subheadline.weight(.semibold)) }
+                            .id(m.exportedURLs)
                             .buttonStyle(.bordered)
-                        Button { Task { await m.saveToPhotos() } } label: { Label("存入相册", systemImage: "photo.badge.plus").font(.subheadline.weight(.semibold)) }
-                            .buttonStyle(.bordered)
+                        Button { Task { await m.saveToPhotos() } } label: {
+                            if m.isSavingToPhotos {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("存入中…").font(.subheadline.weight(.semibold))
+                                }
+                            } else {
+                                Label("存入相册", systemImage: "photo.badge.plus").font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .disabled(m.isSavingToPhotos)
+                        .buttonStyle(.bordered)
                     }
                 }
             }
@@ -824,11 +861,85 @@ struct SheetCropEditor: View {
 struct SettingsView: View {
     @Environment(EditorModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmClearLibrary = false
+    @State private var storageText = ""
+    @State private var storageBytes: Int64 = 0
+    @State private var isLoadingStorage = false
+    @State private var storageRefreshNonce = 0
+
+    private var totalTrackedPhotos: Int {
+        model.photos.count + model.unreadablePhotoCount + model.recoverableMediaCount
+    }
+
+    private var canClearLibrary: Bool {
+        !model.photos.isEmpty || model.unreadablePhotoCount > 0 || model.recoverableMediaCount > 0 || model.manifestLoadFailed || storageBytes > 0
+    }
+
+    private var storageTaskKey: String {
+        "\(model.photos.count)-\(model.unreadablePhotoCount)-\(model.recoverableMediaCount)-\(model.manifestLoadFailed)-\(storageRefreshNonce)"
+    }
 
     var body: some View {
         @Bindable var m = model
         NavigationStack {
             Form {
+                Section {
+                    LabeledContent("已保留照片", value: "\(model.photos.count) 张")
+                    if model.unreadablePhotoCount > 0 {
+                        LabeledContent("暂时无法读取") {
+                            Text("\(model.unreadablePhotoCount) 张")
+                                .foregroundStyle(.orange)
+                        }
+                        Button(model.isRetryingUnreadable ? "正在重新加载…" : "重新加载不可读照片") {
+                            model.retryUnreadablePhotos()
+                        }
+                        .disabled(model.isRetryingUnreadable)
+                    }
+                    if model.manifestLoadFailed {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.recoverableMediaCount > 0 ? "图库记录缺失（已保护本地照片文件）" : "图库记录读取失败（已保护本地照片文件）")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.orange)
+                            if let reason = model.manifestLoadError {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if model.recoverableMediaCount > 0 {
+                            Button(model.isRebuildingLibrary ? "正在重建图库索引…" : "重建图库索引（恢复 \(model.recoverableMediaCount) 张）") {
+                                model.rebuildLibraryFromDisk()
+                            }
+                            .disabled(model.isRebuildingLibrary)
+                        }
+                        Button("重试加载图库记录") {
+                            model.retryManifestLoad()
+                        }
+                        .disabled(model.isRebuildingLibrary)
+                    }
+                    if let saveError = model.persistenceError {
+                        Text(saveError)
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                        Button("重试保存图库状态") {
+                            model.retryPendingSessionSave()
+                        }
+                    }
+                    if isLoadingStorage && storageText.isEmpty {
+                        LabeledContent("本地占用") {
+                            ProgressView().controlSize(.small)
+                        }
+                    } else if !storageText.isEmpty {
+                        LabeledContent("本地占用", value: storageText)
+                    }
+                    if canClearLibrary {
+                        Button("清空已导入图库", role: .destructive) {
+                            confirmClearLibrary = true
+                        }
+                    }
+                } header: { Text("已导入图库") } footer: {
+                    Text("导入的照片与调色参数会自动保存在本地，下次打开应用无需重新导入。")
+                }
                 Section {
                     LabeledContent("相机 RAW", value: "LibRaw · 机身标定")
                     LabeledContent("ProRAW", value: "Core Image · 线性浮点")
@@ -855,6 +966,8 @@ struct SettingsView: View {
                 }
                 Section("关于") {
                     #if canImport(CxoRaw)
+                    Text("LLVM OpenMP 19.1.7 · Apache 2.0 with LLVM Exceptions。许可随应用提供。")
+                        .font(.footnote)
                     Text("LibRaw 0.22.3 · CDDL 1.0。相机 RAW 解码组件，许可与版权声明随应用提供。")
                         .font(.footnote)
                     #endif
@@ -866,6 +979,25 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+            .task(id: storageTaskKey) {
+                isLoadingStorage = true
+                let bytes = await model.libraryStorageBytesAsync()
+                guard !Task.isCancelled else { return }
+                storageBytes = bytes
+                storageText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                isLoadingStorage = false
+            }
+            .confirmationDialog("清空已导入图库？", isPresented: $confirmClearLibrary, titleVisibility: .visible) {
+                Button(totalTrackedPhotos > 0 ? "清空全部 \(totalTrackedPhotos) 张照片" : "清空本地图库缓存", role: .destructive) {
+                    model.clearAllPhotos()
+                    storageBytes = 0
+                    storageText = ByteCountFormatter.string(fromByteCount: 0, countStyle: .file)
+                    storageRefreshNonce += 1
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("会清除应用内缓存的副本和所有未导出的调色记录，不会删除原相册或文件里的原图。")
+            }
         }
     }
 }

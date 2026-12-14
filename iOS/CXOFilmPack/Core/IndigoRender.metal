@@ -4,8 +4,10 @@ using namespace metal;
 struct IndigoUniforms {
     uint fullW;
     uint fullH;
-    int regionMinX;
-    int regionMinY;
+    int outMinX;
+    int outMaxY;
+    int inMinX;
+    int inMaxY;
     float startX;
     float startY;
     float stepX;
@@ -31,7 +33,8 @@ struct IndigoUniforms {
 
 struct IndigoTableMeta {
     uint divisions;
-    uint gammaType;     // 0: linear, 2: 1.8, 3: 2.2
+    uint gammaType;     // 0: linear, 1: sRGB, 2: 1.8, 3: 2.2, 4: Rec.2020
+    uint primaries;     // 0: sRGB, 1: AdobeRGB, 2: P3, 3: Rec.2020, 4: ProPhoto
     uint extendsGamut;
     uint hasMask;
     uint dataOffset;
@@ -44,17 +47,84 @@ struct IndigoTableMeta {
     uint maskFullHeight;
 };
 
+static inline float3 mul3x3(float3 r0, float3 r1, float3 r2, float3 v) {
+    return float3(dot(r0, v), dot(r1, v), dot(r2, v));
+}
+
+// Linear ProPhoto RGB (D50) -> Table primaries (Bradford chromatic adaptation to D50)
+static inline float3 proPhotoToPrimaries(float3 pp, uint primaries) {
+    switch (primaries) {
+        case 0: // sRGB (D65)
+            return mul3x3(float3( 2.034369f, -0.727635f, -0.306734f),
+                          float3(-0.228827f,  1.231753f, -0.002927f),
+                          float3(-0.008565f, -0.153273f,  1.161838f), pp);
+        case 1: // AdobeRGB (D65)
+            return mul3x3(float3( 1.398283f, -0.398283f,  0.000000f),
+                          float3( 0.000000f,  1.000000f,  0.000000f),
+                          float3( 0.000000f, -0.042938f,  1.042938f), pp);
+        case 2: // Display P3 (D65)
+            return mul3x3(float3( 1.660491f, -0.587641f, -0.072850f),
+                          float3(-0.124550f,  1.132900f, -0.008349f),
+                          float3(-0.018151f, -0.100579f,  1.118730f), pp);
+        case 3: // Rec.2020 (D65)
+            return mul3x3(float3( 1.345787f, -0.255580f, -0.090207f),
+                          float3(-0.028259f,  1.028259f,  0.000000f),
+                          float3( 0.000000f, -0.025792f,  1.025792f), pp);
+        default: // 4: ProPhoto (D50)
+            return pp;
+    }
+}
+
+static inline float3 primariesToProPhoto(float3 c, uint primaries) {
+    switch (primaries) {
+        case 0: // sRGB (D65)
+            return mul3x3(float3( 0.529317f,  0.330092f,  0.140588f),
+                          float3( 0.098368f,  0.873465f,  0.028169f),
+                          float3( 0.016879f,  0.117663f,  0.865457f), c);
+        case 1: // AdobeRGB (D65)
+            return mul3x3(float3( 0.715163f,  0.284837f,  0.000000f),
+                          float3( 0.000000f,  1.000000f,  0.000000f),
+                          float3( 0.000000f,  0.041170f,  0.958830f), c);
+        case 2: // Display P3 (D65)
+            return mul3x3(float3( 0.627404f,  0.329283f,  0.043313f),
+                          float3( 0.069097f,  0.919540f,  0.011362f),
+                          float3( 0.016391f,  0.088013f,  0.895595f), c);
+        case 3: // Rec.2020 (D65)
+            return mul3x3(float3( 0.746915f,  0.187347f,  0.065738f),
+                          float3( 0.020534f,  0.979466f,  0.000000f),
+                          float3( 0.000516f,  0.024631f,  0.974853f), c);
+        default: // 4: ProPhoto (D50)
+            return c;
+    }
+}
+
 static inline float applyGammaEncode(float x, uint gammaType) {
     float c = clamp(x, 0.0f, 1.0f);
+    if (gammaType == 1) {
+        return c <= 0.0031308f ? (12.92f * c) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
+    }
     if (gammaType == 2) return pow(c, 1.0f / 1.8f);
     if (gammaType == 3) return pow(c, 1.0f / 2.2f);
+    if (gammaType == 4) {
+        const float alpha = 1.0992968f;
+        const float beta = 0.018053969f;
+        return c < beta ? (4.5f * c) : (alpha * pow(c, 0.45f) - (alpha - 1.0f));
+    }
     return c;
 }
 
 static inline float applyGammaDecode(float x, uint gammaType) {
     float c = clamp(x, 0.0f, 1.0f);
+    if (gammaType == 1) {
+        return c <= 0.04045f ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+    }
     if (gammaType == 2) return pow(c, 1.8f);
     if (gammaType == 3) return pow(c, 2.2f);
+    if (gammaType == 4) {
+        const float alpha = 1.0992968f;
+        const float beta = 0.018053969f;
+        return c < (4.5f * beta) ? (c / 4.5f) : pow((c + (alpha - 1.0f)) / alpha, 1.0f / 0.45f);
+    }
     return c;
 }
 
@@ -81,7 +151,7 @@ static inline float gainAt(constant IndigoUniforms& u, device const float* gains
             + u.gmW3 * min(rgb.x, min(rgb.y, rgb.z))
             + u.gmW4 * max(rgb.x, max(rgb.y, rgb.z));
     t = clamp(t, 0.0f, 1.0f);
-    float fi = pow(t, u.gmGamma) * float(u.gmPointsN);
+    float fi = (u.gmPointsN > 1) ? pow(t, u.gmGamma) * float(u.gmPointsN - 1) : 0.0f;
     uint i0 = min(uint(fi), u.gmPointsN - 1);
     uint i1 = min(i0 + 1, u.gmPointsN - 1);
     float ft = fi - float(i0);
@@ -123,8 +193,9 @@ static inline float3 readTableRGB(IndigoTableMeta m, device const float* data, u
     return float3(data[idx], data[idx + 1], data[idx + 2]);
 }
 
-static inline float3 applyTable(IndigoTableMeta m, device const float* data, float3 rgb) {
-    float3 clamped = clamp(rgb, 0.0f, 1.0f);
+static inline float3 applyTable(IndigoTableMeta m, device const float* data, float3 ppRgb) {
+    float3 inSpace = proPhotoToPrimaries(ppRgb, m.primaries);
+    float3 clamped = clamp(inSpace, 0.0f, 1.0f);
     float er = applyGammaEncode(clamped.x, m.gammaType);
     float eg = applyGammaEncode(clamped.y, m.gammaType);
     float eb = applyGammaEncode(clamped.z, m.gammaType);
@@ -178,7 +249,8 @@ static inline float3 applyTable(IndigoTableMeta m, device const float* data, flo
     float3 color = float3(applyGammaDecode(out.x, m.gammaType),
                           applyGammaDecode(out.y, m.gammaType),
                           applyGammaDecode(out.z, m.gammaType));
-    return color + (rgb - clamped); // Preserve out-of-table headroom for CXO.
+    float3 outSpace = color + (inSpace - clamped); // Preserve out-of-table headroom for CXO.
+    return primariesToProPhoto(outSpace, m.primaries);
 }
 
 kernel void indigoProcess(
@@ -194,17 +266,18 @@ kernel void indigoProcess(
 {
     if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
 
-    float4 src = inTex.read(gid);
-    float3 srgbToPP0 = float3(0.5294f, 0.3302f, 0.1405f);
-    float3 srgbToPP1 = float3(0.0984f, 0.8734f, 0.0282f);
-    float3 srgbToPP2 = float3(0.0169f, 0.1176f, 0.8651f);
-    float3 rgb = float3(dot(srgbToPP0, src.rgb), dot(srgbToPP1, src.rgb), dot(srgbToPP2, src.rgb));
+    // CIImageProcessorKernel textures are top-down within their respective Core Image regions
+    // (gid.y == 0 is region.maxY - 1). Offset into inTex when input.region differs from output.region.
+    int fullX = u.outMinX + int(gid.x);
+    int topDownY = int(u.fullH) - u.outMaxY + int(gid.y);
+    int inX = clamp(fullX - u.inMinX, 0, int(inTex.get_width()) - 1);
+    int inY = clamp((u.inMaxY - u.outMaxY) + int(gid.y), 0, int(inTex.get_height()) - 1);
+    float4 src = inTex.read(uint2(uint(inX), uint(inY)));
 
-    uint fullX = uint(max(0, u.regionMinX + int(gid.x)));
-    uint ciY = uint(max(0, u.regionMinY + int(gid.y)));
-    uint topDownY = (u.fullH > 0 && ciY < u.fullH) ? (u.fullH - 1 - ciY) : 0;
-    float hPos = u.startX + float(fullX) * u.stepX;
-    float vPos = u.startY + float(topDownY) * u.stepY;
+    float3 rgb = primariesToProPhoto(src.rgb, 0);
+
+    float hPos = u.startX + float(max(0, fullX)) * u.stepX;
+    float vPos = u.startY + float(max(0, topDownY)) * u.stepY;
 
     if (u.hasGainMap != 0) {
         rgb *= gainAt(u, gains, vPos, hPos, rgb);
@@ -253,9 +326,6 @@ kernel void indigoProcess(
         }
     }
 
-    float3 ppToSRGB0 = float3(2.0338f, -0.7276f, -0.3067f);
-    float3 ppToSRGB1 = float3(-0.2288f, 1.2318f, -0.0029f);
-    float3 ppToSRGB2 = float3(-0.0086f, -0.1533f, 1.1623f);
-    float3 outRGB = float3(dot(ppToSRGB0, rgb), dot(ppToSRGB1, rgb), dot(ppToSRGB2, rgb));
+    float3 outRGB = proPhotoToPrimaries(rgb, 0);
     outTex.write(float4(outRGB, 1.0f), gid);
 }

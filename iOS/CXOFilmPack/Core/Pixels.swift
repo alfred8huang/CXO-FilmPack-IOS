@@ -41,7 +41,8 @@ struct PixelBuffer: @unchecked Sendable {
         guard template.withUnsafeBufferPointer({ unlink($0.baseAddress!) }) == 0 else { return nil }
         var reservation = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
                                    fst_offset: 0, fst_length: off_t(count), fst_bytesalloc: 0)
-        guard fcntl(fd, F_PREALLOCATE, &reservation) != -1, ftruncate(fd, off_t(count)) == 0,
+        _ = fcntl(fd, F_PREALLOCATE, &reservation)
+        guard ftruncate(fd, off_t(count)) == 0,
               let mapped = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0),
               mapped != MAP_FAILED else { return nil }
         return Data(bytesNoCopy: mapped, count: count, deallocator: .custom { pointer, length in
@@ -140,22 +141,67 @@ final class SourceImage: @unchecked Sendable {
 
 
 
-    init(url: URL) throws {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0 else {
-            throw AppError.message("无法读取这张照片")
-        }
-        let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any]) ?? [:]
+    private let ownsCopy: Bool
+
+    deinit { if ownsCopy { try? FileManager.default.removeItem(at: url) } }
+
+    // Never synthesize a thumbnail from the full RAW on the copy worker.
+    func embeddedPreview() -> UIImage? {
+        guard isRaw, let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceCreateThumbnailFromImageAlways: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 360,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    init(url: URL, ownsCopy: Bool = false) throws {
+        self.ownsCopy = ownsCopy
+        let src = CGImageSourceCreateWithURL(url as CFURL, nil)
+        let type = src.flatMap { CGImageSourceGetType($0) as String? }
+        let props = src.flatMap { CGImageSourceGetCount($0) > 0
+            ? CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [String: Any] : nil } ?? [:]
         var w = props[kCGImagePropertyPixelWidth as String] as? Int ?? 0
         var h = props[kCGImagePropertyPixelHeight as String] as? Int ?? 0
-        let orientation = props[kCGImagePropertyOrientation as String] as? Int ?? 1
-        if orientation >= 5 { swap(&w, &h) }
+        if w <= 0 || h <= 0 {
+            let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any]
+            w = exif?[kCGImagePropertyExifPixelXDimension as String] as? Int ?? 0
+            h = exif?[kCGImagePropertyExifPixelYDimension as String] as? Int ?? 0
+        }
+        var raw = type.flatMap { UTType($0) }?.conforms(to: .rawImage) == true
+        if w > 0 && h > 0 {
+            let orientation = props[kCGImagePropertyOrientation as String] as? Int ?? 1
+            if orientation >= 5 { swap(&w, &h) }
+            if let extType = UTType(filenameExtension: url.pathExtension), extType.conforms(to: .rawImage) {
+                raw = true
+            }
+        } else {
+            #if canImport(CxoRaw)
+            // LibRaw already applies display orientation. Do not swap a second time.
+            var width: Int32 = 0, height: Int32 = 0
+            if cxo_raw_probe_size(url.path, &width, &height) != 0 {
+                w = Int(width)
+                h = Int(height)
+                raw = true
+            }
+            #endif
+        }
+        let isDNG = type == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
+        if isDNG, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+           let profile = DNGProfile.parse(data), let rawSize = profile.rawDisplaySize,
+           rawSize.width * rawSize.height > w * h {
+            w = rawSize.width
+            h = rawSize.height
+        }
         guard w > 0, h > 0 else { throw AppError.message("无法读取这张照片的尺寸") }
-        var raw = false
-        if let type = CGImageSourceGetType(src) as String?, let ut = UTType(type) { raw = ut.conforms(to: .rawImage) }
         self.url = url
         self.properties = props
         self.pixelSize = (w, h)
-        self.isRaw = raw || (CGImageSourceGetType(src) as String?) == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
+        self.isRaw = raw || isDNG
     }
 
     /// Decode only on the single render worker.
@@ -185,17 +231,23 @@ final class SourceImage: @unchecked Sendable {
         }
         #if canImport(CxoRaw)
         if isRaw {
+            var librawError: Error?
             if cameraCache == nil {
                 // decode_camera checks CFA and dimensions before unpack. Avoid opening the file twice.
                 var info = cxo_raw_info()
                 var error = [CChar](repeating: 0, count: 512)
                 let cache = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-raw-\(UUID().uuidString).rgb16")
                 let status = cxo_raw_decode_camera(url.path, cache.path, &info, &error, Int32(error.count))
-                guard status == 0 else { throw AppError.message(String(cString: error)) }
-                let raw = CameraRawSource(cacheURL: cache, info: info)
-                guard try IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: raw.model, make: raw.make)
-                else { throw AppError.message("尚无 \(raw.make) \(raw.model) 的机身标定") }
-                cameraCache = raw
+                if status == 0 {
+                    let raw = CameraRawSource(cacheURL: cache, info: info)
+                    if (try? IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: raw.model, make: raw.make)) == true {
+                        cameraCache = raw
+                    } else {
+                        librawError = AppError.message("尚无 \(raw.make) \(raw.model) 的机身标定")
+                    }
+                } else {
+                    librawError = AppError.message(String(cString: error))
+                }
             }
             if let raw = cameraCache {
                 let fullEdge = max(raw.width, raw.height)
@@ -218,9 +270,19 @@ final class SourceImage: @unchecked Sendable {
                 if maxEdge == 180 || maxEdge == 360 || maxEdge == 1024 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
                 return buffer
             }
+            // Fallback for linear DNGs, compressed RAWs, or uncalibrated cameras supported by Apple RAW.
+            if let fallback = try? linearRawBuffer(edge: edge, longest: longest) {
+                return fallback
+            }
+            if let librawError { throw librawError }
         }
         #endif
-        if isRaw { throw AppError.message("LibRaw 不支持该格式或缺少机身标定") }
+        if isRaw {
+            if let fallback = try linearRawBuffer(edge: edge, longest: longest) {
+                return fallback
+            }
+            throw AppError.message("LibRaw 不支持该格式或缺少机身标定")
+        }
         if maxEdge == 1024, let bitmapPreview { return bitmapPreview }
         let bitmap = try bitmapBuffer(edge: edge)
         if maxEdge == 1024 { bitmapPreview = bitmap }
@@ -245,6 +307,30 @@ final class SourceImage: @unchecked Sendable {
         }
     }
 
+    /// Scale a normalized (0,0)-origin CIImage down so its longest edge fits `targetEdge`.
+    /// Never uses `CIRAWFilter.scaleFactor < 1.0`, which causes partial crops on Apple ProRAW (FB23076984).
+    private static func scaledLinearImage(_ image: CIImage, targetEdge: Int) -> CIImage {
+        let ext = image.extent.integral
+        let nativeLong = max(ext.width, ext.height)
+        guard nativeLong > 0 else { return image }
+        let normalized = (ext.minX == 0 && ext.minY == 0)
+            ? image
+            : image.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        guard targetEdge > 0, CGFloat(targetEdge) < nativeLong else { return normalized }
+        let scale = CGFloat(targetEdge) / nativeLong
+        let scaled = normalized.applyingFilter("CILanczosScaleTransform", parameters: [
+            kCIInputScaleKey: scale,
+            kCIInputAspectRatioKey: 1.0
+        ])
+        let sExt = scaled.extent
+        let outW = max(1, Int((ext.width * scale).rounded()))
+        let outH = max(1, Int((ext.height * scale).rounded()))
+        let aligned = (sExt.minX == 0 && sExt.minY == 0)
+            ? scaled
+            : scaled.transformed(by: CGAffineTransform(translationX: -sExt.minX, y: -sExt.minY))
+        return aligned.cropped(to: CGRect(x: 0, y: 0, width: outW, height: outH))
+    }
+
     /// Decode the main image and analysis sample with the same linear exposure and RAW settings.
     private func linearRawBuffer(edge: Int, longest: Int) throws -> PixelBuffer? {
         if let cached = linearBuffers[edge] { return cached }
@@ -263,28 +349,45 @@ final class SourceImage: @unchecked Sendable {
             filter.localToneMapAmount = 0
             filter.extendedDynamicRangeAmount = 0
             filter.exposure = Self.rawDecoderExposure
+            // Always decode at native scaleFactor = 1.0 and downscale via Core Image:
+            // CIRAWFilter.scaleFactor < 1.0 can crop Apple ProRAW to a partial corner (FB23076984)
+            // and mutating scaleFactor on a reused CIRAWFilter can retain stale extents.
+            filter.scaleFactor = 1.0
 
-            func decoded() -> CIImage? {
-                guard let image = filter.outputImage else { return nil }
-                guard let adobe else { return image }
-                // Restore the profile's expected exposure before the nonlinear Adobe tables.
-                let base = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
-                    .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
-                return IndigoRender.process(base, profile: adobe)
+            guard let rawOut = filter.outputImage else { return nil }
+            let rawExt = rawOut.extent.integral
+            guard rawExt.width > 0, rawExt.height > 0 else { return nil }
+            let normalizedRaw = (rawExt.minX == 0 && rawExt.minY == 0)
+                ? rawOut
+                : rawOut.transformed(by: CGAffineTransform(translationX: -rawExt.minX, y: -rawExt.minY))
+
+            func buildImage(targetEdge: Int) -> CIImage? {
+                if let adobe {
+                    // Scale in sensor space before IndigoRender (GainMap/Masks use normalized 0..1 coords),
+                    // then IndigoRender restores EXIF orientation at the end.
+                    let sized = Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
+                    let base = sized.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
+                    return IndigoRender.process(base, profile: adobe)
+                } else {
+                    return Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
+                }
             }
+
             let rawTemp = filter.neutralTemperature
             let tempKelvin: Float = (rawTemp.isFinite && rawTemp > 0) ? min(max(rawTemp, 2000), 15000) : 5500
 
             // Cache a lightweight 256px linear sample once for RawColorIntentEstimator
             if linearSample == nil {
-                let sampleEdge = min(256, longest)
-                filter.scaleFactor = sampleEdge < longest ? Float(sampleEdge) / Float(longest) : 1.0
-                guard let sImg = decoded(), let sBuf = try renderLinearProPhotoFloat(sImg) else { return nil }
+                let sampleEdge = min(256, Int(max(rawExt.width, rawExt.height).rounded()))
+                guard let sImg = buildImage(targetEdge: sampleEdge),
+                      let sBuf = try renderLinearProPhotoFloat(sImg) else { return nil }
                 linearSample = (sBuf.data, sBuf.width, sBuf.height, tempKelvin)
             }
 
-            filter.scaleFactor = edge < longest ? Float(edge) / Float(longest) : 1.0
-            guard let image = decoded(), var buffer = try renderLinearProPhotoFloat(image) else { return nil }
+            let nativeLongest = Int(max(rawExt.width, rawExt.height).rounded())
+            let targetEdge = edge >= longest ? nativeLongest : min(edge, nativeLongest)
+            guard let image = buildImage(targetEdge: targetEdge),
+                  var buffer = try renderLinearProPhotoFloat(image) else { return nil }
             let sample = linearSample
             let recovery: Float = adobe == nil ? -Self.rawDecoderExposure : 0
             // Neutral engine default until there is a measured, device-specific calibration.

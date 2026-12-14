@@ -34,6 +34,7 @@ struct DNGProfile {
     var orientation: Int = 1
     var baselineExposure: Double?
     var cropInActiveArea = CGRect(x: 0, y: 0, width: 1, height: 1)
+    var rawDisplaySize: (width: Int, height: Int)?
     var toneCurve: [Float]? = nil      // x0,y0,x1,y1…
     var tables: [RGBTable] = []
     var compositeSequential = false
@@ -64,16 +65,30 @@ struct DNGProfile {
         let profileName = ifd0[50936].map {
             String(decoding: r.bytes($0).prefix { $0 != 0 }, as: UTF8.self)
         }
-        let isIndigoSDR = profileName == "Bonsai Embedded Color Profile SDR"
-        p.isIndigo = isIndigoSDR
+        let software = ifd0[305].map {
+            String(decoding: r.bytes($0).prefix { $0 != 0 }, as: UTF8.self)
+        }
+        let isIndigo = (profileName?.contains("Bonsai") == true)
+            || (software?.localizedCaseInsensitiveContains("Indigo") == true)
+        p.isIndigo = isIndigo
 
         // DNG 可以把 RAW 放在 IFD0，或把预览放在 IFD0、RAW 放在 SubIFD。
         let subIFDs = (ifd0[330].map { r.uints($0) } ?? []).compactMap { r.ifd(at: Int($0)) }
-        guard let raw = ([ifd0] + subIFDs).first(where: { ifd in
+        let allIFDs = [ifd0] + subIFDs
+        if let anyRaw = allIFDs.first(where: { ifd in
             let type = ifd[254].flatMap { r.uints($0).first } ?? 0
             let photometric = ifd[262].flatMap { r.uints($0).first }
-            // 34892 是 Linear Raw；Apple ProRAW 也使用此值，因此同时检查 Indigo 配置名。
-            return type == 0 && (photometric == 32803 || (photometric == 34892 && isIndigoSDR))
+            return type == 0 && (photometric == 32803 || photometric == 34892)
+        }) {
+            p.rawDisplaySize = displaySize(r, anyRaw, orientation: p.orientation)
+        }
+        let hasAdobeMaps = !p.tables.isEmpty || p.gainMap != nil
+        guard let raw = allIFDs.first(where: { ifd in
+            let type = ifd[254].flatMap { r.uints($0).first } ?? 0
+            let photometric = ifd[262].flatMap { r.uints($0).first }
+            // 34892 是 Linear Raw；Apple ProRAW 也使用此值，但 ProRAW 不含 Adobe RGBTables/GainMap2。
+            let hasLocalGain1 = ifd[52525] != nil || ifd0[52525] != nil
+            return type == 0 && (photometric == 32803 || (photometric == 34892 && (isIndigo || hasAdobeMaps || hasLocalGain1)))
         }) else { return p }
         p.hasSupportedRawIFD = true
         p.cropInActiveArea = normalizedCrop(r, raw)
@@ -85,6 +100,22 @@ struct DNGProfile {
             return parseMask(r, ifd)
         }
         return p
+    }
+
+    private static func displaySize(_ r: TIFFReader, _ raw: [UInt16: TIFFReader.Entry], orientation: Int) -> (width: Int, height: Int)? {
+        var w = 0, h = 0
+        if let size = raw[50720], size.count == 2 {
+            let wh = size.type == 5 ? r.rationals(size, signed: false) : r.uints(size).map(Double.init)
+            w = Int(wh[0].rounded())
+            h = Int(wh[1].rounded())
+        }
+        if w <= 0 || h <= 0 {
+            w = Int(raw[256].flatMap { r.uints($0).first } ?? 0)
+            h = Int(raw[257].flatMap { r.uints($0).first } ?? 0)
+        }
+        guard w > 0, h > 0 else { return nil }
+        if orientation >= 5 { swap(&w, &h) }
+        return (w, h)
     }
 
     private static func normalizedCrop(_ r: TIFFReader, _ raw: [UInt16: TIFFReader.Entry]) -> CGRect {
@@ -208,11 +239,13 @@ struct DNGProfile {
                 }
             }
         }
+        // DNG 1.7 MaskSubArea (Tag 52536): [top, left, fullHeight, fullWidth]
         if let area = ifd[52536], area.count == 4 {
             let bounds = r.uints(area).map(Int.init)
-            if bounds[1] + W <= bounds[2], bounds[0] + H <= bounds[3] {
-                return Mask(name: name, width: W, height: H, left: bounds[1], top: bounds[0],
-                            fullWidth: bounds[2], fullHeight: bounds[3], values: values)
+            let top = bounds[0], left = bounds[1], fullHeight = bounds[2], fullWidth = bounds[3]
+            if left + W <= fullWidth, top + H <= fullHeight, fullWidth > 0, fullHeight > 0 {
+                return Mask(name: name, width: W, height: H, left: left, top: top,
+                            fullWidth: fullWidth, fullHeight: fullHeight, values: values)
             }
         }
         return Mask(name: name, width: W, height: H, left: 0, top: 0, fullWidth: W, fullHeight: H, values: values)

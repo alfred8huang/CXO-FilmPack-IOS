@@ -15,6 +15,8 @@ typedef struct {
 
 /* Metadata only: 1 = mosaic camera RAW, 2 = linear RAW (always Apple decode), 0 = not recognized. */
 int cxo_raw_probe(const char *path);
+/* Metadata only, display orientation. Returns 1 for mosaic, 2 for linear, 0 on failure. */
+int cxo_raw_probe_size(const char *path, int *w, int *h);
 /* Camera-linear RGB16LE, headerless, display orientation. 0 = success; error text on failure. */
 int cxo_raw_decode_camera(const char *in, const char *out_cache, cxo_raw_info *info, char *err, int err_len);
 /* Query dimensions with out_rgba16=NULL, then allocate outW*outH*4 uint16_t values.

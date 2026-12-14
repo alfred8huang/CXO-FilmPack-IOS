@@ -225,8 +225,12 @@ struct PhotoThumb: View {
             Color.white.opacity(0.06)
                 .frame(width: height * 4 / 3, height: height)
                 .overlay {
-                    if let image = photo.stripImage ?? photo.originalThumb {
+                    if let image = photo.stripImage ?? photo.originalThumb ?? photo.placeholder {
                         Image(uiImage: image).resizable().scaledToFill()
+                    } else if case .failed = photo.phase {
+                        Image(systemName: "exclamationmark.triangle")
+                    } else {
+                        ProgressView()
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -462,8 +466,12 @@ struct PhotoGridTile: View {
             Color.white.opacity(0.06)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
-                    if let image = photo.stripImage ?? photo.originalThumb {
+                    if let image = photo.stripImage ?? photo.originalThumb ?? photo.placeholder {
                         Image(uiImage: image).resizable().scaledToFill()
+                    } else if case .failed = photo.phase {
+                        Image(systemName: "exclamationmark.triangle")
+                    } else {
+                        ProgressView()
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

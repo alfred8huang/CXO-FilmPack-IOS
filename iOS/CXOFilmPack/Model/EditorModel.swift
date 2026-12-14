@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 import CxoShared
@@ -42,12 +43,23 @@ enum RawRoute: Equatable {
 }
 
 /// One open photograph with its own film and look.
+private let rawLog = OSLog(subsystem: "CXOFilmPack", category: "RAW")
+
+enum ImportPhase {
+    case placeholder, decoding, ready, rendered, failed(String), cancelled
+}
+
 struct Photo: Identifiable {
-    let id = UUID()
+    var phase = ImportPhase.placeholder
+    var placeholder: UIImage?
+    var traceID: OSSignpostID?
+    var ready: Bool { thumb != nil }
+    var id = UUID()
     let source: SourceImage
+    let persistedFilename: String?
     let name: String
-    let thumb: PixelBuffer           // small display original (RAW Original tone when calibrated)
-    let originalThumb: UIImage?
+    var thumb: PixelBuffer?           // small display original (RAW Original tone when calibrated)
+    var originalThumb: UIImage?
     var look = Look()
     var filmID: String
     var stripImage: UIImage?         // small render with this photo's look
@@ -55,7 +67,7 @@ struct Photo: Identifiable {
     var sheetVertical = false        // contact sheet: stay upright (centre-cropped) instead of turning into the window
     var sheetCrop = SheetCrop()      // contact sheet: the user's framing
 
-    let rawRoute: RawRoute
+    var rawRoute: RawRoute = .standard
 }
 
 @MainActor @Observable
@@ -77,7 +89,9 @@ final class EditorModel {
         didSet { if !isSwitching, look != oldValue { commit(); scheduleRender() } }
     }
 
-    var isRendering = false
+    var isRendering = false {
+        didSet { if !isRendering && oldValue { decodeNext() } }
+    }
     var renderStatus: RenderStatus = .idle
     var renderVersion = 0
     var message: String? = nil { didSet { scheduleMessageDismiss() } }
@@ -96,15 +110,24 @@ final class EditorModel {
     var showFileImporter = false
 
     var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
-    var exportOptions = ExportOptions()
+    var exportOptions = ExportOptions() {
+        didSet {
+            if !isApplyingRestoredState, exportOptions != oldValue {
+                exportOptionsEditedByUser = true
+                scheduleSessionSave()
+            }
+        }
+    }
     let cameraRawPipeline = RawPipeline.original.rawValue
 
     var isExporting = false
+    var isSavingToPhotos = false
     var exportProgress = ""
     var exportStageLabel = ""
     var exportStageFraction: Double? = nil
     var exportedURLs: [URL] = []
     var exportStatus: ExportStatus?
+    var exportSignature: String? = nil
     var clipboard: SettingsClipboard?
 
     // AI denoise model inventory & perspective analysis state
@@ -123,24 +146,667 @@ final class EditorModel {
     var lastBatch: BatchUndo?
     var photosPanelRequest = 0       // iPad: asks the side panel to switch to the photo grid
 
+    // Session persistence health & recovery state
+    var sessionReady = false
+    var isRestoringSession = false
+    var unreadablePhotoCount = 0
+    var recoverableMediaCount = 0
+    var manifestLoadFailed = false
+    var manifestLoadError: String? = nil
+    var persistenceError: String? = nil
+    var hasUnsavedSessionChanges = false
+    var isRetryingUnreadable = false
+    var isRebuildingLibrary = false
+
+    var canImportPhotos: Bool {
+        runtime != nil && startupError == nil && sessionReady && !manifestLoadFailed
+    }
+
+    enum SaveReason {
+        case userEdit
+        case lifecycle
+    }
+
     @ObservationIgnored private var messageTask: Task<Void, Never>?
     @ObservationIgnored private var renderStatusTask: Task<Void, Never>?
+    @ObservationIgnored private var saveSessionTask: Task<Void, Never>?
+    @ObservationIgnored private var restoreSessionTask: Task<Void, Never>?
+    @ObservationIgnored private var retryUnreadableTask: Task<Void, Never>?
+    @ObservationIgnored private var rebuildLibraryTask: Task<Void, Never>?
+    @ObservationIgnored private var importTask: Task<Void, Never>?
+    @ObservationIgnored private var importTaskToken: UUID?
+    @ObservationIgnored private var exportTask: Task<Void, Never>?
     @ObservationIgnored private var isSwitching = false
+    @ObservationIgnored private var isApplyingRestoredState = false
+    @ObservationIgnored private var exportOptionsEditedByUser = false
+    @ObservationIgnored private var sessionState = SessionLifecycleState()
     @ObservationIgnored private var previewBuffer: PixelBuffer?
     @ObservationIgnored private var renderTask: Task<Void, Never>?
+    @ObservationIgnored private var renderGeneration = 0
     @ObservationIgnored private let queue = RenderQueue()      // the only place rendering happens
     @ObservationIgnored private var thumbs: [String: UIImage] = [:]
 
     init() {
         reloadModelInventory()
         look.denoise.model = preferredDenoiseModelID
+        PhotoLibraryStore.shared.setSaveEventHandler { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch event {
+                case .saved:
+                    self.persistenceError = nil
+                    self.hasUnsavedSessionChanges = false
+                case .savedBackupFailed(_, let reason):
+                    self.persistenceError = "图库已保存，但备份清单更新失败：\(reason)"
+                    self.hasUnsavedSessionChanges = true
+                case .failed(_, let reason):
+                    self.persistenceError = "保存图库状态失败：\(reason)"
+                    self.hasUnsavedSessionChanges = true
+                    self.message = "图库保存失败，稍后可在设置中重试"
+                }
+            }
+        }
         do {
             let rt = try FilmRuntime()
             runtime = rt
             selectedFilm = rt.films.first
+            restorePersistedSession()
+            // Phase 5: Lightweight background Metal prewarm when app is idle and not decoding RAW.
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !self.copying, !self.decoding, !self.isRendering, !self.isExporting else { return }
+                MetalOutput.prewarmBackground()
+            }
         } catch {
             startupError = error.localizedDescription
         }
+    }
+
+    // MARK: Session persistence
+
+    private func syncSessionUIState() {
+        sessionReady = sessionState.isReady
+        isRestoringSession = sessionState.isRestoring
+        unreadablePhotoCount = sessionState.retainedUnreadablePhotos.count
+        recoverableMediaCount = sessionState.recoverableMediaFilenames.count
+        manifestLoadFailed = sessionState.isManifestLoadFailed
+        manifestLoadError = sessionState.manifestLoadError
+    }
+
+    private func restorePersistedSession() {
+        guard let runtime else { return }
+        let store = PhotoLibraryStore.shared
+
+        // Enter restore protection synchronously BEFORE awaiting async manifest I/O so an
+        // immediate background transition cannot overwrite `session.json` with an empty session.
+        sessionState.beginAsyncRestore()
+        syncSessionUIState()
+
+        let fallbackFilmID = runtime.films.first?.id ?? ""
+        let validFilmIDs = Set(runtime.films.map(\.id))
+        let restoreEpoch = sessionState.libraryEpoch
+
+        restoreSessionTask?.cancel()
+        restoreSessionTask = Task { [weak self] in
+            enum RestoreEntryResult {
+                case loaded(PersistedPhoto, SourceImage, UIImage?)
+                case unreadable(PersistedPhoto)
+                case missing
+            }
+
+            let loadResult = await store.loadSession()
+            // Schedule temp/stale staging cleanup AFTER manifest load so startup never waits on it.
+            store.enqueueCleanupStaleTempFiles()
+
+            guard let self, !Task.isCancelled, self.sessionState.libraryEpoch == restoreEpoch else { return }
+
+            let session: PersistedSession
+            let recoveredFromBackup: Bool
+            let unindexedMediaFilenames: [String]
+            switch loadResult {
+            case .missingEmpty:
+                self.restoreSessionTask = nil
+                let shouldSave = self.sessionState.finishFreshEmptyStartup()
+                self.syncSessionUIState()
+                if shouldSave { self.saveSessionNow() }
+                return
+            case .missingWithExistingMedia(let filenames):
+                self.restoreSessionTask = nil
+                self.importTask?.cancel()
+                self.sessionState.recordMissingManifestWithMedia(filenames)
+                self.syncSessionUIState()
+                self.message = "检测到 \(filenames.count) 个本地照片文件但图库记录缺失，请在设置中重建索引"
+                return
+            case .failed(let reason):
+                self.restoreSessionTask = nil
+                self.importTask?.cancel()
+                self.sessionState.recordManifestLoadFailure(reason)
+                self.syncSessionUIState()
+                self.message = "无法读取已保存的图库记录，已保护本地照片文件"
+                return
+            case .loadedPrimary(let loadedSession, let pendingMedia):
+                session = loadedSession
+                recoveredFromBackup = false
+                unindexedMediaFilenames = pendingMedia
+            case .loadedFromBackup(let backupSession, let extraFiles):
+                session = backupSession
+                recoveredFromBackup = true
+                unindexedMediaFilenames = extraFiles
+            }
+
+            var persisted = session.photos
+            if !unindexedMediaFilenames.isEmpty {
+                let existingFilenames = Set(persisted.map(\.filename))
+                for filename in unindexedMediaFilenames where !existingFilenames.contains(filename) {
+                    let baseName = (filename as NSString).deletingPathExtension
+                    var defaultLook = Look()
+                    defaultLook.denoise.model = self.preferredDenoiseModelID
+                    persisted.append(PersistedPhoto(
+                        id: UUID(),
+                        filename: filename,
+                        name: baseName.isEmpty ? filename : baseName,
+                        filmID: fallbackFilmID,
+                        look: defaultLook,
+                        sheetVertical: false,
+                        sheetCrop: SheetCrop()
+                    ))
+                }
+            }
+
+            self.sessionState.setRestoringManifestPhotos(persisted)
+            self.syncSessionUIState()
+            if !self.exportOptionsEditedByUser {
+                self.isApplyingRestoredState = true
+                self.exportOptions = session.exportOptions
+                self.isApplyingRestoredState = false
+            }
+
+            let savedCurrentID = session.currentID
+            let allowOrphanPrune = !recoveredFromBackup && unindexedMediaFilenames.isEmpty
+
+            guard !persisted.isEmpty else {
+                self.restoreSessionTask = nil
+                let outcome = self.sessionState.finishRestore(
+                    retainedUnreadable: [],
+                    hadMissingEntries: recoveredFromBackup,
+                    allowOrphanPrune: allowOrphanPrune
+                )
+                self.syncSessionUIState()
+                if outcome.shouldPruneOrphans {
+                    let keepFiles = outcome.keepManifestFilenames.union(self.photos.compactMap(\.persistedFilename))
+                    store.enqueuePruneOrphans(keeping: keepFiles)
+                }
+                if outcome.shouldSave { self.saveSessionNow() }
+                if recoveredFromBackup { self.message = "已从备份恢复图库记录" }
+                return
+            }
+
+            let worker = Task.detached(priority: .userInitiated) { () -> [RestoreEntryResult] in
+                var items: [RestoreEntryResult] = []
+                items.reserveCapacity(persisted.count)
+                for entry in persisted {
+                    if Task.isCancelled { return [] }
+                    switch store.inspectMediaFile(filename: entry.filename) {
+                    case .available(let url):
+                        if let source = try? SourceImage(url: url, ownsCopy: false) {
+                            if Task.isCancelled { return [] }
+                            items.append(.loaded(entry, source, source.embeddedPreview()))
+                        } else {
+                            items.append(.unreadable(entry))
+                        }
+                    case .temporarilyUnreadable:
+                        items.append(.unreadable(entry))
+                    case .missing:
+                        items.append(.missing)
+                    }
+                }
+                return items
+            }
+            let results: [RestoreEntryResult] = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            guard !Task.isCancelled, self.sessionState.libraryEpoch == restoreEpoch else { return }
+            self.restoreSessionTask = nil
+
+            let existingIDs = Set(self.photos.map(\.id))
+            var restored: [Photo] = []
+            var retainedUnreadable: [PersistedPhoto] = []
+            var hadMissingEntries = false
+
+            for item in results {
+                switch item {
+                case .loaded(let entry, let source, let preview):
+                    guard !existingIDs.contains(entry.id) else { continue }
+                    var restoredLook = entry.look
+                    if !self.isDenoiseModelAvailable(restoredLook.denoise.model) {
+                        restoredLook.denoise.model = self.preferredDenoiseModelID
+                    }
+                    let filmID = validFilmIDs.contains(entry.filmID) ? entry.filmID : fallbackFilmID
+                    let photo = Photo(
+                        phase: .placeholder,
+                        placeholder: preview,
+                        traceID: nil,
+                        id: entry.id,
+                        source: source,
+                        persistedFilename: entry.filename,
+                        name: entry.name,
+                        look: restoredLook,
+                        filmID: filmID,
+                        sheetVertical: entry.sheetVertical,
+                        sheetCrop: entry.sheetCrop
+                    )
+                    restored.append(photo)
+                case .unreadable(let entry):
+                    retainedUnreadable.append(entry)
+                case .missing:
+                    hadMissingEntries = true
+                }
+            }
+
+            if !restored.isEmpty {
+                self.photos.insert(contentsOf: restored, at: 0)
+                if self.currentID == nil {
+                    let targetID = savedCurrentID.flatMap { id in self.photos.contains(where: { $0.id == id }) ? id : nil }
+                        ?? self.photos.first?.id
+                    if let targetID {
+                        self.isApplyingRestoredState = true
+                        self.selectPhoto(targetID)
+                        self.isApplyingRestoredState = false
+                    }
+                }
+                self.decodeNext()
+            }
+
+            let outcome = self.sessionState.finishRestore(
+                retainedUnreadable: retainedUnreadable,
+                hadMissingEntries: hadMissingEntries || recoveredFromBackup || !unindexedMediaFilenames.isEmpty,
+                allowOrphanPrune: allowOrphanPrune
+            )
+            self.syncSessionUIState()
+            if outcome.shouldPruneOrphans {
+                let keepFiles = outcome.keepManifestFilenames.union(self.photos.compactMap(\.persistedFilename))
+                store.enqueuePruneOrphans(keeping: keepFiles)
+            }
+            if outcome.shouldSave {
+                self.saveSessionNow()
+            }
+            if recoveredFromBackup {
+                if !unindexedMediaFilenames.isEmpty {
+                    self.message = "已从备份恢复图库，并找回 \(unindexedMediaFilenames.count) 张未记录的本地照片"
+                } else {
+                    self.message = "已从备份恢复图库记录"
+                }
+            } else if !unindexedMediaFilenames.isEmpty {
+                self.message = "已恢复 \(unindexedMediaFilenames.count) 张上次未完成保存的照片"
+            }
+        }
+    }
+
+    func retryManifestLoad() {
+        guard manifestLoadFailed, restoreSessionTask == nil, rebuildLibraryTask == nil else { return }
+        restorePersistedSession()
+    }
+
+    /// Rebuilds the persisted manifest index from existing files in `Media/` when both primary and
+    /// backup manifests were lost, without deleting any existing media files.
+    func rebuildLibraryFromDisk() {
+        guard manifestLoadFailed, recoverableMediaCount > 0, !isRebuildingLibrary,
+              restoreSessionTask == nil, let runtime else { return }
+
+        isRebuildingLibrary = true
+        let store = PhotoLibraryStore.shared
+        let fallbackFilmID = runtime.films.first?.id ?? ""
+        let rebuildEpoch = sessionState.libraryEpoch
+
+        rebuildLibraryTask?.cancel()
+        rebuildLibraryTask = Task { [weak self] in
+            enum RebuildEntryResult {
+                case loaded(PersistedPhoto, SourceImage, UIImage?)
+                case unreadable(PersistedPhoto)
+                case missing
+            }
+
+            let scanResult = await store.listMediaFilenamesAsync()
+            guard let self, !Task.isCancelled, self.sessionState.libraryEpoch == rebuildEpoch else { return }
+
+            let filenames: [String]
+            switch scanResult {
+            case .success(let names):
+                filenames = names
+            case .failure(let error):
+                self.rebuildLibraryTask = nil
+                self.isRebuildingLibrary = false
+                self.message = "无法读取本地媒体目录：\(error.localizedDescription)"
+                return
+            }
+
+            let entries: [PersistedPhoto] = filenames.map { filename in
+                let baseName = (filename as NSString).deletingPathExtension
+                var defaultLook = Look()
+                defaultLook.denoise.model = self.preferredDenoiseModelID
+                return PersistedPhoto(
+                    id: UUID(),
+                    filename: filename,
+                    name: baseName.isEmpty ? filename : baseName,
+                    filmID: fallbackFilmID,
+                    look: defaultLook,
+                    sheetVertical: false,
+                    sheetCrop: SheetCrop()
+                )
+            }
+
+            self.sessionState.beginRestore(persistedPhotos: entries)
+            self.syncSessionUIState()
+
+            let worker = Task.detached(priority: .userInitiated) { () -> [RebuildEntryResult] in
+                var items: [RebuildEntryResult] = []
+                items.reserveCapacity(entries.count)
+                for entry in entries {
+                    if Task.isCancelled { return [] }
+                    switch store.inspectMediaFile(filename: entry.filename) {
+                    case .available(let url):
+                        if let source = try? SourceImage(url: url, ownsCopy: false) {
+                            if Task.isCancelled { return [] }
+                            items.append(.loaded(entry, source, source.embeddedPreview()))
+                        } else {
+                            items.append(.unreadable(entry))
+                        }
+                    case .temporarilyUnreadable:
+                        items.append(.unreadable(entry))
+                    case .missing:
+                        items.append(.missing)
+                    }
+                }
+                return items
+            }
+            let results: [RebuildEntryResult] = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            guard !Task.isCancelled, self.sessionState.libraryEpoch == rebuildEpoch else { return }
+            self.rebuildLibraryTask = nil
+            self.isRebuildingLibrary = false
+
+            let existingFilenames = Set(self.photos.compactMap(\.persistedFilename))
+            var rebuilt: [Photo] = []
+            var retainedUnreadable: [PersistedPhoto] = []
+
+            for item in results {
+                switch item {
+                case .loaded(let entry, let source, let preview):
+                    guard !existingFilenames.contains(entry.filename) else { continue }
+                    rebuilt.append(Photo(
+                        phase: .placeholder,
+                        placeholder: preview,
+                        traceID: nil,
+                        id: entry.id,
+                        source: source,
+                        persistedFilename: entry.filename,
+                        name: entry.name,
+                        look: entry.look,
+                        filmID: entry.filmID,
+                        sheetVertical: entry.sheetVertical,
+                        sheetCrop: entry.sheetCrop
+                    ))
+                case .unreadable(let entry):
+                    retainedUnreadable.append(entry)
+                case .missing:
+                    break
+                }
+            }
+
+            if !rebuilt.isEmpty {
+                self.photos.append(contentsOf: rebuilt)
+                if self.currentID == nil, let firstID = self.photos.first?.id {
+                    self.isApplyingRestoredState = true
+                    self.selectPhoto(firstID)
+                    self.isApplyingRestoredState = false
+                }
+                self.decodeNext()
+            }
+
+            _ = self.sessionState.finishRestore(
+                retainedUnreadable: retainedUnreadable,
+                hadMissingEntries: true,
+                allowOrphanPrune: false
+            )
+            self.syncSessionUIState()
+            self.saveSessionNow()
+            self.message = "已重建图库索引，恢复 \(rebuilt.count) 张照片"
+        }
+    }
+
+    func retryUnreadablePhotos() {
+        guard !isRetryingUnreadable, !sessionState.isRestoring, !sessionState.isManifestLoadFailed,
+              let runtime else { return }
+        let candidates = sessionState.retainedUnreadablePhotos
+        guard !candidates.isEmpty else { return }
+
+        isRetryingUnreadable = true
+        let store = PhotoLibraryStore.shared
+        let fallbackFilmID = runtime.films.first?.id ?? ""
+        let validFilmIDs = Set(runtime.films.map(\.id))
+        let retryEpoch = sessionState.libraryEpoch
+
+        retryUnreadableTask?.cancel()
+        retryUnreadableTask = Task { [weak self] in
+            enum RetryEntryResult {
+                case loaded(PersistedPhoto, SourceImage, UIImage?)
+                case unreadable(PersistedPhoto)
+                case missing
+            }
+
+            let worker = Task.detached(priority: .userInitiated) { () -> [RetryEntryResult] in
+                var items: [RetryEntryResult] = []
+                items.reserveCapacity(candidates.count)
+                for entry in candidates {
+                    if Task.isCancelled { return [] }
+                    switch store.inspectMediaFile(filename: entry.filename) {
+                    case .available(let url):
+                        if let source = try? SourceImage(url: url, ownsCopy: false) {
+                            if Task.isCancelled { return [] }
+                            items.append(.loaded(entry, source, source.embeddedPreview()))
+                        } else {
+                            items.append(.unreadable(entry))
+                        }
+                    case .temporarilyUnreadable:
+                        items.append(.unreadable(entry))
+                    case .missing:
+                        items.append(.missing)
+                    }
+                }
+                return items
+            }
+            let results: [RetryEntryResult] = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+
+            guard let self, !Task.isCancelled, self.sessionState.libraryEpoch == retryEpoch else { return }
+            self.retryUnreadableTask = nil
+            self.isRetryingUnreadable = false
+
+            let existingIDs = Set(self.photos.map(\.id))
+            var recovered: [Photo] = []
+            var stillUnreadable: [PersistedPhoto] = []
+            var hadMissingEntries = false
+
+            for item in results {
+                switch item {
+                case .loaded(let entry, let source, let preview):
+                    guard !existingIDs.contains(entry.id) else { continue }
+                    var restoredLook = entry.look
+                    if !self.isDenoiseModelAvailable(restoredLook.denoise.model) {
+                        restoredLook.denoise.model = self.preferredDenoiseModelID
+                    }
+                    let filmID = validFilmIDs.contains(entry.filmID) ? entry.filmID : fallbackFilmID
+                    recovered.append(Photo(
+                        phase: .placeholder,
+                        placeholder: preview,
+                        traceID: nil,
+                        id: entry.id,
+                        source: source,
+                        persistedFilename: entry.filename,
+                        name: entry.name,
+                        look: restoredLook,
+                        filmID: filmID,
+                        sheetVertical: entry.sheetVertical,
+                        sheetCrop: entry.sheetCrop
+                    ))
+                case .unreadable(let entry):
+                    stillUnreadable.append(entry)
+                case .missing:
+                    hadMissingEntries = true
+                }
+            }
+
+            if !recovered.isEmpty {
+                self.photos.append(contentsOf: recovered)
+                if self.currentID == nil, let firstID = self.photos.first?.id {
+                    self.isApplyingRestoredState = true
+                    self.selectPhoto(firstID)
+                    self.isApplyingRestoredState = false
+                }
+                self.decodeNext()
+            }
+
+            let outcome = self.sessionState.finishRetryUnreadable(
+                stillUnreadable: stillUnreadable,
+                recoveredCount: recovered.count,
+                hadMissingEntries: hadMissingEntries
+            )
+            self.syncSessionUIState()
+            if outcome.shouldSave {
+                self.saveSessionNow()
+            }
+
+            if !recovered.isEmpty && stillUnreadable.isEmpty {
+                self.message = "已重新加载 \(recovered.count) 张照片"
+            } else if !recovered.isEmpty {
+                self.message = "已恢复 \(recovered.count) 张，仍有 \(stillUnreadable.count) 张无法读取"
+            } else if !stillUnreadable.isEmpty {
+                self.message = "仍有 \(stillUnreadable.count) 张照片暂时无法读取"
+            }
+        }
+    }
+
+    func retryPendingSessionSave() {
+        let store = PhotoLibraryStore.shared
+        if !store.enqueueRetryFailedSave(), hasUnsavedSessionChanges {
+            saveSessionNow()
+        }
+    }
+
+    private func makePersistedSession() -> PersistedSession {
+        let active: [PersistedPhoto] = photos.compactMap { photo in
+            guard let filename = photo.persistedFilename else { return nil }
+            return PersistedPhoto(
+                id: photo.id,
+                filename: filename,
+                name: photo.name,
+                filmID: photo.filmID,
+                look: photo.look,
+                sheetVertical: photo.sheetVertical,
+                sheetCrop: photo.sheetCrop
+            )
+        }
+        return PersistedSession(
+            version: 1,
+            currentID: currentID,
+            exportOptions: exportOptions,
+            photos: sessionState.mergedPersistedPhotos(active: active)
+        )
+    }
+
+    func scheduleSessionSave() {
+        guard !isApplyingRestoredState, runtime != nil, startupError == nil else { return }
+        if sessionState.isRestoring {
+            _ = sessionState.consumeSavePermission(isUserMutation: true)
+            return
+        }
+        guard sessionState.isReady else { return }
+        saveSessionTask?.cancel()
+        saveSessionTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.saveSessionNow(reason: .userEdit)
+        }
+    }
+
+    func saveSessionNow(reason: SaveReason = .userEdit) {
+        guard runtime != nil, startupError == nil else { return }
+        saveSessionTask?.cancel()
+        saveSessionTask = nil
+        guard sessionState.consumeSavePermission(isUserMutation: reason == .userEdit) else { return }
+        let store = PhotoLibraryStore.shared
+        let revision = store.allocateRevision()
+        let snapshot = makePersistedSession()
+        store.enqueueSave(snapshot, revision: revision)
+    }
+
+    func clearAllPhotos() {
+        cancelExport()
+        clearExportResult()
+        restoreSessionTask?.cancel()
+        restoreSessionTask = nil
+        retryUnreadableTask?.cancel()
+        retryUnreadableTask = nil
+        isRetryingUnreadable = false
+        rebuildLibraryTask?.cancel()
+        rebuildLibraryTask = nil
+        isRebuildingLibrary = false
+        exportOptionsEditedByUser = false
+        importTask?.cancel()
+        importTask = nil
+        importTaskToken = nil
+        copying = false
+        importProgress = nil
+        saveSessionTask?.cancel()
+        saveSessionTask = nil
+        renderTask?.cancel()
+        renderStatusTask?.cancel()
+        queue.cancel(keyPrefix: "import-")
+        queue.cancel(keyPrefix: "thumb-")
+        queue.cancel(keyPrefix: "strip-")
+        queue.cancel(keyPrefix: "preview")
+        queue.cancel(keyPrefix: "photo-preview")
+
+        let currentFilenames = photos.compactMap(\.persistedFilename)
+        let clear = sessionState.beginClearAll(currentPhotoFilenames: currentFilenames)
+        syncSessionUIState()
+
+        photos = []
+        selection = []
+        lastBatch = nil
+        thumbs = [:]
+        currentID = nil
+        previewBuffer = nil
+        original = nil
+        result = nil
+        currentPose = nil
+        isRendering = false
+        renderStatus = .idle
+        photoToken += 1
+
+        let store = PhotoLibraryStore.shared
+        let revision = store.allocateRevision()
+        let emptySession = makePersistedSession()
+        store.enqueueClearLibrary(
+            removing: clear.filenamesToDelete,
+            saving: emptySession,
+            revision: revision,
+            sweepUnindexedMedia: clear.sweepUnindexedMedia
+        )
+    }
+
+    func libraryStorageBytesAsync() async -> Int64 {
+        await PhotoLibraryStore.shared.storageBytesAsync()
     }
 
     func reloadModelInventory() {
@@ -287,7 +953,7 @@ final class EditorModel {
     var currentPhoto: Photo? { currentIndex.map { photos[$0] } }
     var currentRawRoute: RawRoute { currentPhoto?.rawRoute ?? .standard }
     var source: SourceImage? { currentIndex.map { photos[$0].source } }
-    private var thumbBuffer: PixelBuffer? { currentIndex.map { photos[$0].thumb } }
+    private var thumbBuffer: PixelBuffer? { currentIndex.flatMap { photos[$0].thumb } }
 
     @discardableResult
     func selectAdjacentPhoto(delta: Int) -> Bool {
@@ -325,47 +991,145 @@ final class EditorModel {
         guard let i = currentIndex else { return }
         photos[i].look = look
         if let film = selectedFilm { photos[i].filmID = film.id }
+        scheduleSessionSave()
     }
 
     // MARK: Importing
 
-    /// Files are already on disk (temporary copies); decoding the full image waits until a photo is selected.
-    func importPhotos(_ items: [(url: URL, name: String)]) {
-        guard let runtime, let defaultFilm = runtime.films.first?.id else { return }
-        let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
-        Task {
-            defer { importProgress = nil }
-            var added: [Photo] = []
-            for (n, item) in items.enumerated() {
-                importProgress = "正在导入 \(n + 1) / \(items.count)…"
-                do {
-                    let source = try await Task.detached(priority: .userInitiated) { try SourceImage(url: item.url) }.value
-                    // Rendering the original produces a display bitmap without RAW metadata.
-                    var route = RawRoute.standard
-                    let decoded = await queue.run(priority: .strip, runtime: runtime, film: nil, look: Look(),
-                                                  input: {
-                        let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
-                        route = RawRoute(buffer)
-                        return buffer
-                    }, finish: { ($0, route) })
-                    let thumb: PixelBuffer
-                    let rawRoute: RawRoute
-                    switch decoded {
-                    case .success(let pair?): (thumb, rawRoute) = pair
-                    case .success(nil): continue
-                    case .failure(let error): throw error
-                    }
-                    var initialLook = Look()
-                    initialLook.denoise.model = preferredDenoiseModelID
-                    let photo = Photo(source: source, name: item.name, thumb: thumb, originalThumb: thumb.uiImage(), look: initialLook, filmID: defaultFilm, rawRoute: rawRoute)
-                    added.append(photo)
-                } catch {
-                    message = "\(item.name)：\(error.localizedDescription)"
+    @ObservationIgnored private var copying = false
+    @ObservationIgnored private var decoding = false
+
+    // One producer and one serial consumer. Do not enqueue the whole batch ahead of previews.
+    func importBatch(count: Int, copy: @escaping @MainActor (Int) async throws -> (URL, String)) {
+        guard canImportPhotos else {
+            message = isRestoringSession ? "正在恢复上次图库，请稍候再导入" : "请先恢复或清空当前图库后再导入新照片"
+            return
+        }
+        guard !copying, let film = runtime?.films.first?.id else {
+            message = "请稍后再导入"
+            return
+        }
+        copying = true
+        let batchEpoch = sessionState.libraryEpoch
+        let token = UUID()
+        importTaskToken = token
+        let trace = OSSignpostID(log: rawLog)
+        os_signpost(.event, log: rawLog, name: "Selected", signpostID: trace)
+        importProgress = "正在读取所选照片…"
+        importTask = Task {
+            defer {
+                if self.importTaskToken == token {
+                    self.copying = false
+                    self.importProgress = nil
+                    self.importTask = nil
+                    self.importTaskToken = nil
                 }
             }
-            guard let first = added.first else { return }
-            photos.append(contentsOf: added)
-            selectPhoto(first.id)
+            let store = PhotoLibraryStore.shared
+            var first = true
+            var failures = [String]()
+            for index in 0..<count {
+                if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos { return }
+                do {
+                    let (stagedURL, name) = try await copy(index)
+                    if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos {
+                        store.enqueueDiscardStagedFile(at: stagedURL)
+                        return
+                    }
+                    if first { os_signpost(.event, log: rawLog, name: "LocalFile", signpostID: trace) }
+                    let mediaURL = try await store.promoteStagedFile(at: stagedURL)
+                    let filename = mediaURL.lastPathComponent
+                    if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos {
+                        store.enqueueDiscardMedia(filename: filename)
+                        return
+                    }
+                    let worker = Task.detached(priority: .userInitiated) {
+                        do {
+                            try Task.checkCancellation()
+                            let source = try SourceImage(url: mediaURL, ownsCopy: false)
+                            try Task.checkCancellation()
+                            return (source, source.embeddedPreview())
+                        } catch {
+                            store.enqueueDiscardMedia(filename: filename)
+                            throw error
+                        }
+                    }
+                    let (source, image) = try await withTaskCancellationHandler {
+                        try await worker.value
+                    } onCancel: {
+                        worker.cancel()
+                    }
+                    if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos {
+                        store.enqueueDiscardMedia(filename: filename)
+                        return
+                    }
+                    var initial = Look()
+                    initial.denoise.model = preferredDenoiseModelID
+                    let photo = Photo(placeholder: image, traceID: first ? trace : nil,
+                                      source: source, persistedFilename: filename,
+                                      name: name, look: initial, filmID: film)
+                    photos.append(photo)
+                    saveSessionNow()
+                    importProgress = nil
+                    if first || currentID == nil { selectPhoto(photo.id) }
+                    if first && image != nil {
+                        os_signpost(.event, log: rawLog, name: "PlaceholderPublished", signpostID: trace)
+                    }
+                    first = false
+                    decodeNext()
+                } catch {
+                    if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch { return }
+                    failures.append("第 \(index + 1) 张：\(error.localizedDescription)")
+                }
+            }
+            if !failures.isEmpty, self.sessionState.libraryEpoch == batchEpoch {
+                message = failures.joined(separator: "\n")
+            }
+        }
+    }
+
+    private func decodeNext() {
+        // Leave the worker free through the selected photo's 2000px preview and film render.
+        guard !decoding, let runtime, !(isRendering && currentPhoto?.ready == true) else { return }
+        func waiting(_ photo: Photo) -> Bool {
+            if case .placeholder = photo.phase { return true }
+            return false
+        }
+        guard let i = currentIndex.flatMap({ waiting(photos[$0]) ? $0 : nil }) ?? photos.firstIndex(where: waiting) else { return }
+        decoding = true
+        photos[i].phase = .decoding
+        let id = photos[i].id, source = photos[i].source
+        let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        Task {
+            defer { decoding = false; decodeNext() }
+            guard photos.contains(where: { $0.id == id }) else { return }
+            var route = RawRoute.standard
+            let decoded = await queue.run(priority: currentID == id ? .preview : .strip,
+                                          key: "import-\(id)", runtime: runtime, film: nil, look: Look(),
+                                          input: {
+                let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
+                route = RawRoute(buffer)
+                return buffer
+            }, finish: { ($0, route, $0.uiImage()) })
+            guard let j = photos.firstIndex(where: { $0.id == id }) else { return }
+            photos[j].placeholder = nil
+            switch decoded {
+            case .success(let pair?):
+                photos[j].thumb = pair.0
+                photos[j].rawRoute = pair.1
+                photos[j].originalThumb = pair.2
+                photos[j].phase = .ready
+                if let trace = photos[j].traceID {
+                    os_signpost(.event, log: rawLog, name: "ThumbnailPublished", signpostID: trace)
+                }
+            case .failure(let error):
+                photos[j].phase = .failed(error.localizedDescription)
+                message = "\(photos[j].name)：\(error.localizedDescription)"
+            case .success(nil):
+                photos[j].phase = .placeholder
+                return
+            }
+            if currentID == id { selectPhoto(id) }
         }
     }
 
@@ -388,11 +1152,21 @@ final class EditorModel {
         result = photo.stripImage
         original = photo.originalThumb
         photoToken += 1
+        guard photo.ready else {
+            if case .failed(let text) = photo.phase {
+                isRendering = false
+                setRenderError(text)
+                message = text
+            }
+            decodeNext()
+            return
+        }
         let selectionToken = photoToken
         message = nil
         let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         Task {
             do {
+                guard currentID == id, photoToken == selectionToken else { return }
                 var decoded: PixelBuffer?
                 let r = await queue.run(priority: .preview, key: "preview-original", runtime: runtime, film: nil, look: Look(),
                                         input: {
@@ -404,7 +1178,12 @@ final class EditorModel {
                 let display: UIImage?
                 switch r {
                 case .success(let pair?): display = pair.0; buffer = pair.1
-                case .success(nil): return
+                case .success(nil):
+                    if currentID == id && photoToken == selectionToken {
+                        isRendering = false
+                        renderStatus = .idle
+                    }
+                    return
                 case .failure(let error): throw error
                 }
                 guard currentID == id, photoToken == selectionToken else { return }
@@ -418,15 +1197,25 @@ final class EditorModel {
                 message = error.localizedDescription
             }
         }
+        scheduleSessionSave()
     }
 
     func removePhoto(_ id: UUID) {
         guard let i = photos.firstIndex(where: { $0.id == id }) else { return }
         let wasCurrent = id == currentID
+        let persistedFilename = photos[i].persistedFilename
+        photos[i].phase = .cancelled
+        queue.cancel(keyPrefix: "import-\(id)")
         photos.remove(at: i)
         selection.remove(id)
+        queue.cancel(keyPrefix: "thumb-\(id)-")
         queue.cancel(keyPrefix: "strip-\(id)")
         thumbs = thumbs.filter { !$0.key.hasPrefix("\(id)-") }
+        if !isExporting { clearExportResult() }
+        saveSessionNow()
+        if let persistedFilename {
+            PhotoLibraryStore.shared.enqueueRemoveMedia(filename: persistedFilename)
+        }
         guard wasCurrent else { return }
         renderTask?.cancel()
         queue.cancel(keyPrefix: "preview")
@@ -517,6 +1306,7 @@ final class EditorModel {
         guard let i = photos.firstIndex(where: { $0.id == id }), photos[i].sheetVertical != vertical else { return }
         photos[i].sheetVertical = vertical
         photos[i].sheetCrop = SheetCrop()
+        scheduleSessionSave()
     }
 
     func setAllSheetVertical(_ vertical: Bool) {
@@ -524,7 +1314,10 @@ final class EditorModel {
     }
 
     func setSheetCrop(_ id: UUID, _ crop: SheetCrop) {
-        if let i = photos.firstIndex(where: { $0.id == id }), photos[i].sheetCrop != crop { photos[i].sheetCrop = crop }
+        if let i = photos.firstIndex(where: { $0.id == id }), photos[i].sheetCrop != crop {
+            photos[i].sheetCrop = crop
+            scheduleSessionSave()
+        }
     }
 
     func syncAll(from id: UUID, modules: CopyModules = .all) {
@@ -554,6 +1347,7 @@ final class EditorModel {
             photos[i].look = newLook
             photos[i].filmID = filmID
             refreshStrip(id)
+            scheduleSessionSave()
         }
     }
 
@@ -567,7 +1361,7 @@ final class EditorModel {
 
     private func refreshStrip(_ id: UUID) {
         guard let runtime, let i = photos.firstIndex(where: { $0.id == id }),
-              let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return }
+              photos[i].ready, let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return }
         let source = photos[i].source, look = photos[i].look
         let options = compositionOptions(for: photos[i])
         let pipeline = cameraRawPipeline
@@ -580,7 +1374,7 @@ final class EditorModel {
             if case .success(let image?) = r, let j = self.photos.firstIndex(where: { $0.id == id }),
                self.photos[j].look == look, self.photos[j].filmID == film.id, self.cameraRawPipeline == pipeline {
                 self.photos[j].stripImage = image
-            } else if case .failure(let error) = r, self.cameraRawPipeline == pipeline {
+            } else if case .failure(let error) = r, self.photos.contains(where: { $0.id == id }), self.cameraRawPipeline == pipeline {
                 self.message = error.localizedDescription
             }
         }
@@ -598,12 +1392,12 @@ final class EditorModel {
     func description(for film: FilmEntry) -> FilmDescription? { runtime?.descriptions[film.token] }
 
     func thumbnail(for film: FilmEntry) async -> UIImage? {
-        guard let runtime, let source, let id = currentID else { return nil }
+        guard currentPhoto?.ready == true, let runtime, let source, let id = currentID else { return nil }
         let pipeline = cameraRawPipeline
         let rawMode = RawPipeline(rawValue: pipeline) ?? .original
         let key = "\(id)-\(film.id)-\(pipeline)"
         if let cached = thumbs[key] { return cached }
-        let r = await queue.run(priority: .thumbnail, runtime: runtime, film: film, look: Look(),
+        let r = await queue.run(priority: .thumbnail, key: "thumb-\(key)", runtime: runtime, film: film, look: Look(),
                                 input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
         guard case .success(let image?) = r else { return nil }
         guard photos.contains(where: { $0.id == id }), cameraRawPipeline == pipeline else { return nil }
@@ -613,8 +1407,18 @@ final class EditorModel {
 
     // MARK: Preview
 
+    private func publishPreview(_ strip: UIImage?) {
+        guard let i = currentIndex else { return }
+        photos[i].stripImage = strip
+        photos[i].phase = .rendered
+        if let trace = photos[i].traceID {
+            os_signpost(.event, log: rawLog, name: "FilmPublished", signpostID: trace)
+            photos[i].traceID = nil
+        }
+    }
+
     func scheduleRender() {
-        guard let runtime, let film = selectedFilm, let photo = currentPhoto, let photoID = currentID else { return }
+        guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else { return }
         let look = self.look
         let route = photo.rawRoute
         let perspectiveActive = look.perspective.appliesGeometry
@@ -625,13 +1429,24 @@ final class EditorModel {
         let buffer = previewBuffer
         renderTask?.cancel()                     // supersedes a queued or running preview (latest wins)
         renderStatusTask?.cancel()
+        renderGeneration += 1
+        let gen = renderGeneration
         isRendering = true
         renderStatus = .rendering
         let startTime = CFAbsoluteTimeGetCurrent()
         renderTask = Task { [weak self] in
+            defer {
+                if let self, self.renderGeneration == gen, self.isRendering {
+                    self.isRendering = false
+                    if self.renderStatus == .rendering { self.renderStatus = .idle }
+                }
+            }
             try? await Task.sleep(nanoseconds: 40_000_000)   // coalesce slider drags
             if Task.isCancelled { return }
             guard let self else { return }
+            let trace = OSSignpostID(log: rawLog)
+            os_signpost(.begin, log: rawLog, name: "FilmPreview", signpostID: trace)
+            defer { os_signpost(.end, log: rawLog, name: "FilmPreview", signpostID: trace) }
             if usePhotoPreview {
                 let o = self.makePhotoOptions(look: look, route: route, photoID: photoID)
                 let r = await self.queue.photo(
@@ -653,7 +1468,7 @@ final class EditorModel {
                     self.result = pair.0
                     self.renderVersion += 1
                     self.message = nil
-                    if let i = self.currentIndex { self.photos[i].stripImage = pair.1 }
+                    self.publishPreview(pair.1)
                     self.isRendering = false
                     self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
                 case .success(nil):
@@ -680,7 +1495,7 @@ final class EditorModel {
                     self.result = pair.0
                     self.renderVersion += 1
                     self.message = nil
-                    if let i = self.currentIndex { self.photos[i].stripImage = pair.1 }
+                    self.publishPreview(pair.1)
                     self.isRendering = false
                     self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
                 case .success(nil):
@@ -698,6 +1513,81 @@ final class EditorModel {
 
     // MARK: Export
 
+    func clearExportResult() {
+        let old = exportedURLs
+        exportedURLs = []
+        exportStatus = nil
+        exportSignature = nil
+        exportProgress = ""
+        exportStageLabel = ""
+        exportStageFraction = nil
+        if !old.isEmpty {
+            Task.detached(priority: .utility) {
+                for url in old { try? FileManager.default.removeItem(at: url) }
+            }
+        }
+    }
+
+    /// Clears stale exported URLs/status when the target photo, mode, scope, film, look, or export options changed.
+    func clearStaleExport(matching signature: String) {
+        guard !isExporting else { return }
+        if exportSignature != signature && (!exportedURLs.isEmpty || exportStatus != nil) {
+            clearExportResult()
+        }
+    }
+
+    func startExport(mode: ExportMode, scope: ExportScope, signature: String) {
+        guard !isExporting else { return }
+        exportTask?.cancel()
+        exportTask = Task { [weak self] in
+            guard let self else { return }
+            if mode == .sheet {
+                await self.exportSheet(signature: signature)
+            } else {
+                await self.export(scope: scope, signature: signature)
+            }
+        }
+    }
+
+    func cancelExport() {
+        guard isExporting else { return }
+        exportTask?.cancel()
+        exportTask = nil
+        queue.cancel(keyPrefix: "export-")
+    }
+
+    /// Ensures a photo that is still in `.placeholder`/`.decoding` is decoded before export instead of failing immediately.
+    private func ensureReadyForExport(_ photoID: UUID) async -> Photo? {
+        guard let runtime, let idx = photos.firstIndex(where: { $0.id == photoID }) else { return nil }
+        if photos[idx].ready { return photos[idx] }
+        if case .failed = photos[idx].phase { return nil }
+        let source = photos[idx].source
+        let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        var route = RawRoute.standard
+        let decoded = await queue.run(priority: .export, key: "export-prep-\(photoID)",
+                                      runtime: runtime, film: nil, look: Look(),
+                                      input: {
+            let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
+            route = RawRoute(buffer)
+            return buffer
+        }, finish: { ($0, route, $0.uiImage()) })
+        guard let j = photos.firstIndex(where: { $0.id == photoID }) else { return nil }
+        switch decoded {
+        case .success(let pair?):
+            photos[j].placeholder = nil
+            photos[j].thumb = pair.0
+            photos[j].rawRoute = pair.1
+            photos[j].originalThumb = pair.2
+            photos[j].phase = .ready
+            return photos[j]
+        case .failure(let error):
+            photos[j].phase = .failed(error.localizedDescription)
+            return nil
+        case .success(nil):
+            return nil
+        }
+    }
+
     private func updateExportStage(index: Int, total: Int, stage: String, fraction: Double) {
         let prefix = total > 1 ? "\(index + 1) / \(total) · " : ""
         let clamped = min(1, max(0, fraction))
@@ -707,39 +1597,57 @@ final class EditorModel {
         exportProgress = exportStageLabel
     }
 
-    func export(scope: ExportScope) async {
+    func export(scope: ExportScope, signature: String? = nil) async {
         guard let runtime, !isExporting else { return }
-        let targets: [Photo]
+        let targetIDs: [UUID]
         switch scope {
-        case .current: targets = currentIndex.map { [photos[$0]] } ?? []
-        case .selected: targets = photos.filter { selection.contains($0.id) }
-        case .all: targets = photos
+        case .current: targetIDs = currentIndex.map { [photos[$0].id] } ?? []
+        case .selected: targetIDs = photos.filter { selection.contains($0.id) }.map(\.id)
+        case .all:
+            guard !copying else {
+                exportStatus = ExportStatus(text: "请等待全部文件复制完成后再导出", ok: false)
+                return
+            }
+            targetIDs = photos.map(\.id)
         }
-        guard !targets.isEmpty else { return }
+        guard !targetIDs.isEmpty else { return }
         isExporting = true
         defer {
             isExporting = false
             exportStageLabel = ""
             exportStageFraction = nil
+            exportTask = nil
         }
         message = nil
-        exportStatus = nil
-        exportedURLs = []
-        exportProgress = ""
-        exportStageLabel = ""
-        exportStageFraction = nil
+        clearExportResult()
         var failures = 0
         var lastError = ""
         let options = exportOptions
         let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         var urls: [URL] = []
-        for (n, photo) in targets.enumerated() {
-            guard !Task.isCancelled else { return }
-            guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
-            let prefix = targets.count > 1 ? "\(n + 1) / \(targets.count) · " : ""
-            exportProgress = targets.count > 1 ? "\(n + 1) / \(targets.count)" : "正在准备全分辨率渲染…"
+        for (n, targetID) in targetIDs.enumerated() {
+            guard !Task.isCancelled else {
+                exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                return
+            }
+            let prefix = targetIDs.count > 1 ? "\(n + 1) / \(targetIDs.count) · " : ""
+            exportProgress = targetIDs.count > 1 ? "\(n + 1) / \(targetIDs.count)" : "正在准备全分辨率渲染…"
             exportStageLabel = "\(prefix)正在准备…"
             exportStageFraction = nil
+            guard let photo = await ensureReadyForExport(targetID) else {
+                if Task.isCancelled {
+                    exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                    return
+                }
+                failures += 1
+                if let p = photos.first(where: { $0.id == targetID }), case .failed(let reason) = p.phase {
+                    lastError = "\(p.name)：\(reason)"
+                } else {
+                    lastError = "照片尚未就绪或解码失败"
+                }
+                continue
+            }
+            guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
             let edge = options.maxEdge > 0 ? min(options.maxEdge, longest) : Int.max
@@ -752,7 +1660,7 @@ final class EditorModel {
             if usePhotoPipeline {
                 let photoOptions = makePhotoOptions(look: photo.look, route: route, photoID: photo.id) { [weak self] stage, fraction in
                     Task { @MainActor [weak self] in
-                        self?.updateExportStage(index: n, total: targets.count, stage: stage, fraction: fraction)
+                        self?.updateExportStage(index: n, total: targetIDs.count, stage: stage, fraction: fraction)
                     }
                 }
                 let r = await queue.photo(
@@ -762,7 +1670,7 @@ final class EditorModel {
                     look: photo.look,
                     options: photoOptions,
                     previewEdge: nil,
-                    key: nil
+                    key: "export-\(photo.id)"
                 )
                 switch r {
                 case .success(let rendered?):
@@ -781,7 +1689,7 @@ final class EditorModel {
                             let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
                             let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
                             let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
-                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
+                            let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
                             try data.write(to: url, options: .atomic)
                             return url
                         }.value
@@ -792,7 +1700,8 @@ final class EditorModel {
                         message = lastError
                     }
                 case .success(nil), .failure(HookError.cancelled):
-                    break
+                    exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                    return
                 case .failure(let error):
                     failures += 1
                     lastError = describeError(error)
@@ -800,19 +1709,21 @@ final class EditorModel {
                 }
             } else {
                 // Decode, render and encode all happen on the single render worker, one photo at a time.
-                let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
+                let r = await queue.run(priority: .export, key: "export-\(photo.id)", runtime: runtime, film: film, look: photo.look,
                                         input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: rawMode) },
                                         finish: { (rendered: PixelBuffer) -> URL in
                     let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
                     let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
                     let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
-                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
                     try data.write(to: url, options: .atomic)
                     return url
                 })
                 switch r {
                 case .success(let url?): urls.append(url)
-                case .success(nil): break
+                case .success(nil):
+                    exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                    return
                 case .failure(let error):
                     failures += 1
                     lastError = describeError(error)
@@ -821,6 +1732,7 @@ final class EditorModel {
             }
         }
         exportedURLs = urls
+        exportSignature = signature
         if urls.isEmpty {
             exportStatus = ExportStatus(text: "导出失败：\(lastError.isEmpty ? "没有可导出的照片" : lastError)", ok: false)
             UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -840,7 +1752,7 @@ final class EditorModel {
         switch mode {
         case .single:
             guard let i = currentIndex, let cg = result?.cgImage,
-                  let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return nil }
+                  photos[i].ready, let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return nil }
             let info = WatermarkInfo(properties: photos[i].source.properties, film: film.name, category: film.category,
                                      strength: photos[i].look.strength, number: i + 1)
             let style = options.style, orientation = options.orientation
@@ -853,7 +1765,7 @@ final class EditorModel {
             var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
             for photo in sheetPhotos {
                 guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
-                let buffer = photo.stripImage?.cgImage.flatMap { PixelBuffer.from(cgImage: $0) } ?? photo.thumb
+                guard let buffer = photo.stripImage?.cgImage.flatMap({ PixelBuffer.from(cgImage: $0) }) ?? photo.thumb else { return nil }
                 let params = WatermarkInfo(properties: photo.source.properties, film: film.name, category: film.category,
                                            strength: photo.look.strength, number: 1).edgeParams
                 frames.append((buffer, film.name, film.category, params, photo.sheetVertical, photo.sheetCrop))
@@ -867,27 +1779,37 @@ final class EditorModel {
     }
 
     /// Renders every open photo with its own film and look, then lays them out as one contact sheet.
-    func exportSheet() async {
+    func exportSheet(signature: String? = nil) async {
         guard let runtime, !photos.isEmpty, !isExporting else { return }
-        let targets = sheetPhotos
+        guard !copying || !selection.isEmpty else {
+            exportStatus = ExportStatus(text: "请等待全部文件复制完成后再生成索引图", ok: false)
+            return
+        }
+        let targetIDs = sheetPhotos.map(\.id)
+        guard !targetIDs.isEmpty else { return }
         isExporting = true
-        defer { isExporting = false }
+        defer {
+            isExporting = false
+            exportTask = nil
+        }
         message = nil
-        exportStatus = nil
-        exportedURLs = []
-        exportProgress = ""
+        clearExportResult()
         let options = exportOptions
         let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
-        let cols = max(1, min(options.sheetColumns, targets.count))
+        let cols = max(1, min(options.sheetColumns, targetIDs.count))
         let edge = Int(min(1000.0, 6000.0 / Double(cols)))
         var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
-        for (n, photo) in targets.enumerated() {
-            guard !Task.isCancelled else { return }
-            guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
-            exportProgress = "\(n + 1) / \(targets.count)"
+        for (n, targetID) in targetIDs.enumerated() {
+            guard !Task.isCancelled else {
+                exportStatus = ExportStatus(text: "已取消生成索引图", ok: false)
+                return
+            }
+            exportProgress = "\(n + 1) / \(targetIDs.count)"
+            guard let photo = await ensureReadyForExport(targetID),
+                  let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
-            let r = await queue.run(priority: .export, runtime: runtime, film: film, look: photo.look,
+            let r = await queue.run(priority: .export, key: "export-sheet-\(photo.id)", runtime: runtime, film: film, look: photo.look,
                                     options: compositionOptions(for: photo),
                                     input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, pipeline: rawMode) },
                                     finish: { (b: PixelBuffer) -> PixelBuffer in b })
@@ -896,7 +1818,9 @@ final class EditorModel {
                 let params = WatermarkInfo(properties: source.properties, film: film.name, category: film.category,
                                            strength: photo.look.strength, number: n + 1).edgeParams
                 frames.append((buffer, film.name, film.category, params, photo.sheetVertical, photo.sheetCrop))
-            case .success(nil): break
+            case .success(nil):
+                exportStatus = ExportStatus(text: "已取消生成索引图", ok: false)
+                return
             case .failure(let error): message = error.localizedDescription
             }
         }
@@ -911,12 +1835,13 @@ final class EditorModel {
                 }
                 let data = try Encoder.encode(sheet, format: options.format, quality: options.quality, properties: [:])
                 let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("索引图-\(UUID().uuidString).\(options.format.fileExtension)")
+                    .appendingPathComponent("cxo-export-sheet-\(UUID().uuidString).\(options.format.fileExtension)")
                 try data.write(to: url, options: .atomic)
                 return url
             }.value
             guard !Task.isCancelled else { return }
             exportedURLs = [url]
+            exportSignature = signature
             exportStatus = ExportStatus(text: "导出成功：索引图已生成（\(completedFrames.count) 张），可分享、存到文件或存入相册", ok: true)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
@@ -927,10 +1852,13 @@ final class EditorModel {
     }
 
     func saveToPhotos() async {
-        guard !exportedURLs.isEmpty else { return }
+        guard !exportedURLs.isEmpty, !isSavingToPhotos else { return }
+        isSavingToPhotos = true
+        defer { isSavingToPhotos = false }
+        let urls = exportedURLs
         do {
-            try await Encoder.saveToPhotos(exportedURLs)
-            exportStatus = ExportStatus(text: "已存入相册（\(exportedURLs.count) 张）", ok: true)
+            try await Encoder.saveToPhotos(urls)
+            exportStatus = ExportStatus(text: "已存入相册（\(urls.count) 张）", ok: true)
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             exportStatus = ExportStatus(text: "存入相册失败：\(error.localizedDescription)", ok: false)

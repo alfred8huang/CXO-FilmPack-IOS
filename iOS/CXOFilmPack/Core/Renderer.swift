@@ -7,16 +7,22 @@ import CxoShared
 private let rawTrace = OSLog(subsystem: "dev.cxo.filmpack", category: .pointsOfInterest)
 
 enum Renderer {
+    /// Resolves grain ID using the same rule as Kotlin `Renderer.prepare` (used by Phase 4 cache keys).
+    static func resolvedGrainID(runtime: FilmRuntime, film: FilmEntry?, look: Look) -> String {
+        var grainID = look.grainID
+        if look.grainOn, grainID.isEmpty, let film, !runtime.grainIdentifiers.contains(film.token) {
+            grainID = runtime.grainIdentifiers.first ?? ""
+        }
+        return grainID
+    }
+
     /// Builds the (immutable) Kotlin render plan for one photograph. Must run on the render worker.
     static func prepare(runtime: FilmRuntime, source: PixelBuffer, film: FilmEntry?, look rawLook: Look) throws -> RenderJob {
         var look = rawLook
         if !look.lightOn { look.resetLight() }
         if !look.colorOn { look.resetColor() }
         if !look.edgeOn { look.edgeID = "" }
-        var grainID = look.grainID
-        if look.grainOn, grainID.isEmpty, let film, !runtime.grainIdentifiers.contains(film.token) {
-            grainID = runtime.grainIdentifiers.first ?? ""
-        }
+        let grainID = resolvedGrainID(runtime: runtime, film: film, look: look)
         let grain = try IosBridgeKt.makeGrainSettings(
             enabled: film != nil && look.grainOn && runtime.grainAvailable, identifier: grainID,
             intensity: Int32(look.grainIntensity), format: Int32(look.grainFormat),
@@ -58,13 +64,13 @@ enum Renderer {
 
 // MARK: - Render queue
 //
-// One worker, strictly serial: nothing in the app renders in parallel. Work is cut into bands of
-// rows ("steps"); after every step the scheduler picks the most urgent pending job, so a preview
-// can interleave with a long export without ever running alongside it.
+// One worker, strictly serial job scheduler: work is cut into bands of rows ("steps"); after every step
+// the scheduler picks the most urgent pending job, so a preview can interleave with a long export
+// without ever competing for Metal slots.
 //
 //   priority:  preview (0)  >  strip (1)  >  film thumbnail (2)  >  export (3)
 //   key:       a new job with the same key supersedes the older one (latest-wins, e.g. slider drags)
-//   cancel:    cancelling the awaiting Task drops the job at the next step boundary
+//   cancel:    cancelling the awaiting Task drops the job at the next step boundary after draining GPU slots
 
 enum JobPriority: Int { case preview = 0, strip = 1, thumbnail = 2, export = 3 }
 
@@ -98,7 +104,20 @@ final class QueuedJob: @unchecked Sendable {
     private var packed: Data?
     private var gpu: MetalOutput?
     private var parameters: MTLBuffer?
+    private var parametersPooled = false
     private var grainBuffer: MTLBuffer?
+    private var grainPooled = false
+
+    // Phase 1 execution mode tracking (exactly 1 outcome recorded per rendered job).
+    private var startedOnGPU = false
+    private var fellBackToCPU = false
+    private var recordedExecutionMode = false
+    private var verifiedFirstTile = false
+
+    // Phase 6 cross-step continuous pipeline state
+    private var activeSlot: Int? = nil
+
+    private var jobID: ObjectIdentifier { ObjectIdentifier(self) }
 
     init(priority: JobPriority, key: String?, ticket: RenderTicket, runtime: FilmRuntime, film: FilmEntry?, look: Look,
          input: @escaping () throws -> PixelBuffer, completion: @escaping (Result<PixelBuffer?, Error>) -> Void) {
@@ -131,10 +150,8 @@ final class QueuedJob: @unchecked Sendable {
             packed = data
         }
         let rawInput = src.cameraRaw != nil || src.linearRaw != nil
-        if src.width * src.height >= 250_000, rawInput || !src.isFloat,
-           let plan, IosBridgeKt.canUseMetal(job: plan), let device = MetalOutput.shared, device.available {
-            do { try prepareMetal(device, plan, width: src.width) }
-            catch { os_signpost(.event, log: rawTrace, name: "Metal setup fallback", signpostID: traceID) }
+        if let plan {
+            attemptMetalSetup(src: src, rawInput: rawInput, plan: plan, traceID: traceID)
         }
         if rawInput || gpu != nil { chunk = max(1, min(128, MetalOutput.limit / src.width)) }
         let outputBytes = src.width * src.height * 4
@@ -145,137 +162,629 @@ final class QueuedJob: @unchecked Sendable {
         }
     }
 
+    /// Phase 1: Full-coverage eligibility + initialization classification (zero silent returns).
+    private func attemptMetalSetup(src: PixelBuffer, rawInput: Bool, plan: RenderJob, traceID: OSSignpostID) {
+        if RenderPerfConfig.forceCPUOnly {
+            RenderTelemetry.shared.recordIneligible(.forcedCPU)
+            return
+        }
+        if src.width * src.height < 250_000 {
+            RenderTelemetry.shared.recordIneligible(.smallImage)
+            return
+        }
+        if !rawInput && src.isFloat {
+            RenderTelemetry.shared.recordIneligible(.floatNonRaw)
+            return
+        }
+        if !IosBridgeKt.canUseMetal(job: plan) {
+            if look.edgeOn && !look.edgeID.isEmpty && look.edgeIntensity > 0 {
+                RenderTelemetry.shared.recordIneligible(.edgeDefect)
+            } else if !rawInput && look.strength == 0 {
+                RenderTelemetry.shared.recordIneligible(.bypassCmm)
+            } else if !rawInput {
+                RenderTelemetry.shared.recordIneligible(.displayNoGpuTable)
+            } else {
+                RenderTelemetry.shared.recordIneligible(.canUseMetalFalse)
+            }
+            return
+        }
+        guard let device = MetalOutput.shared, device.available else {
+            RenderTelemetry.shared.recordInitFailure(.metalUnavailable)
+            return
+        }
+        do {
+            try prepareMetal(device, plan, src: src)
+        } catch {
+            RenderTelemetry.shared.recordInitFailure(.prepareThrew)
+            os_signpost(.event, log: rawTrace, name: "Metal setup fallback", signpostID: traceID)
+        }
+    }
+
     // Publish only a complete set of buffers. Any failure leaves the original
     // CPU plan intact, including its calibrated grain and film transform.
-    private func prepareMetal(_ device: MetalOutput, _ job: RenderJob, width: Int) throws {
+    private func prepareMetal(_ device: MetalOutput, _ job: RenderJob, src: PixelBuffer) throws {
+        let width = src.width
         var filmTable: MTLBuffer?
+        var filmPooled = false
         let size = try IosBridgeKt.rgbMetalSize(job: job)
         if size > 0 {
-            guard let table = device.storage(size) else { return }
-            try IosBridgeKt.doCopyRgbMetal(job: job, dest: table.contents(), capacity: size)
-            guard device.acceptsRGB(table) else { return }
-            filmTable = table
-        } else if let bytes = try IosBridgeKt.filmMetalParameters(job: job) {
-            guard let table = device.parameters(bytes) else { return }
-            filmTable = table
+            let key = MetalBufferCache.rgbKey(source: src, filmID: film?.id, strength: look.strength, byteSize: size)
+            if let cached = MetalBufferCache.shared.get(layer: .rgbLut, key: key) {
+                filmTable = cached
+                filmPooled = true
+            } else {
+                // Evict stale entries BEFORE allocating the new MTLBuffer to prevent transient 2x peaks.
+                MetalBufferCache.shared.reserveQuotaBeforeAllocate(layer: .rgbLut, key: key, bytes: Int(size))
+                guard let table = device.storage(size) else {
+                    RenderTelemetry.shared.recordInitFailure(.rgbStorageAlloc)
+                    return
+                }
+                try IosBridgeKt.doCopyRgbMetal(job: job, dest: table.contents(), capacity: size)
+                guard device.acceptsRGB(table) else {
+                    RenderTelemetry.shared.recordInitFailure(.rgbAcceptsFailed)
+                    return
+                }
+                filmPooled = MetalBufferCache.shared.insert(layer: .rgbLut, key: key, buffer: table)
+                filmTable = table
+            }
+        } else {
+            let key = MetalBufferCache.hsvKey(source: src, filmID: film?.id, look: look)
+            if let cached = MetalBufferCache.shared.get(layer: .hsvParams, key: key) {
+                filmTable = cached
+                filmPooled = true
+            } else if let bytes = try IosBridgeKt.filmMetalParameters(job: job) {
+                MetalBufferCache.shared.reserveQuotaBeforeAllocate(layer: .hsvParams, key: key, bytes: bytes.count)
+                guard let table = device.parameters(bytes) else {
+                    RenderTelemetry.shared.recordInitFailure(.hsvParamsFailed)
+                    return
+                }
+                filmPooled = MetalBufferCache.shared.insert(layer: .hsvParams, key: key, buffer: table)
+                filmTable = table
+            }
         }
+
         let count = IosBridgeKt.grainMetalSize(job: job)
         var texture: MTLBuffer?
+        var texPooled = false
         if count != 0 {
             let header = 260 * 4
-            guard Int(count) > header, let buffer = device.storage(count) else { return }
-            try IosBridgeKt.doCopyGrainMetal(job: job, dest: buffer.contents(), capacity: count)
-            let g = buffer.contents().assumingMemoryBound(to: UInt32.self)
-            guard g[1] > 0, g[1] <= g[0], Int(g[3]) == width,
-                  Int(g[0]) <= (Int(count)-header)/3/Int(g[1]) else { return }
-            texture = buffer
+            guard Int(count) > header else {
+                RenderTelemetry.shared.recordInitFailure(.grainHeaderInvalid)
+                return
+            }
+            let resolvedID = Renderer.resolvedGrainID(runtime: runtime, film: film, look: look)
+            let grainKey = MetalBufferCache.grainKey(
+                resolvedGrainID: resolvedID,
+                intensity: look.grainIntensity,
+                format: look.grainFormat,
+                manualSize: look.grainSize,
+                seed: look.grainSeed,
+                width: width,
+                height: src.height,
+                filmToken: film?.token ?? "",
+                byteSize: count
+            )
+            if let cached = MetalBufferCache.shared.get(layer: .grain, key: grainKey) {
+                texture = cached
+                texPooled = true
+            } else {
+                MetalBufferCache.shared.reserveQuotaBeforeAllocate(layer: .grain, key: grainKey, bytes: Int(count))
+                guard let buffer = device.storage(count) else {
+                    RenderTelemetry.shared.recordInitFailure(.grainStorageAlloc)
+                    return
+                }
+                try IosBridgeKt.doCopyGrainMetal(job: job, dest: buffer.contents(), capacity: count)
+                let g = buffer.contents().assumingMemoryBound(to: UInt32.self)
+                guard g[1] > 0, g[1] <= g[0], Int(g[3]) == width,
+                      Int(g[0]) <= (Int(count) - header) / 3 / Int(g[1]) else {
+                    RenderTelemetry.shared.recordInitFailure(.grainHeaderInvalid)
+                    return
+                }
+                // Single grain buffer > 16 MiB skips pool automatically inside MetalBufferCache.insert.
+                texPooled = MetalBufferCache.shared.insert(layer: .grain, key: grainKey, buffer: buffer)
+                texture = buffer
+            }
+        }
+
+        if let filmTable {
+            RenderTelemetry.shared.trackJobRetain(filmTable, isPooled: filmPooled)
+        }
+        if let texture {
+            RenderTelemetry.shared.trackJobRetain(texture, isPooled: texPooled)
         }
         parameters = filmTable
+        parametersPooled = filmPooled
         grainBuffer = texture
+        grainPooled = texPooled
         gpu = device
+        startedOnGPU = true
+    }
+
+    private func renderRawTileCPU(
+        plan: RenderJob, src: PixelBuffer, inputBase: UnsafeRawPointer, stride: Int,
+        dest: UnsafeMutableRawPointer, top: Int, lines: Int, wide: Bool = false, film: Bool = false
+    ) throws {
+        let pixels = src.width * lines
+        try IosBridgeKt.rawTile(
+            job: plan,
+            input: UnsafeMutableRawPointer(mutating: inputBase.advanced(by: top * src.width * stride)),
+            inputBytes: Int32(pixels * stride),
+            channels: stride == 6 ? 3 : 4,
+            linear: src.isFloat,
+            top: Int32(top),
+            rows: Int32(lines),
+            wide: wide,
+            preFilm: film,
+            dest: dest,
+            capacity: Int32(pixels * (film ? 6 : wide ? 12 : 4))
+        )
+    }
+
+    private func verifyFirstTile(plan: RenderJob, src: PixelBuffer, bytes: Data, stride: Int, rows: Int) throws -> Bool {
+        if verifiedFirstTile || (parameters == nil && grainBuffer == nil) {
+            verifiedFirstTile = true
+            return true
+        }
+        let w = src.width
+        let lines = min(rows, max(1, 8192 / w))
+        var cpu = Data(count: lines * w * 4)
+        let matches = try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) -> Bool in
+            try out.withUnsafeBytes { (actualBuf: UnsafeRawBufferPointer) -> Bool in
+                try cpu.withUnsafeMutableBytes { (ref: UnsafeMutableRawBufferPointer) -> Bool in
+                    try renderRawTileCPU(plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                                         dest: ref.baseAddress!, top: 0, lines: lines)
+                    let actual = actualBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<ref.count where abs(Int(ref[i]) - Int(actual[i])) > 1 {
+                        return false
+                    }
+                    return true
+                }
+            }
+        }
+        if matches {
+            verifiedFirstTile = true
+        } else {
+            RenderTelemetry.shared.recordFirstTileMismatch()
+        }
+        return matches
+    }
+
+    /// Fallback helper: safely drains all in-flight GPU slots for this job (discarding unverified/failed work),
+    /// releases GPU buffers, and re-renders any uncopied rows cleanly on CPU with zero gaps or duplicates.
+    private func fallbackToCPU(
+        plan: RenderJob, src: PixelBuffer, bytes: Data, stride: Int,
+        pendingRows: [(startRow: Int, rowCount: Int)], traceID: OSSignpostID
+    ) throws {
+        if let gpu {
+            _ = gpu.drainAllDiscarding(for: jobID)
+        }
+        activeSlot = nil
+        fellBackToCPU = true
+        os_signpost(.event, log: rawTrace, name: "Metal CPU fallback", signpostID: traceID)
+        releaseMetalBuffersOnly()
+        let w = src.width
+        try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+            try out.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+                for range in pendingRows where range.rowCount > 0 {
+                    let dest = output.baseAddress!.advanced(by: range.startRow * w * 4)
+                    try renderRawTileCPU(plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                                         dest: dest, top: range.startRow, lines: range.rowCount)
+                }
+            }
+        }
+    }
+
+    /// Phase 6B Exit Path #3: High-priority preemption.
+    /// Drains any in-flight GPU slot and copies its completed pixels directly into `self.out` (zero CoW!)
+    /// BEFORE handing Metal to the preempting higher-priority job. Progress is preserved 100% seamlessly.
+    func pauseForPreemption() {
+        guard let gpu, let slot = activeSlot else { return }
+        let result = gpu.drainSlot(slot, copyTo: &out)
+        activeSlot = nil
+        if !result.ok, let flight = result.flight {
+            // Rewind nextRow to the failed flight's startRow and drop to CPU on resume.
+            nextRow = min(nextRow, flight.startRow)
+            fellBackToCPU = true
+            releaseMetalBuffersOnly()
+        }
+    }
+
+    /// Phase 6A Exit Paths #2 & #4: Cancellation or error teardown.
+    /// Always waits for any in-flight GPU command belonging to this job BEFORE releasing buffers.
+    func drainAndRelease() {
+        if let gpu {
+            _ = gpu.drainAllDiscarding(for: jobID)
+        }
+        activeSlot = nil
+        releaseBuffers()
+    }
+
+    private func recordFinalExecutionModeIfNeeded() {
+        guard !recordedExecutionMode, plan != nil else { return }
+        recordedExecutionMode = true
+        if startedOnGPU {
+            RenderTelemetry.shared.recordExecutionMode(fellBackToCPU ? .gpuFallbackToCPU : .fullGPU)
+        } else {
+            RenderTelemetry.shared.recordExecutionMode(.fullCPU)
+        }
     }
 
     /// Renders the next band of rows; returns true once the whole image is done.
     func step() throws -> Bool {
         guard let src = source, let plan else { return true }
         let w = src.width, h = src.height
-        let rows = min(chunk, h - nextRow)
+        if activeSlot == nil && nextRow >= h {
+            recordFinalExecutionModeIfNeeded()
+            return true
+        }
+        if let gpu, !gpu.available {
+            // Another job triggered a driver-level GPU failure while we were preempted.
+            fellBackToCPU = true
+            releaseMetalBuffersOnly()
+        }
         if src.cameraRaw != nil || src.linearRaw != nil || gpu != nil {
             let bytes = packed ?? src.data
             let stride = packed == nil ? src.bytesPerPixel : 6
+            let traceID = OSSignpostID(log: rawTrace, object: self)
+
+            // Phase 6B: Cross-step continuous 2-slot Metal pipeline (for both .preview and .export).
+            if let gpu, gpu.available, RenderPerfConfig.enableContinuousPipeline {
+                return try stepContinuousMetal(gpu: gpu, plan: plan, src: src, bytes: bytes, stride: stride, traceID: traceID)
+            }
+
+            // Serial / single-step Metal path (also serves as permanent serial baseline when continuous pipeline is disabled).
+            guard nextRow < h else {
+                recordFinalExecutionModeIfNeeded()
+                return true
+            }
+            let rows = min(chunk, h - nextRow)
             let n = w * rows
             let first = nextRow * w
-            let extra = parameters != nil && priority == .export ? min(chunk, h - nextRow - rows) : 0
-            guard bytes.count >= (first+n+w*extra)*stride else { throw AppError.message("RAW 数据不完整") }
+            // Phase 2: lift priority == .export restriction so preview also benefits from double buffering when active.
+            let allowDouble = (priority == .export || priority == .preview) && RenderPerfConfig.enableContinuousPipeline
+            let extra = parameters != nil && allowDouble ? min(chunk, h - nextRow - rows) : 0
+            guard bytes.count >= (first + n + w * extra) * stride else { throw AppError.message("RAW 数据不完整") }
             try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
                 try out.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
-                    let dest = output.baseAddress!.advanced(by: first*4)
+                    let dest = output.baseAddress!.advanced(by: first * 4)
                     func render(_ ptr: UnsafeMutableRawPointer, _ top: Int, _ lines: Int,
                                 wide: Bool = false, film: Bool = false) throws {
-                        let pixels = w * lines
-                        try IosBridgeKt.rawTile(job: plan,
-                            input: UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top*w*stride)),
-                            inputBytes: Int32(pixels*stride), channels: stride == 6 ? 3 : 4,
-                            linear: src.isFloat, top: Int32(top), rows: Int32(lines),
-                            wide: wide, preFilm: film, dest: ptr, capacity: Int32(pixels*(film ? 6 : wide ? 12 : 4)))
+                        try renderRawTileCPU(plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                                             dest: ptr, top: top, lines: lines, wide: wide, film: film)
                     }
                     if let gpu, gpu.available, n <= MetalOutput.limit {
-                        let traceID = OSSignpostID(log: rawTrace, object: self)
                         os_signpost(.begin, log: rawTrace, name: "Metal render tile", signpostID: traceID,
-                                    "pixels %d film %d grain %d", Int32(n + w*extra),
+                                    "pixels %d film %d grain %d", Int32(n + w * extra),
                                     Int32(parameters == nil ? 0 : 1), Int32(grainBuffer == nil ? 0 : 1))
                         defer { os_signpost(.end, log: rawTrace, name: "Metal render tile", signpostID: traceID) }
                         let ok: Bool
                         if let parameters {
-                            ok = try gpu.shade(parameters, first: n, second: w*extra,
+                            ok = try gpu.shade(parameters, first: n, second: w * extra,
                                                grain: grainBuffer, origin: first, to: dest) { slot, ptr in
-                                try render(ptr, nextRow + slot*rows, slot == 0 ? rows : extra, film: true)
+                                try render(ptr, nextRow + slot * rows, slot == 0 ? rows : extra, film: true)
                             }
                         } else {
+                            let tPrep = CFAbsoluteTimeGetCurrent()
                             try render(gpu.input.contents(), nextRow, rows, wide: true)
-                            ok = gpu.convert(count: n, grain: grainBuffer, origin: first, to: dest)
+                            let prepSec = CFAbsoluteTimeGetCurrent() - tPrep
+                            ok = gpu.convert(count: n, grain: grainBuffer, origin: first, to: dest, cpuPrepareSec: prepSec)
                         }
                         if ok {
                             if nextRow != 0 || (parameters == nil && grainBuffer == nil) { return }
-                            // Include film and grain in the per-job comparison.
-                            let lines = min(rows, max(1, 8192/w))
-                            var cpu = Data(count: lines*w*4)
+                            let lines = min(rows, max(1, 8192 / w))
+                            var cpu = Data(count: lines * w * 4)
                             let matches = try cpu.withUnsafeMutableBytes { (ref: UnsafeMutableRawBufferPointer) in
                                 try render(ref.baseAddress!, 0, lines)
                                 let actual = dest.assumingMemoryBound(to: UInt8.self)
-                                for i in 0..<ref.count where abs(Int(ref[i])-Int(actual[i])) > 1 { return false }
+                                for i in 0..<ref.count where abs(Int(ref[i]) - Int(actual[i])) > 1 { return false }
                                 return true
                             }
                             if matches { return }
+                            RenderTelemetry.shared.recordFirstTileMismatch()
                         }
+                        fellBackToCPU = true
                         os_signpost(.event, log: rawTrace, name: "Metal CPU fallback", signpostID: traceID)
-                        self.parameters = nil
-                        self.grainBuffer = nil
-                        self.gpu = nil
+                        releaseMetalBuffersOnly()
                     }
                     try render(dest, nextRow, rows)
-                    if extra > 0 { try render(dest.advanced(by: n*4), nextRow+rows, extra) }
+                    if extra > 0 { try render(dest.advanced(by: n * 4), nextRow + rows, extra) }
                 }
             }
             nextRow += rows + extra
-            return nextRow >= h
+            let done = nextRow >= h
+            if done { recordFinalExecutionModeIfNeeded() }
+            return done
         }
-        var slice = try src.bandData(top: nextRow, rows: rows)
-        let top = Int32(nextRow), count = Int32(rows)
+
+        // Phase 7: Display RGB CPU path (audited 100% thread-safe in Kotlin: FixedSrgbFilmPipeline /
+        // FixedSrgbRgbFilmPipeline / PostProcessTransform.applyRgb16InPlace / NativeGrain8Patch /
+        // FixedWideGamutToSrgb / EdgeDefects).
+        let workers = auditedDisplayCpuWorkers(width: w, remainingRows: h - nextRow, src: src)
+        if workers > 1 {
+            try stepDisplayCPUParallel(plan: plan, src: src, workers: workers)
+            let done = nextRow >= h
+            if done { recordFinalExecutionModeIfNeeded() }
+            return done
+        }
+
+        let rows = min(chunk, h - nextRow)
+        let band = try renderDisplayBandCPU(plan: plan, src: src, top: nextRow, rows: rows)
+        out.replaceSubrange((nextRow * w * 4)..<((nextRow + rows) * w * 4), with: band)
+        nextRow += rows
+        let done = nextRow >= h
+        if done { recordFinalExecutionModeIfNeeded() }
+        return done
+    }
+
+    /// Phase 6B: Cross-`step()` continuous 2-slot pipelining.
+    /// Overlaps CPU tile preparation of slot (1 - active) with GPU execution of slot `active`
+    /// across `step()` boundaries, eliminating per-2-tile GPU idle bubbles while preserving instant
+    /// preemption at every `step()` boundary.
+    private func stepContinuousMetal(
+        gpu: MetalOutput, plan: RenderJob, src: PixelBuffer, bytes: Data, stride: Int, traceID: OSSignpostID
+    ) throws -> Bool {
+        let w = src.width, h = src.height
+        let useFilm = parameters != nil
+
+        func submitTile(into slot: Int, top: Int, rows: Int) throws -> Bool {
+            let n = w * rows
+            let first = top * w
+            guard n <= MetalOutput.limit, bytes.count >= (first + n) * stride else {
+                throw AppError.message("RAW 数据不完整")
+            }
+            guard let ptr = gpu.beginFilling(slot: slot, jobID: jobID) else { return false }
+            let tPrep = CFAbsoluteTimeGetCurrent()
+            do {
+                try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+                    try renderRawTileCPU(
+                        plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                        dest: ptr, top: top, lines: rows, wide: !useFilm, film: useFilm
+                    )
+                }
+            } catch {
+                gpu.abortFilling(slot: slot)
+                throw error
+            }
+            let prepSec = CFAbsoluteTimeGetCurrent() - tPrep
+            return gpu.commitSlot(
+                slot: slot,
+                jobID: jobID,
+                params: parameters,
+                grain: grainBuffer,
+                startRow: top,
+                rowCount: rows,
+                pixelOrigin: first,
+                pixelCount: n,
+                destByteOffset: first * 4,
+                cpuPrepareSec: prepSec,
+                isFirstTile: top == 0
+            )
+        }
+
+        // Case 1: Nothing in flight yet (first step or resuming after preemption).
+        if activeSlot == nil {
+            guard nextRow < h else {
+                recordFinalExecutionModeIfNeeded()
+                return true
+            }
+            let r0 = min(chunk, h - nextRow)
+            let start0 = nextRow
+            os_signpost(.begin, log: rawTrace, name: "Metal render tile", signpostID: traceID,
+                        "pixels %d film %d grain %d", Int32(w * r0),
+                        Int32(parameters == nil ? 0 : 1), Int32(grainBuffer == nil ? 0 : 1))
+            defer { os_signpost(.end, log: rawTrace, name: "Metal render tile", signpostID: traceID) }
+
+            guard try submitTile(into: 0, top: start0, rows: r0) else {
+                try fallbackToCPU(plan: plan, src: src, bytes: bytes, stride: stride,
+                                  pendingRows: [(start0, r0)], traceID: traceID)
+                nextRow = start0 + r0
+                let done = nextRow >= h
+                if done { recordFinalExecutionModeIfNeeded() }
+                return done
+            }
+            nextRow = start0 + r0
+
+            // Immediately fill & submit slot 1 while GPU shades slot 0 (zero bubble!).
+            var slot1Range: (Int, Int)? = nil
+            if nextRow < h {
+                let r1 = min(chunk, h - nextRow)
+                let start1 = nextRow
+                if try submitTile(into: 1, top: start1, rows: r1) {
+                    nextRow = start1 + r1
+                    slot1Range = (start1, r1)
+                    activeSlot = 1
+                } else {
+                    // Drain slot 0 first (zero CoW), verify tile 0 if applicable, then fall back cleanly.
+                    let res0 = gpu.drainSlot(0, copyTo: &out)
+                    var slot0OK = res0.ok
+                    if slot0OK && start0 == 0 {
+                        slot0OK = try verifyFirstTile(plan: plan, src: src, bytes: bytes, stride: stride, rows: r0)
+                    }
+                    var toRedo: [(Int, Int)] = []
+                    if !slot0OK { toRedo.append((start0, r0)) }
+                    toRedo.append((start1, r1))
+                    try fallbackToCPU(plan: plan, src: src, bytes: bytes, stride: stride,
+                                      pendingRows: toRedo, traceID: traceID)
+                    nextRow = start1 + r1
+                    let done = nextRow >= h
+                    if done { recordFinalExecutionModeIfNeeded() }
+                    return done
+                }
+            }
+
+            // Wait for slot 0 and copy its rows directly into `self.out` (zero CoW!).
+            let res0 = gpu.drainSlot(0, copyTo: &out)
+            var firstOK = res0.ok
+            if firstOK && start0 == 0 {
+                firstOK = try verifyFirstTile(plan: plan, src: src, bytes: bytes, stride: stride, rows: r0)
+            }
+            if !firstOK {
+                var toRedo: [(Int, Int)] = [(start0, r0)]
+                if let s1 = slot1Range { toRedo.append(s1) }
+                try fallbackToCPU(plan: plan, src: src, bytes: bytes, stride: stride,
+                                  pendingRows: toRedo, traceID: traceID)
+                let done = nextRow >= h
+                if done { recordFinalExecutionModeIfNeeded() }
+                return done
+            }
+            let done = activeSlot == nil && nextRow >= h
+            if done { recordFinalExecutionModeIfNeeded() }
+            return done
+        }
+
+        // Case 2: Steady-state — `currentSlot` is already in flight on GPU.
+        // Prepare & submit the next band into `otherSlot` while GPU finishes `currentSlot`!
+        let currentSlot = activeSlot!
+        let otherSlot = 1 - currentSlot
+        var nextSubmittedRange: (Int, Int)? = nil
+        if nextRow < h {
+            let rNext = min(chunk, h - nextRow)
+            let startNext = nextRow
+            if try submitTile(into: otherSlot, top: startNext, rows: rNext) {
+                nextRow = startNext + rNext
+                nextSubmittedRange = (startNext, rNext)
+            } else {
+                let resCur = gpu.drainSlot(currentSlot, copyTo: &out)
+                var toRedo: [(Int, Int)] = []
+                if !resCur.ok, let fl = resCur.flight { toRedo.append((fl.startRow, fl.rowCount)) }
+                toRedo.append((startNext, rNext))
+                try fallbackToCPU(plan: plan, src: src, bytes: bytes, stride: stride,
+                                  pendingRows: toRedo, traceID: traceID)
+                nextRow = startNext + rNext
+                let done = nextRow >= h
+                if done { recordFinalExecutionModeIfNeeded() }
+                return done
+            }
+        }
+
+        // Now wait for `currentSlot` and copy its pixels directly into `self.out` (zero CoW!).
+        let resCur = gpu.drainSlot(currentSlot, copyTo: &out)
+        if !resCur.ok {
+            var toRedo: [(Int, Int)] = []
+            if let fl = resCur.flight { toRedo.append((fl.startRow, fl.rowCount)) }
+            if let nxt = nextSubmittedRange { toRedo.append(nxt) }
+            try fallbackToCPU(plan: plan, src: src, bytes: bytes, stride: stride,
+                              pendingRows: toRedo, traceID: traceID)
+            let done = nextRow >= h
+            if done { recordFinalExecutionModeIfNeeded() }
+            return done
+        }
+
+        activeSlot = nextSubmittedRange != nil ? otherSlot : nil
+        let done = activeSlot == nil && nextRow >= h
+        if done { recordFinalExecutionModeIfNeeded() }
+        return done
+    }
+
+    // MARK: - Phase 7 Audited Display-RGB Bounded Multi-Tile CPU Path
+
+    // Conservative per-pixel transient footprint across Swift slice + Kotlin renderBand intermediates (~60 B/px).
+    private static let displayCpuBytesPerPixel = 60
+
+    private func auditedDisplayCpuWorkers(width: Int, remainingRows: Int, src: PixelBuffer) -> Int {
+        let configured = min(max(1, RenderPerfConfig.cpuParallelWorkers), 3)
+        guard configured > 1, src.cameraRaw == nil, src.linearRaw == nil, !src.isFloat else { return 1 }
+        let bandCount = (remainingRows + chunk - 1) / chunk
+        guard bandCount >= 2 else { return 1 }
+        let perWorkerBytes = width * chunk * Self.displayCpuBytesPerPixel
+        var allowed = min(configured, bandCount)
+        while allowed > 1 && !RenderTelemetry.shared.canAllocateWithinPeakBudget(additionalBytes: perWorkerBytes * allowed) {
+            allowed -= 1
+        }
+        return allowed
+    }
+
+    private func renderDisplayBandCPU(plan: RenderJob, src: PixelBuffer, top: Int, rows: Int) throws -> Data {
+        var slice = try src.bandData(top: top, rows: rows)
+        let top32 = Int32(top), count32 = Int32(rows)
         let band: Data
         if src.isFloat {
-            band = try IosBridgeKt.renderBandFloat(job: plan, rgbaFloat: slice, top: top, rows: count)
+            band = try IosBridgeKt.renderBandFloat(job: plan, rgbaFloat: slice, top: top32, rows: count32)
         } else if src.is16 {
-            band = try IosBridgeKt.renderBand16(job: plan, rgba16: slice, top: top, rows: count)
+            band = try IosBridgeKt.renderBand16(job: plan, rgba16: slice, top: top32, rows: count32)
         } else {
             // RGBX contexts leave the fourth byte undefined. The bridge expects real alpha.
             slice.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
                 for i in stride(from: 3, to: bytes.count, by: 4) { bytes[i] = 255 }
             }
-            band = try IosBridgeKt.renderBand(job: plan, rgba: slice, top: top, rows: count)
+            band = try IosBridgeKt.renderBand(job: plan, rgba: slice, top: top32, rows: count32)
         }
-        guard band.count == rows * w * 4 else { throw AppError.message("渲染结果大小不符") }
-        out.replaceSubrange((nextRow * w * 4)..<((nextRow + rows) * w * 4), with: band)
-        nextRow += rows
-        return nextRow >= h
+        guard band.count == rows * src.width * 4 else { throw AppError.message("渲染结果大小不符") }
+        return band
+    }
+
+    private func stepDisplayCPUParallel(plan: RenderJob, src: PixelBuffer, workers: Int) throws {
+        let w = src.width, h = src.height
+        var ranges: [(top: Int, rows: Int)] = []
+        var cursor = nextRow
+        for _ in 0..<workers where cursor < h {
+            let r = min(chunk, h - cursor)
+            ranges.append((cursor, r))
+            cursor += r
+        }
+        let workspaceBytes = ranges.reduce(0) { $0 + $1.rows * w * Self.displayCpuBytesPerPixel }
+        RenderTelemetry.shared.adjustCpuWorkspace(delta: workspaceBytes)
+        defer { RenderTelemetry.shared.adjustCpuWorkspace(delta: -workspaceBytes) }
+
+        var results = [Result<Data, Error>?](repeating: nil, count: ranges.count)
+        let resultLock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: ranges.count) { idx in
+            let range = ranges[idx]
+            let res: Result<Data, Error>
+            do {
+                res = .success(try autoreleasepool {
+                    try renderDisplayBandCPU(plan: plan, src: src, top: range.top, rows: range.rows)
+                })
+            } catch {
+                res = .failure(error)
+            }
+            resultLock.lock()
+            results[idx] = res
+            resultLock.unlock()
+        }
+        for idx in 0..<ranges.count {
+            let range = ranges[idx]
+            switch results[idx] {
+            case .success(let band)?:
+                out.replaceSubrange((range.top * w * 4)..<((range.top + range.rows) * w * 4), with: band)
+            case .failure(let err)?:
+                throw err
+            case nil:
+                throw AppError.message("并行渲染结果缺失")
+            }
+        }
+        nextRow = cursor
     }
 
     func takeResult() -> PixelBuffer {
+        recordFinalExecutionModeIfNeeded()
         let result: PixelBuffer
         if plan == nil, let source {
             result = source
         } else {
             result = PixelBuffer(width: source?.width ?? 0, height: source?.height ?? 0, data: out, is16: false)
         }
-        releaseBuffers()
+        drainAndRelease()
         return result
     }
 
-    func releaseBuffers() {
+    private func releaseMetalBuffersOnly() {
+        if let parameters {
+            RenderTelemetry.shared.trackJobRelease(parameters, isPooled: parametersPooled)
+        }
+        if let grainBuffer {
+            RenderTelemetry.shared.trackJobRelease(grainBuffer, isPooled: grainPooled)
+        }
         parameters = nil
+        parametersPooled = false
         grainBuffer = nil
-        packed = nil
+        grainPooled = false
         gpu = nil
+    }
+
+    func releaseBuffers() {
+        releaseMetalBuffersOnly()
+        packed = nil
         source = nil
         plan = nil
         out = Data()
@@ -355,18 +864,30 @@ final class RenderQueue: @unchecked Sendable {
     }
 
     private func loop() {
+        var lastJob: QueuedJob? = nil
         while true {
             let (job, dead) = next()
             for cancelled in dead {
-                cancelled.releaseBuffers()
+                if lastJob === cancelled { lastJob = nil }
+                cancelled.drainAndRelease()
                 cancelled.finish(.success(nil))
             }
-            guard let job else { return }
+            guard let job else {
+                lastJob?.pauseForPreemption()
+                return
+            }
+            // Phase 6B Exit Path #3: High-priority preemption drains the previous job's
+            // in-flight Metal slot and preserves its completed rows before switching.
+            if let prev = lastJob, prev !== job {
+                prev.pauseForPreemption()
+            }
+            lastJob = job
             do {
                 if !job.hasStarted { try autoreleasepool { try job.start() } }
                 // The worker can stay active across many jobs. Drain bridge temporaries per band.
                 if try autoreleasepool(invoking: job.step) {
                     remove(job)
+                    lastJob = nil
                     let result = job.takeResult()
                     autoreleasepool {
                         job.finish(job.ticket.isCancelled ? .success(nil) : .success(result))
@@ -374,7 +895,8 @@ final class RenderQueue: @unchecked Sendable {
                 }
             } catch {
                 remove(job)
-                job.releaseBuffers()
+                lastJob = nil
+                job.drainAndRelease()
                 job.finish(.failure(error))
             }
         }

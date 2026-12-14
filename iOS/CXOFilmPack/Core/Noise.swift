@@ -217,27 +217,45 @@ enum Noise {
 }
 
 enum NoiseGPU {
+  private final class PipelineState: @unchecked Sendable {
+    let device: MTLDevice
+    let queue: MTLCommandQueue
+    let pipeline: MTLComputePipelineState
+
+    init?() {
+      guard let device = MTLCreateSystemDefaultDevice(),
+        let queue = device.makeCommandQueue(),
+        let fn = device.makeDefaultLibrary()?.makeFunction(name: "cxoNoiseMix"),
+        let pipeline = try? device.makeComputePipelineState(function: fn)
+      else { return nil }
+      self.device = device
+      self.queue = queue
+      self.pipeline = pipeline
+    }
+  }
+
+  /// Phase 3: process-level lazy singleton (Swift static let uses dispatch_once, thread-safe).
+  private static let shared = PipelineState()
+
   static func mix(_ a: LinearFrame, _ b: LinearFrame, _ shift: RGB, _ c: DenoiseConfig) throws
     -> Bool
   {
-    guard a.w * a.h * 12 >= 64 * 1024 * 1024, let device = MTLCreateSystemDefaultDevice(),
-      let q = device.makeCommandQueue(),
-      let fn = device.makeDefaultLibrary()?.makeFunction(name: "cxoNoiseMix"),
-      let pipe = try? device.makeComputePipelineState(function: fn)
-    else { return false }
-    // Bind mapped full-page spans only. The scalar path handles small frames.
     let size = a.w * a.h * 12
-    guard size >= 64 * 1024 * 1024, size <= device.maxBufferLength else { return false }
-    let length = (size + Int(getpagesize()) - 1) / Int(getpagesize()) * Int(getpagesize())
+    guard size >= 64 * 1024 * 1024, let state = shared, size <= state.device.maxBufferLength else {
+      return false
+    }
+    // Bind mapped full-page spans only. The scalar path handles small frames.
+    let page = Int(getpagesize())
+    let length = (size + page - 1) / page * page
     guard
-      let src = device.makeBuffer(
+      let src = state.device.makeBuffer(
         bytesNoCopy: a.data, length: length, options: .storageModeShared, deallocator: nil),
-      let dst = device.makeBuffer(
+      let dst = state.device.makeBuffer(
         bytesNoCopy: b.data, length: length, options: .storageModeShared, deallocator: nil),
-      let command = q.makeCommandBuffer(), let e = command.makeComputeCommandEncoder()
+      let command = state.queue.makeCommandBuffer(), let e = command.makeComputeCommandEncoder()
     else { return false }
     var params = [shift.x, shift.y, shift.z, c.luma_strength, c.chroma_strength]
-    e.setComputePipelineState(pipe)
+    e.setComputePipelineState(state.pipeline)
     e.setBuffer(src, offset: 0, index: 0)
     e.setBuffer(dst, offset: 0, index: 1)
     e.setBytes(&params, length: 20, index: 2)

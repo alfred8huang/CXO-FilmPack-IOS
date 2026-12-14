@@ -24,7 +24,7 @@ extension Pose: Equatable {
 }
 
 /// Everything the user can change about the look. Equatable so edits can be coalesced.
-struct Look: Equatable {
+struct Look: Equatable, Codable {
     var strength = 100                 // 0...200
     var lightOn = true                 // module switches: off = bypassed, values are kept
     var colorOn = true
@@ -199,14 +199,14 @@ final class Counter: @unchecked Sendable {
     var value: Int { lock.lock(); defer { lock.unlock() }; return storage }
 }
 
-enum OutputFormat: String, CaseIterable, Identifiable {
+enum OutputFormat: String, CaseIterable, Identifiable, Codable {
     case jpeg = "JPEG", tiff = "TIFF"
     var id: String { rawValue }
     var fileExtension: String { self == .jpeg ? "jpg" : "tif" }
 }
 
 /// Watermark drawn on an exported photo.
-enum WatermarkStyle: String, CaseIterable, Identifiable {
+enum WatermarkStyle: String, CaseIterable, Identifiable, Codable {
     case none = "无", film135 = "胶片 135", film120 = "中画幅扫描", infoBar = "参数信息条"
     case dateStamp = "日期戳", print = "相纸白边", cornerTag = "角标"
     var id: String { rawValue }
@@ -226,7 +226,7 @@ enum WatermarkStyle: String, CaseIterable, Identifiable {
 enum ExportMode: Hashable { case single, sheet }
 
 /// Contact-sheet framing of one photo: pan within the window (-1...1 of the available overflow, window axes) and zoom.
-struct SheetCrop: Hashable {
+struct SheetCrop: Hashable, Codable {
     var x = 0.0
     var y = 0.0
     var zoom = 1.0
@@ -235,17 +235,17 @@ struct SheetCrop: Hashable {
 
 /// Which way the film strip runs around a single photo. A portrait photo in a horizontal strip is turned 90°
 /// into the frame (as on a contact sheet) so the edge print reads upright.
-enum StripOrientation: String, CaseIterable, Identifiable {
+enum StripOrientation: String, CaseIterable, Identifiable, Codable {
     case auto = "自动", horizontal = "横排", vertical = "竖排"
     var id: String { rawValue }
 }
 
-enum SheetFormat: String, CaseIterable, Identifiable {
+enum SheetFormat: String, CaseIterable, Identifiable, Codable {
     case f135 = "135", f120 = "120"
     var id: String { rawValue }
 }
 
-struct ExportOptions: Equatable {
+struct ExportOptions: Equatable, Codable {
     var sheetFormat: SheetFormat = .f135
     var sheetColumns = 4
     var sheetVertical = false          // strips run top-to-bottom (portrait sheet)

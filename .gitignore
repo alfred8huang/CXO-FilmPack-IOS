@@ -19,6 +19,7 @@ native/build/
 *.log
 *.ipa
 *.xcarchive
+/CXOFilmPack.zip
 DerivedData/
 iOS/CXOFilmPack.xcodeproj/xcuserdata/
 **/xcuserdata/

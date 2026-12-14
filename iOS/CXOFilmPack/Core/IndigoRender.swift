@@ -7,12 +7,12 @@ import Metal
 /// 顺序：BaselineExposure → 增益图（线性 ProPhoto）→ RGBTables（ProPhoto 2.2）
 enum IndigoRender {
     // 线性 sRGB(D65) ↔ 线性 ProPhoto(D50)，含 Bradford 白点转换
-    private static let srgbToPP: [Float] = [0.5294, 0.3302, 0.1405,
-                                           0.0984, 0.8734, 0.0282,
-                                           0.0169, 0.1176, 0.8651]
-    private static let ppToSRGB: [Float] = [2.0338, -0.7276, -0.3067,
-                                           -0.2288, 1.2318, -0.0029,
-                                           -0.0086, -0.1533, 1.1623]
+    private static let srgbToPP: [Float] = [0.529317, 0.330092, 0.140588,
+                                           0.098368, 0.873465, 0.028169,
+                                           0.016879, 0.117663, 0.865457]
+    private static let ppToSRGB: [Float] = [2.034369, -0.727635, -0.306734,
+                                           -0.228827, 1.231753, -0.002927,
+                                           -0.008565, -0.153273, 1.161838]
 
     private static let linearSRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
 
@@ -28,8 +28,10 @@ enum IndigoRender {
     private struct IndigoUniforms {
         var fullW: UInt32
         var fullH: UInt32
-        var regionMinX: Int32
-        var regionMinY: Int32
+        var outMinX: Int32
+        var outMaxY: Int32
+        var inMinX: Int32
+        var inMaxY: Int32
         var startX: Float
         var startY: Float
         var stepX: Float
@@ -56,6 +58,7 @@ enum IndigoRender {
     private struct IndigoTableMeta {
         var divisions: UInt32
         var gammaType: UInt32
+        var primaries: UInt32
         var extendsGamut: UInt32
         var hasMask: UInt32
         var dataOffset: UInt32
@@ -99,8 +102,10 @@ enum IndigoRender {
                   let maskDataBuf = args["maskData"] as? MTLBuffer,
                   let enc = cmdBuf.makeComputeCommandEncoder() else { throw AppError.message("Indigo Metal 初始化失败") }
 
-            uniforms.regionMinX = Int32(output.region.minX)
-            uniforms.regionMinY = Int32(output.region.minY)
+            uniforms.outMinX = Int32(output.region.minX.rounded())
+            uniforms.outMaxY = Int32(output.region.maxY.rounded())
+            uniforms.inMinX = Int32(input.region.minX.rounded())
+            uniforms.inMaxY = Int32(input.region.maxY.rounded())
 
             enc.setComputePipelineState(pipe)
             enc.setTexture(inTex, index: 0)
@@ -134,7 +139,7 @@ enum IndigoRender {
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
 
         let validTables = profile.tables.filter { table in
-            table.primaries == 4 && tableGammas[table.gamma] != nil
+            (0...4).contains(table.primaries) && (0...4).contains(table.gamma)
                 && (table.name.isEmpty || profile.masks.contains { $0.name == table.name })
         }
         guard gm != nil || !validTables.isEmpty else { return nil }
@@ -151,6 +156,7 @@ enum IndigoRender {
             metas.append(IndigoTableMeta(
                 divisions: UInt32(t.divisions),
                 gammaType: UInt32(t.gamma),
+                primaries: UInt32(t.primaries),
                 extendsGamut: t.extendsGamut ? 1 : 0,
                 hasMask: mask != nil ? 1 : 0,
                 dataOffset: dataOff,
@@ -183,7 +189,7 @@ enum IndigoRender {
 
         let gw = gm?.weights ?? [0, 0, 0, 0, 0]
         let uniforms = IndigoUniforms(
-            fullW: UInt32(W), fullH: UInt32(H), regionMinX: 0, regionMinY: 0,
+            fullW: UInt32(W), fullH: UInt32(H), outMinX: 0, outMaxY: Int32(H), inMinX: 0, inMaxY: Int32(H),
             startX: Float(startX), startY: Float(startY), stepX: Float(stepX), stepY: Float(stepY),
             hasGainMap: gm != nil ? 1 : 0,
             gmPointsV: UInt32(gm?.pointsV ?? 1), gmPointsH: UInt32(gm?.pointsH ?? 1), gmPointsN: UInt32(gm?.pointsN ?? 1),
@@ -224,10 +230,10 @@ enum IndigoRender {
         let stepX = Double(crop.width) / Double(W), stepY = Double(crop.height) / Double(H)
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
         let tables = profile.tables.compactMap { table -> TableTransform? in
-            guard table.primaries == 4, let gamma = tableGammas[table.gamma] else { return nil }
+            guard (0...4).contains(table.primaries), (0...4).contains(table.gamma) else { return nil }
             let mask = profile.masks.first { $0.name == table.name }
             guard table.name.isEmpty || mask != nil else { return nil }
-            return TableTransform(table: table, mask: mask, encoding: gamma.0, decoding: gamma.1)
+            return TableTransform(table: table, mask: mask)
         }
         guard gm != nil || !tables.isEmpty else { return nil }
         let masked = tables.filter { !$0.table.name.isEmpty }
@@ -298,24 +304,90 @@ enum IndigoRender {
 
     // MARK: 工具
 
+    @inline(__always)
+    private static func mul3x3(_ m: [Float], _ v: SIMD3<Float>) -> SIMD3<Float> {
+        SIMD3(m[0] * v.x + m[1] * v.y + m[2] * v.z,
+              m[3] * v.x + m[4] * v.y + m[5] * v.z,
+              m[6] * v.x + m[7] * v.y + m[8] * v.z)
+    }
+
+    private static let ppToAdobeRGB: [Float] = [1.398283, -0.398283, 0, 0, 1, 0, 0, -0.042938, 1.042938]
+    private static let adobeRGBToPP: [Float] = [0.715163, 0.284837, 0, 0, 1, 0, 0, 0.041170, 0.958830]
+    private static let ppToP3: [Float] = [1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730]
+    private static let p3ToPP: [Float] = [0.627404, 0.329283, 0.043313, 0.069097, 0.919540, 0.011362, 0.016391, 0.088013, 0.895595]
+    private static let ppToRec2020: [Float] = [1.345787, -0.255580, -0.090207, -0.028259, 1.028259, 0, 0, -0.025792, 1.025792]
+    private static let rec2020ToPP: [Float] = [0.746915, 0.187347, 0.065738, 0.020534, 0.979466, 0, 0.000516, 0.024631, 0.974853]
+
+    @inline(__always)
+    private static func proPhotoToPrimaries(_ pp: SIMD3<Float>, _ primaries: Int) -> SIMD3<Float> {
+        switch primaries {
+        case 0: return mul3x3(ppToSRGB, pp)
+        case 1: return mul3x3(ppToAdobeRGB, pp)
+        case 2: return mul3x3(ppToP3, pp)
+        case 3: return mul3x3(ppToRec2020, pp)
+        default: return pp
+        }
+    }
+
+    @inline(__always)
+    private static func primariesToProPhoto(_ c: SIMD3<Float>, _ primaries: Int) -> SIMD3<Float> {
+        switch primaries {
+        case 0: return mul3x3(srgbToPP, c)
+        case 1: return mul3x3(adobeRGBToPP, c)
+        case 2: return mul3x3(p3ToPP, c)
+        case 3: return mul3x3(rec2020ToPP, c)
+        default: return c
+        }
+    }
+
     private static let tableGammas: [Int: (PowLUT, PowLUT)] = [
         0: (PowLUT(gamma: 1), PowLUT(gamma: 1)),
         2: (PowLUT(gamma: 1 / 1.8), PowLUT(gamma: 1.8)),
         3: (PowLUT(gamma: 1 / 2.2), PowLUT(gamma: 2.2))
     ]
 
+    @inline(__always)
+    private static func encodeGamma(_ x: Float, _ gammaType: Int) -> Float {
+        let c = min(max(x, 0), 1)
+        switch gammaType {
+        case 1: return c <= 0.0031308 ? (12.92 * c) : (1.055 * powf(c, 1 / 2.4) - 0.055)
+        case 2, 3: return tableGammas[gammaType]!.0.map(c)
+        case 4:
+            let alpha: Float = 1.0992968, beta: Float = 0.018053969
+            return c < beta ? (4.5 * c) : (alpha * powf(c, 0.45) - (alpha - 1))
+        default: return c
+        }
+    }
+
+    @inline(__always)
+    private static func decodeGamma(_ x: Float, _ gammaType: Int) -> Float {
+        let c = min(max(x, 0), 1)
+        switch gammaType {
+        case 1: return c <= 0.04045 ? (c / 12.92) : powf((c + 0.055) / 1.055, 2.4)
+        case 2, 3: return tableGammas[gammaType]!.1.map(c)
+        case 4:
+            let alpha: Float = 1.0992968, beta: Float = 0.018053969
+            return c < (4.5 * beta) ? (c / 4.5) : powf((c + (alpha - 1)) / alpha, 1 / 0.45)
+        default: return c
+        }
+    }
+
     private struct TableTransform {
         let table: DNGProfile.RGBTable
         let mask: DNGProfile.Mask?
-        let encoding: PowLUT
-        let decoding: PowLUT
 
         @inline(__always)
-        func apply(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
-            let clamped = SIMD3(min(max(rgb.x, 0), 1), min(max(rgb.y, 0), 1), min(max(rgb.z, 0), 1))
-            let (r, g, b) = lookup(table, encoding.map(clamped.x), encoding.map(clamped.y), encoding.map(clamped.z))
-            let color = SIMD3(decoding.map(r), decoding.map(g), decoding.map(b))
-            return color + (rgb - clamped)
+        func apply(_ ppRgb: SIMD3<Float>) -> SIMD3<Float> {
+            let inSpace = proPhotoToPrimaries(ppRgb, table.primaries)
+            let clamped = SIMD3(min(max(inSpace.x, 0), 1), min(max(inSpace.y, 0), 1), min(max(inSpace.z, 0), 1))
+            let (r, g, b) = lookup(table,
+                                   encodeGamma(clamped.x, table.gamma),
+                                   encodeGamma(clamped.y, table.gamma),
+                                   encodeGamma(clamped.z, table.gamma))
+            let color = SIMD3(decodeGamma(r, table.gamma),
+                              decodeGamma(g, table.gamma),
+                              decodeGamma(b, table.gamma))
+            return primariesToProPhoto(color + (inSpace - clamped), table.primaries)
         }
 
         @inline(__always)
@@ -340,7 +412,7 @@ enum IndigoRender {
         let w = m.weights
         var t = w[0] * r + w[1] * g + w[2] * b + w[3] * min(r, g, b) + w[4] * max(r, g, b)
         t = min(max(t, 0), 1)
-        let fi = gl.map(t) * Float(m.pointsN)
+        let fi = m.pointsN > 1 ? gl.map(t) * Float(m.pointsN - 1) : 0
         let i0 = min(Int(fi), m.pointsN - 1), i1 = min(i0 + 1, m.pointsN - 1)
         let ft = fi - Float(i0)
 
