@@ -186,7 +186,7 @@ enum PhotoBackend {
 extension RenderQueue {
   func photo(
     source: SourceImage, runtime: FilmRuntime, film: FilmEntry?, look: Look, options: PhotoOptions,
-    previewEdge: Int? = nil, key: String? = nil
+    previewEdge: Int? = nil, key: String? = nil, indigoMode: IndigoColorMode = .linear
   ) async -> Result<PixelBuffer?, Error> {
     var config = options
     config.readExif(source)
@@ -197,7 +197,7 @@ extension RenderQueue {
       priority: previewEdge == nil ? .export : .preview, key: key, runtime: runtime, film: film,
       look: look,
       options: config,
-      input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: .original) },
+      input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: .original, indigoMode: indigoMode) },
       finish: { $0 })
   }
 }

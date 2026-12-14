@@ -1,10 +1,15 @@
 import Foundation
 import Darwin
+import Accelerate
 import CoreImage
 import ImageIO
+#if canImport(UIKit)
 import UIKit
+#endif
 import UniformTypeIdentifiers
+#if canImport(CxoShared)
 import CxoShared
+#endif
 #if canImport(CxoRaw)
 import CxoRaw
 #endif
@@ -55,6 +60,19 @@ struct PixelBuffer: @unchecked Sendable {
         return data.subdata(in: (top * width * bytesPerPixel)..<((top + rows) * width * bytesPerPixel))
     }
 
+    /// Engine entry route selected by `Renderer.prepare` for this buffer.
+    enum EngineInputRoute: Equatable, Sendable {
+        case cameraRaw   // IosBridgeKt.prepareRawJob
+        case linearRaw   // IosBridgeKt.prepareLinearRawJob -> RawEngine.transformLinear
+        case displayRGB  // IosBridgeKt.prepareJob (8-bit or 16-bit sRGB FilmEngine path)
+    }
+
+    var engineInputRoute: EngineInputRoute {
+        if cameraRaw != nil { return .cameraRaw }
+        if linearRaw != nil { return .linearRaw }
+        return .displayRGB
+    }
+
     var supportsAIDenoise: Bool { cameraRaw?.isSingleFrame == true && linearRaw == nil }
 
     var bytesPerPixel: Int { isFloat ? 16 : (is16 ? 8 : 4) }
@@ -73,14 +91,16 @@ struct PixelBuffer: @unchecked Sendable {
                        space: cs, bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
+#if canImport(UIKit)
     func uiImage() -> UIImage? { cgImage().map { UIImage(cgImage: $0) } }
+#endif
 
     /// 8-bit copy whose longest edge is at most `maxEdge`.
     func downscaled(maxEdge: Int) -> PixelBuffer? {
         guard let cg = cgImage(), let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let scale = min(1.0, Double(maxEdge) / Double(max(width, height)))
         let w = max(1, Int((Double(width) * scale).rounded())), h = max(1, Int((Double(height) * scale).rounded()))
-        var out = Data(count: w * h * 4)
+        guard var out = PixelBuffer.fileBackedBitmap(count: w * h * 4) else { return nil }
         let ok: Bool = out.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
@@ -89,6 +109,329 @@ struct PixelBuffer: @unchecked Sendable {
             return true
         }
         return ok ? PixelBuffer(width: w, height: h, data: out, is16: false) : nil
+    }
+
+    /// High-quality linear `RGBAf` downscale via vImage (zero Core Image / CIRAWFilter overhead),
+    /// preserving unbounded linear ProPhoto floats and `LinearRawMeta`.
+    func downscaledLinearFloat(maxEdge: Int) -> PixelBuffer? {
+        guard isFloat, width > 0, height > 0 else { return nil }
+        let nativeLong = max(width, height)
+        guard maxEdge > 0, maxEdge < nativeLong else { return self }
+        let scale = Double(maxEdge) / Double(nativeLong)
+        let outW = max(1, Int((Double(width) * scale).rounded()))
+        let outH = max(1, Int((Double(height) * scale).rounded()))
+        let srcRowBytes = width * 16
+        let dstRowBytes = outW * 16
+        guard data.count >= srcRowBytes * height else { return nil }
+        guard var out = PixelBuffer.fileBackedBitmap(count: dstRowBytes * outH) else { return nil }
+        let err: vImage_Error = data.withUnsafeBytes { sp in
+            out.withUnsafeMutableBytes { dp in
+                guard let sBase = sp.baseAddress, let dBase = dp.baseAddress else { return kvImageNullPointerArgument }
+                var sBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: sBase),
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: srcRowBytes
+                )
+                var dBuf = vImage_Buffer(
+                    data: dBase,
+                    height: vImagePixelCount(outH),
+                    width: vImagePixelCount(outW),
+                    rowBytes: dstRowBytes
+                )
+                return vImageScale_ARGBFFFF(&sBuf, &dBuf, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        guard err == kvImageNoError else { return nil }
+        return PixelBuffer(
+            width: outW,
+            height: outH,
+            data: out,
+            is16: false,
+            isFloat: true,
+            cameraRaw: cameraRaw,
+            linearRaw: linearRaw,
+            cacheBacked: false
+        )
+    }
+
+    /// High-quality 16-bit sRGB `RGBA16` downscale via vImage (used to reuse Indigo Adobe SDR buffers).
+    func downscaledSRGB16(maxEdge: Int) -> PixelBuffer? {
+        guard is16, !isFloat, cameraRaw == nil, linearRaw == nil, width > 0, height > 0 else { return nil }
+        let nativeLong = max(width, height)
+        guard maxEdge > 0, maxEdge < nativeLong else { return self }
+        let scale = Double(maxEdge) / Double(nativeLong)
+        let outW = max(1, Int((Double(width) * scale).rounded()))
+        let outH = max(1, Int((Double(height) * scale).rounded()))
+        let srcRowBytes = width * 8
+        let dstRowBytes = outW * 8
+        guard data.count >= srcRowBytes * height else { return nil }
+        guard var out = PixelBuffer.fileBackedBitmap(count: dstRowBytes * outH) else { return nil }
+        let err: vImage_Error = data.withUnsafeBytes { sp in
+            out.withUnsafeMutableBytes { dp in
+                guard let sBase = sp.baseAddress, let dBase = dp.baseAddress else { return kvImageNullPointerArgument }
+                var sBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: sBase),
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: srcRowBytes
+                )
+                var dBuf = vImage_Buffer(
+                    data: dBase,
+                    height: vImagePixelCount(outH),
+                    width: vImagePixelCount(outW),
+                    rowBytes: dstRowBytes
+                )
+                return vImageScale_ARGB16U(&sBuf, &dBuf, nil, vImage_Flags(kvImageHighQualityResampling))
+            }
+        }
+        guard err == kvImageNoError else { return nil }
+        return PixelBuffer(
+            width: outW,
+            height: outH,
+            data: out,
+            is16: true,
+            isFloat: false,
+            cameraRaw: nil,
+            linearRaw: nil,
+            cacheBacked: false
+        )
+    }
+}
+
+/// Global LRU pool bounding large (`>= 1024px`) decoded pixel buffers across all open `SourceImage`s.
+/// Mutating cache operations (`evictBeforeInsert`, `register`, `touch`, `reclaimAllForMemoryWarning`)
+/// run exclusively on `RenderQueue`'s serial worker; diagnostics and deinit bookkeeping are lock-protected.
+final class SourceImageBufferPool: @unchecked Sendable {
+    static let shared = SourceImageBufferPool()
+
+    enum BufferKind: String, Hashable {
+        case raw
+        case linear
+        case bitmap
+    }
+
+    struct EntryKey: Hashable {
+        let sourceID: ObjectIdentifier
+        let kind: BufferKind
+        let edge: Int
+    }
+
+    struct Stats: Equatable, Sendable {
+        var largeBufferBytes: Int = 0
+        var largeBufferCount: Int = 0
+        var rawLargeBytes: Int = 0
+        var linearLargeBytes: Int = 0
+        var bitmapLargeBytes: Int = 0
+        var smallBufferBytes: Int = 0
+        var linearSampleBytes: Int = 0
+        var trackedSourceCount: Int = 0
+        var evictions: Int = 0
+        var memoryReclaims: Int = 0
+    }
+
+    private struct Entry {
+        let key: EntryKey
+        weak var owner: SourceImage?
+        let bytes: Int
+        var lastUsed: UInt64
+    }
+
+    private struct WeakSource {
+        weak var value: SourceImage?
+    }
+
+    /// 16 GB devices get 256 MiB / 4 large buffers; <= 8 GB devices (e.g. iPad Pro 11" 3rd gen)
+    /// get 128 MiB / 2 large buffers to leave safe Jetsam headroom for full-resolution exports.
+    static var defaultBudget: (maxBytes: Int, maxCount: Int) {
+        if ProcessInfo.processInfo.physicalMemory >= 12 * 1024 * 1024 * 1024 {
+            return (256 * 1024 * 1024, 4)
+        }
+        return (128 * 1024 * 1024, 2)
+    }
+
+    private let lock = NSLock()
+    private var maxBytes: Int
+    private var maxCount: Int
+    private var entries: [EntryKey: Entry] = [:]
+    private var trackedSources: [ObjectIdentifier: WeakSource] = [:]
+    private var smallBytesBySource: [ObjectIdentifier: Int] = [:]
+    private var sampleBytesBySource: [ObjectIdentifier: Int] = [:]
+    private var tick: UInt64 = 0
+    private var evictions = 0
+    private var memoryReclaims = 0
+
+    init(maxBytes: Int? = nil, maxCount: Int? = nil) {
+        let d = Self.defaultBudget
+        self.maxBytes = maxBytes ?? d.maxBytes
+        self.maxCount = maxCount ?? d.maxCount
+    }
+
+    func configureBudget(maxBytes: Int, maxCount: Int) {
+        lock.lock()
+        self.maxBytes = max(0, maxBytes)
+        self.maxCount = max(0, maxCount)
+        lock.unlock()
+    }
+
+    func resetDefaultBudget() {
+        let d = Self.defaultBudget
+        configureBudget(maxBytes: d.maxBytes, maxCount: d.maxCount)
+    }
+
+    func trackSource(_ source: SourceImage) {
+        let id = ObjectIdentifier(source)
+        lock.lock()
+        trackedSources[id] = WeakSource(value: source)
+        lock.unlock()
+    }
+
+    /// Safe to call from `SourceImage.deinit` on any thread: only updates pool bookkeeping.
+    func noteSourceDeallocated(id: ObjectIdentifier) {
+        lock.lock()
+        trackedSources.removeValue(forKey: id)
+        smallBytesBySource.removeValue(forKey: id)
+        sampleBytesBySource.removeValue(forKey: id)
+        for key in entries.keys where key.sourceID == id {
+            entries.removeValue(forKey: key)
+        }
+        lock.unlock()
+    }
+
+    func updateSmallBytes(for source: SourceImage, bytes: Int) {
+        let id = ObjectIdentifier(source)
+        lock.lock()
+        if bytes > 0 { smallBytesBySource[id] = bytes }
+        else { smallBytesBySource.removeValue(forKey: id) }
+        lock.unlock()
+    }
+
+    func updateLinearSampleBytes(for source: SourceImage, bytes: Int) {
+        let id = ObjectIdentifier(source)
+        lock.lock()
+        if bytes > 0 { sampleBytesBySource[id] = bytes }
+        else { sampleBytesBySource.removeValue(forKey: id) }
+        lock.unlock()
+    }
+
+    func canCacheLarge(bytes: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return bytes > 0 && bytes <= maxBytes && maxCount > 0
+    }
+
+    func touch(source: SourceImage, kind: BufferKind, edge: Int) {
+        let key = EntryKey(sourceID: ObjectIdentifier(source), kind: kind, edge: edge)
+        lock.lock()
+        if var entry = entries[key] {
+            tick &+= 1
+            entry.lastUsed = tick
+            entries[key] = entry
+        }
+        lock.unlock()
+    }
+
+    /// Evict-on-Insert: evicts LRU entries BEFORE storing a new `>= 1024px` buffer so total
+    /// cached large buffers never exceed `maxBytes` or `maxCount`. Must run on `RenderQueue` worker.
+    func evictBeforeInsert(incomingBytes: Int, source: SourceImage, kind: BufferKind, edge: Int) {
+        let incomingKey = EntryKey(sourceID: ObjectIdentifier(source), kind: kind, edge: edge)
+        var victims: [(SourceImage, EntryKey)] = []
+
+        lock.lock()
+        // Prune entries whose owner already deallocated.
+        for (k, v) in entries where v.owner == nil {
+            entries.removeValue(forKey: k)
+        }
+        // Replacing an existing entry does not add to count/bytes twice.
+        if let existing = entries.removeValue(forKey: incomingKey), let owner = existing.owner {
+            victims.append((owner, incomingKey))
+        }
+        var currentBytes = entries.values.reduce(0) { $0 + $1.bytes }
+        while (currentBytes + incomingBytes > maxBytes || entries.count >= maxCount),
+              let oldest = entries.values.min(by: { $0.lastUsed < $1.lastUsed }) {
+            entries.removeValue(forKey: oldest.key)
+            currentBytes -= oldest.bytes
+            evictions += 1
+            if let owner = oldest.owner {
+                victims.append((owner, oldest.key))
+            }
+        }
+        lock.unlock()
+
+        for (owner, key) in victims where key != incomingKey {
+            owner.evictCachedBufferFromPool(kind: key.kind, edge: key.edge)
+        }
+    }
+
+    func register(source: SourceImage, kind: BufferKind, edge: Int, bytes: Int) {
+        let id = ObjectIdentifier(source)
+        let key = EntryKey(sourceID: id, kind: kind, edge: edge)
+        lock.lock()
+        trackedSources[id] = WeakSource(value: source)
+        tick &+= 1
+        entries[key] = Entry(key: key, owner: source, bytes: bytes, lastUsed: tick)
+        lock.unlock()
+    }
+
+    /// Removes all cached `.linear` large buffers and resets linear sample bookkeeping for one source
+    /// (e.g. when `IndigoColorMode` switches). Must run on `RenderQueue` worker.
+    func removeLinearEntries(for source: SourceImage) {
+        let id = ObjectIdentifier(source)
+        lock.lock()
+        for key in entries.keys where key.sourceID == id && key.kind == .linear {
+            entries.removeValue(forKey: key)
+        }
+        sampleBytesBySource.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Reclaims all cached pixel buffers (including current photo's redundant cached copies) and
+    /// clears Core Image caches. Must run on `RenderQueue` worker at a `step()` boundary.
+    func reclaimAllForMemoryWarning() {
+        var liveSources: [SourceImage] = []
+        lock.lock()
+        for (id, weakRef) in trackedSources {
+            if let s = weakRef.value {
+                liveSources.append(s)
+            } else {
+                trackedSources.removeValue(forKey: id)
+                smallBytesBySource.removeValue(forKey: id)
+                sampleBytesBySource.removeValue(forKey: id)
+            }
+        }
+        evictions += entries.count
+        entries.removeAll()
+        smallBytesBySource.removeAll()
+        memoryReclaims += 1
+        lock.unlock()
+
+        for source in liveSources {
+            source.purgeCachesForMemoryWarning()
+        }
+        SourceImage.clearCoreImageCaches()
+    }
+
+    func stats() -> Stats {
+        lock.lock(); defer { lock.unlock() }
+        var s = Stats()
+        for entry in entries.values where entry.owner != nil {
+            s.largeBufferBytes += entry.bytes
+            s.largeBufferCount += 1
+            switch entry.key.kind {
+            case .raw: s.rawLargeBytes += entry.bytes
+            case .linear: s.linearLargeBytes += entry.bytes
+            case .bitmap: s.bitmapLargeBytes += entry.bytes
+            }
+        }
+        for (id, bytes) in smallBytesBySource where trackedSources[id]?.value != nil {
+            s.smallBufferBytes += bytes
+        }
+        for (id, bytes) in sampleBytesBySource where trackedSources[id]?.value != nil {
+            s.linearSampleBytes += bytes
+        }
+        s.trackedSourceCount = trackedSources.values.filter { $0.value != nil }.count
+        s.evictions = evictions
+        s.memoryReclaims = memoryReclaims
+        return s
     }
 }
 
@@ -102,13 +445,15 @@ final class CameraRawSource: @unchecked Sendable {
     let isSingleFrame: Bool
 
 #if canImport(CxoRaw)
-    init(cacheURL: URL, info: cxo_raw_info) {
+    init(cacheURL: URL, info: cxo_raw_info, modelOverride: String? = nil, makeOverride: String? = nil) {
         self.cacheURL = cacheURL
         width = Int(info.width); height = Int(info.height)
         isSingleFrame = info.raw_count == 1
         var modelBytes = info.model, makeBytes = info.make
-        model = withUnsafeBytes(of: &modelBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
-        make = withUnsafeBytes(of: &makeBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+        let rawModel = withUnsafeBytes(of: &modelBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+        let rawMake = withUnsafeBytes(of: &makeBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+        model = modelOverride ?? rawModel
+        make = makeOverride ?? rawMake
         rawBps = info.raw_bps; maximumAfterProcess = Int32(info.maximum_after_process)
         camMul = [info.cam_mul.0, info.cam_mul.1, info.cam_mul.2, info.cam_mul.3]
     }
@@ -117,6 +462,7 @@ final class CameraRawSource: @unchecked Sendable {
         cacheURL = URL(fileURLWithPath: "/dev/null")
         width = 0; height = 0; model = ""; make = ""
         rawBps = 0; maximumAfterProcess = 0; camMul = [1, 1, 1, 1]
+        isSingleFrame = false
     }
 #endif
 
@@ -129,8 +475,13 @@ final class CameraRawSource: @unchecked Sendable {
 final class SourceImage: @unchecked Sendable {
     let url: URL
     let isRaw: Bool
+    /// True only for Project Indigo DNGs with Adobe render tables/gain maps (`profile.isIndigo && profile.needsAdobeRender`).
+    /// Ordinary Apple ProRAW has `isIndigoDNG == false` and is never affected by `IndigoColorMode`.
+    let isIndigoDNG: Bool
     let properties: [String: Any]
     let pixelSize: (width: Int, height: Int)
+    /// Optional test-only hook invoked on each `CIRAWFilter` version attempt; returning `false` simulates `outputImage == nil`, throwing simulates a render failure.
+    nonisolated(unsafe) static var testDecoderAttemptHook: ((CIRAWDecoderVersion) throws -> Bool)? = nil
     private var bitmapPreview: PixelBuffer?
     private var cameraCache: CameraRawSource?
     private var rawBuffers: [Int: PixelBuffer] = [:]
@@ -138,13 +489,93 @@ final class SourceImage: @unchecked Sendable {
     private var linearSample: (data: Data, width: Int, height: Int, temperature: Float)?
     private var indigoChecked = false
     private var indigoProfile: DNGProfile?
+    private var lastIndigoMode: IndigoColorMode?
 
 
 
     private let ownsCopy: Bool
 
-    deinit { if ownsCopy { try? FileManager.default.removeItem(at: url) } }
+    deinit {
+        SourceImageBufferPool.shared.noteSourceDeallocated(id: ObjectIdentifier(self))
+        if ownsCopy { try? FileManager.default.removeItem(at: url) }
+    }
 
+    /// Invoked exclusively on `RenderQueue` worker by `SourceImageBufferPool`.
+    func evictCachedBufferFromPool(kind: SourceImageBufferPool.BufferKind, edge: Int) {
+        switch kind {
+        case .raw:
+            rawBuffers.removeValue(forKey: edge)
+        case .linear:
+            linearBuffers.removeValue(forKey: edge)
+        case .bitmap:
+            if edge == 1024 { bitmapPreview = nil }
+        }
+    }
+
+    /// Invoked exclusively on `RenderQueue` worker when iOS reports memory pressure.
+    func purgeCachesForMemoryWarning() {
+        rawBuffers.removeAll()
+        linearBuffers.removeAll()
+        bitmapPreview = nil
+    }
+
+    /// Invoked exclusively on `RenderQueue` worker when `IndigoColorMode` changes.
+    func invalidateLinearCachesForModeSwitch() {
+        linearBuffers.removeAll()
+        linearSample = nil
+        SourceImageBufferPool.shared.removeLinearEntries(for: self)
+        reportSmallBufferBytes()
+    }
+
+    static func clearCoreImageCaches() {
+        linearRawContext.clearCaches()
+        IndigoRender.clearCaches()
+    }
+
+    private func reportSmallBufferBytes() {
+        var total = 0
+        for (edge, buf) in rawBuffers where edge < 1024 { total += buf.data.count }
+        for (edge, buf) in linearBuffers where edge < 1024 { total += buf.data.count }
+        SourceImageBufferPool.shared.updateSmallBytes(for: self, bytes: total)
+    }
+
+    private func storeRawBuffer(_ buffer: PixelBuffer, edge: Int) {
+        guard edge == 180 || edge == 360 || edge == 1024 || edge == 2000 else { return }
+        if edge >= 1024 {
+            let bytes = buffer.data.count
+            guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .raw, edge: edge)
+            rawBuffers[edge] = buffer
+            SourceImageBufferPool.shared.register(source: self, kind: .raw, edge: edge, bytes: bytes)
+        } else {
+            rawBuffers[edge] = buffer
+            reportSmallBufferBytes()
+        }
+    }
+
+    private func storeLinearBuffer(_ buffer: PixelBuffer, edge: Int) {
+        guard edge == 180 || edge == 360 || edge == 1024 || edge == 2000 else { return }
+        if edge >= 1024 {
+            let bytes = buffer.data.count
+            guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .linear, edge: edge)
+            linearBuffers[edge] = buffer
+            SourceImageBufferPool.shared.register(source: self, kind: .linear, edge: edge, bytes: bytes)
+        } else {
+            linearBuffers[edge] = buffer
+            reportSmallBufferBytes()
+        }
+    }
+
+    private func storeBitmapPreview(_ buffer: PixelBuffer) {
+        let bytes = buffer.data.count
+        guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
+        SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .bitmap, edge: 1024)
+        bitmapPreview = buffer
+        SourceImageBufferPool.shared.register(source: self, kind: .bitmap, edge: 1024, bytes: bytes)
+    }
+
+#if canImport(UIKit)
     // Never synthesize a thumbnail from the full RAW on the copy worker.
     func embeddedPreview() -> UIImage? {
         guard isRaw, let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -158,6 +589,7 @@ final class SourceImage: @unchecked Sendable {
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
     }
+#endif
 
     init(url: URL, ownsCopy: Bool = false) throws {
         self.ownsCopy = ownsCopy
@@ -191,22 +623,27 @@ final class SourceImage: @unchecked Sendable {
             #endif
         }
         let isDNG = type == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
+        var detectedIndigoDNG = false
         if isDNG, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-           let profile = DNGProfile.parse(data), let rawSize = profile.rawDisplaySize,
-           rawSize.width * rawSize.height > w * h {
-            w = rawSize.width
-            h = rawSize.height
+           let profile = DNGProfile.parse(data) {
+            detectedIndigoDNG = profile.isIndigo && profile.needsAdobeRender
+            if let rawSize = profile.rawDisplaySize, rawSize.width * rawSize.height > w * h {
+                w = rawSize.width
+                h = rawSize.height
+            }
         }
         guard w > 0, h > 0 else { throw AppError.message("无法读取这张照片的尺寸") }
         self.url = url
         self.properties = props
         self.pixelSize = (w, h)
         self.isRaw = raw || isDNG
+        self.isIndigoDNG = detectedIndigoDNG
+        SourceImageBufferPool.shared.trackSource(self)
     }
 
     /// Decode only on the single render worker.
     /// Camera RAW stays on LibRaw, independently of legacy stored settings.
-    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline) throws -> PixelBuffer {
+    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode = .linear) throws -> PixelBuffer {
         let longest = max(pixelSize.width, pixelSize.height)
         let edge = max(16, min(maxEdge, longest))
         if isRaw {
@@ -222,8 +659,14 @@ final class SourceImage: @unchecked Sendable {
                     if apple || profile.isIndigo { indigoProfile = profile }
                 }
             }
+            if indigoProfile?.isIndigo == true {
+                if let prev = lastIndigoMode, prev != indigoMode {
+                    invalidateLinearCachesForModeSwitch()
+                }
+                lastIndigoMode = indigoMode
+            }
             if indigoProfile != nil || apple {
-                guard let result = try linearRawBuffer(edge: edge, longest: longest) else {
+                guard let result = try linearRawBuffer(edge: edge, longest: longest, indigoMode: indigoMode) else {
                     throw AppError.message("无法解码手机 RAW，请检查 DNG 配置和系统版本")
                 }
                 return result
@@ -233,17 +676,36 @@ final class SourceImage: @unchecked Sendable {
         if isRaw {
             var librawError: Error?
             if cameraCache == nil {
+                if Int64(pixelSize.width) * Int64(pixelSize.height) > 50_000_000 {
+                    // Reclaim resident buffers on the serial RenderQueue before high-MP (61MP / 102MP)
+                    // LibRaw unpack + demosaic to maximize Jetsam headroom.
+                    SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
+                }
                 // decode_camera checks CFA and dimensions before unpack. Avoid opening the file twice.
                 var info = cxo_raw_info()
                 var error = [CChar](repeating: 0, count: 512)
                 let cache = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-raw-\(UUID().uuidString).rgb16")
                 let status = cxo_raw_decode_camera(url.path, cache.path, &info, &error, Int32(error.count))
                 if status == 0 {
-                    let raw = CameraRawSource(cacheURL: cache, info: info)
-                    if (try? IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: raw.model, make: raw.make)) == true {
-                        cameraCache = raw
+                    var modelBytes = info.model, makeBytes = info.make
+                    let librawModel = withUnsafeBytes(of: &modelBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+                    let librawMake = withUnsafeBytes(of: &makeBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+                    let tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any]
+                    let exifModel = tiff?[kCGImagePropertyTIFFModel as String] as? String
+                    let exifMake = tiff?[kCGImagePropertyTIFFMake as String] as? String
+                    let candidates = Self.cameraCalibrationCandidates(
+                        librawModel: librawModel,
+                        librawMake: librawMake,
+                        exifModel: exifModel,
+                        exifMake: exifMake
+                    )
+                    if let matched = candidates.first(where: {
+                        (try? IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: $0.model, make: $0.make)) == true
+                    }) {
+                        cameraCache = CameraRawSource(cacheURL: cache, info: info, modelOverride: matched.model, makeOverride: matched.make)
                     } else {
-                        librawError = AppError.message("尚无 \(raw.make) \(raw.model) 的机身标定")
+                        try? FileManager.default.removeItem(at: cache)
+                        librawError = AppError.message("尚无 \(librawMake) \(librawModel) 的机身标定")
                     }
                 } else {
                     librawError = AppError.message(String(cString: error))
@@ -255,7 +717,10 @@ final class SourceImage: @unchecked Sendable {
                     return PixelBuffer(width: raw.width, height: raw.height, data: Data(), is16: true,
                                        cameraRaw: raw, cacheBacked: true)
                 }
-                if let cached = rawBuffers[maxEdge] { return cached }
+                if let cached = rawBuffers[maxEdge] {
+                    if maxEdge >= 1024 { SourceImageBufferPool.shared.touch(source: self, kind: .raw, edge: maxEdge) }
+                    return cached
+                }
                 var w: Int32 = 0, h: Int32 = 0
                 guard cxo_raw_load_scaled(raw.cacheURL.path, Int32(raw.width), Int32(raw.height), Int32(maxEdge), nil, &w, &h) == 0 else {
                     throw AppError.message("RAW 缩放失败")
@@ -267,30 +732,34 @@ final class SourceImage: @unchecked Sendable {
                 }
                 guard status == 0 else { throw AppError.message("RAW 缓存读取失败") }
                 let buffer = PixelBuffer(width: Int(w), height: Int(h), data: data, is16: true, cameraRaw: raw)
-                if maxEdge == 180 || maxEdge == 360 || maxEdge == 1024 || maxEdge == 2000 { rawBuffers[maxEdge] = buffer }
+                storeRawBuffer(buffer, edge: maxEdge)
                 return buffer
             }
             // Fallback for linear DNGs, compressed RAWs, or uncalibrated cameras supported by Apple RAW.
-            if let fallback = try? linearRawBuffer(edge: edge, longest: longest) {
+            if let fallback = try? linearRawBuffer(edge: edge, longest: longest, indigoMode: indigoMode) {
                 return fallback
             }
             if let librawError { throw librawError }
         }
         #endif
         if isRaw {
-            if let fallback = try linearRawBuffer(edge: edge, longest: longest) {
+            if let fallback = try linearRawBuffer(edge: edge, longest: longest, indigoMode: indigoMode) {
                 return fallback
             }
             throw AppError.message("LibRaw 不支持该格式或缺少机身标定")
         }
-        if maxEdge == 1024, let bitmapPreview { return bitmapPreview }
+        if maxEdge == 1024, let bitmapPreview {
+            SourceImageBufferPool.shared.touch(source: self, kind: .bitmap, edge: 1024)
+            return bitmapPreview
+        }
         let bitmap = try bitmapBuffer(edge: edge)
-        if maxEdge == 1024 { bitmapPreview = bitmap }
+        if maxEdge == 1024 { storeBitmapPreview(bitmap) }
         return bitmap
     }
 
     private static let linearProPhotoSpace = CGColorSpace(name: CGColorSpace.rommrgb)
         .flatMap { CGColorSpaceCreateLinearized($0) }
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let linearRawContext = CIContext(options: [
         .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
         .workingFormat: CIFormat.RGBAf.rawValue,
@@ -298,13 +767,56 @@ final class SourceImage: @unchecked Sendable {
     ])
     private static let rawDecoderExposure: Float = -2.0
 
-    private static func highestDecoderVersion(for filter: CIRAWFilter) -> CIRAWDecoderVersion? {
-        filter.supportedDecoderVersions.max { a, b in
-            let na = Double(a.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
-            let nb = Double(b.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
-            if na != nb { return na < nb }
-            return a.rawValue < b.rawValue
+    /// Returns ordered `(model, make)` candidates for `RawEngine` calibration lookup.
+    /// LibRaw appends sensor suffixes to some Hasselblad models (e.g. `"X2D II 100C"` -> `"X2D II 100C-100c"`,
+    /// `"X1D"` -> `"X1D-50c"`), whereas `Assets/raw` profiles are indexed by EXIF TIFF model names.
+    static func cameraCalibrationCandidates(
+        librawModel: String,
+        librawMake: String,
+        exifModel: String?,
+        exifMake: String?
+    ) -> [(model: String, make: String)] {
+        var out: [(String, String)] = []
+        func appendUnique(_ model: String, _ make: String) {
+            let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let k = make.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !m.isEmpty else { return }
+            if !out.contains(where: { $0.0.caseInsensitiveCompare(m) == .orderedSame && $0.1.caseInsensitiveCompare(k) == .orderedSame }) {
+                out.append((m, k))
+            }
         }
+        appendUnique(librawModel, librawMake)
+        if let exifModel, !exifModel.isEmpty {
+            appendUnique(exifModel, librawMake)
+            if let exifMake, !exifMake.isEmpty {
+                appendUnique(exifModel, exifMake)
+            }
+        }
+        let makeLower = (exifMake ?? librawMake).lowercased()
+        if makeLower.contains("hasselblad") || librawMake.lowercased().contains("hasselblad") {
+            for suffix in ["-100c", "-50c"] {
+                if librawModel.lowercased().hasSuffix(suffix) {
+                    let trimmed = String(librawModel.dropLast(suffix.count))
+                    appendUnique(trimmed, librawMake)
+                    if let exifMake, !exifMake.isEmpty {
+                        appendUnique(trimmed, exifMake)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Returns candidate decoder versions ordered highest-first, falling back to `defaultVersion` last (deduplicated).
+    static func orderedDecoderVersions(
+        supported: [CIRAWDecoderVersion],
+        defaultVersion: CIRAWDecoderVersion
+    ) -> [CIRAWDecoderVersion] {
+        RawDecoderFallback.orderedVersions(supported: supported, defaultVersion: defaultVersion)
+    }
+
+    static func decoderVersionCandidates(for filter: CIRAWFilter) -> [CIRAWDecoderVersion] {
+        RawDecoderFallback.candidates(for: filter)
     }
 
     /// Scale a normalized (0,0)-origin CIImage down so its longest edge fits `targetEdge`.
@@ -332,80 +844,175 @@ final class SourceImage: @unchecked Sendable {
     }
 
     /// Decode the main image and analysis sample with the same linear exposure and RAW settings.
-    private func linearRawBuffer(edge: Int, longest: Int) throws -> PixelBuffer? {
-        if let cached = linearBuffers[edge] { return cached }
-        defer { Self.linearRawContext.clearCaches() }
-        return try autoreleasepool {
-            guard let filter = CIRAWFilter(imageURL: url) else { return nil }
-            if let best = Self.highestDecoderVersion(for: filter) {
-                filter.decoderVersion = best
-            }
-            let adobe = indigoProfile
-            filter.isGamutMappingEnabled = true
-            filter.baselineExposure = Float(adobe?.baselineExposure ?? 0)
-            if adobe != nil { filter.orientation = .up }
-            filter.boostAmount = 0
-            filter.boostShadowAmount = 0
-            filter.localToneMapAmount = 0
-            filter.extendedDynamicRangeAmount = 0
-            filter.exposure = Self.rawDecoderExposure
-            // Always decode at native scaleFactor = 1.0 and downscale via Core Image:
-            // CIRAWFilter.scaleFactor < 1.0 can crop Apple ProRAW to a partial corner (FB23076984)
-            // and mutating scaleFactor on a reused CIRAWFilter can retain stale extents.
-            filter.scaleFactor = 1.0
+    /// Automatically falls back through descending `CIRAWDecoderVersion` candidates using a fresh
+    /// `CIRAWFilter` per attempt when a newer version fails to produce output.
+    private func linearRawBuffer(edge: Int, longest: Int, indigoMode: IndigoColorMode = .linear) throws -> PixelBuffer? {
+        let adobe = indigoProfile
+        let useAdobeSDR = adobe?.isIndigo == true && indigoMode == .adobeSDR
 
-            guard let rawOut = filter.outputImage else { return nil }
-            let rawExt = rawOut.extent.integral
-            guard rawExt.width > 0, rawExt.height > 0 else { return nil }
-            let normalizedRaw = (rawExt.minX == 0 && rawExt.minY == 0)
-                ? rawOut
-                : rawOut.transformed(by: CGAffineTransform(translationX: -rawExt.minX, y: -rawExt.minY))
-
-            func buildImage(targetEdge: Int) -> CIImage? {
-                if let adobe {
-                    // Scale in sensor space before IndigoRender (GainMap/Masks use normalized 0..1 coords),
-                    // then IndigoRender restores EXIF orientation at the end.
-                    let sized = Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
-                    let base = sized.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
-                    return IndigoRender.process(base, profile: adobe)
-                } else {
-                    return Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
+        if let cached = linearBuffers[edge] {
+            if edge >= 1024 { SourceImageBufferPool.shared.touch(source: self, kind: .linear, edge: edge) }
+            return cached
+        }
+        // Phase 3 (B4): If a larger cached buffer (e.g. 2000px or 1024px) of the same mode is already
+        // resident on this SourceImage, downsample it directly instead of re-running CIRAWFilter (scaleFactor = 1.0).
+        if edge < 2000 {
+            if useAdobeSDR,
+               let donorEntry = linearBuffers
+                .filter({ $0.key > edge && max($0.value.width, $0.value.height) >= edge && $0.value.is16 && !$0.value.isFloat && $0.value.linearRaw == nil })
+                .min(by: { $0.key < $1.key }) {
+                if donorEntry.key >= 1024 {
+                    SourceImageBufferPool.shared.touch(source: self, kind: .linear, edge: donorEntry.key)
+                }
+                if let scaled = donorEntry.value.downscaledSRGB16(maxEdge: edge) {
+                    storeLinearBuffer(scaled, edge: edge)
+                    return scaled
+                }
+            } else if !useAdobeSDR,
+                      let donorEntry = linearBuffers
+                .filter({ $0.key > edge && max($0.value.width, $0.value.height) >= edge && $0.value.isFloat && $0.value.linearRaw != nil })
+                .min(by: { $0.key < $1.key }) {
+                if donorEntry.key >= 1024 {
+                    SourceImageBufferPool.shared.touch(source: self, kind: .linear, edge: donorEntry.key)
+                }
+                if let scaled = donorEntry.value.downscaledLinearFloat(maxEdge: edge) {
+                    storeLinearBuffer(scaled, edge: edge)
+                    return scaled
                 }
             }
-
-            let rawTemp = filter.neutralTemperature
-            let tempKelvin: Float = (rawTemp.isFinite && rawTemp > 0) ? min(max(rawTemp, 2000), 15000) : 5500
-
-            // Cache a lightweight 256px linear sample once for RawColorIntentEstimator
-            if linearSample == nil {
-                let sampleEdge = min(256, Int(max(rawExt.width, rawExt.height).rounded()))
-                guard let sImg = buildImage(targetEdge: sampleEdge),
-                      let sBuf = try renderLinearProPhotoFloat(sImg) else { return nil }
-                linearSample = (sBuf.data, sBuf.width, sBuf.height, tempKelvin)
-            }
-
-            let nativeLongest = Int(max(rawExt.width, rawExt.height).rounded())
-            let targetEdge = edge >= longest ? nativeLongest : min(edge, nativeLongest)
-            guard let image = buildImage(targetEdge: targetEdge),
-                  var buffer = try renderLinearProPhotoFloat(image) else { return nil }
-            let sample = linearSample
-            let recovery: Float = adobe == nil ? -Self.rawDecoderExposure : 0
-            // Neutral engine default until there is a measured, device-specific calibration.
-            let model = (properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFModel as String] as? String ?? ""
-            let family = adobe == nil ? "proraw" : "indigo"
-            let bias: Float = 0.84
-            buffer.linearRaw = LinearRawMeta(
-                sourceId: "\(family):\(model):\(url.path)",
-                temperatureKelvin: sample?.temperature ?? tempKelvin,
-                exposureBiasEv: bias + recovery,
-                decoderRecoveryEv: recovery,
-                sampleRgbaFloat: sample?.data,
-                sampleWidth: sample?.width ?? 0,
-                sampleHeight: sample?.height ?? 0
-            )
-            if edge == 180 || edge == 360 || edge == 1024 || edge == 2000 { linearBuffers[edge] = buffer }
-            return buffer
         }
+
+        let candidates: [CIRAWDecoderVersion] = autoreleasepool {
+            guard let probe = CIRAWFilter(imageURL: url) else { return [] }
+            return Self.decoderVersionCandidates(for: probe)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        defer { Self.linearRawContext.clearCaches() }
+        let decoded = try RawDecoderFallback.run(
+            candidates: candidates,
+            onFailure: { _, _ in Self.linearRawContext.clearCaches() }
+        ) { version -> PixelBuffer? in
+            try autoreleasepool {
+                guard let filter = CIRAWFilter(imageURL: url) else { return nil }
+                if let hook = Self.testDecoderAttemptHook {
+                    guard try hook(version) else { return nil }
+                }
+                filter.decoderVersion = version
+                filter.isGamutMappingEnabled = true
+                filter.baselineExposure = Float(adobe?.baselineExposure ?? 0)
+                if adobe != nil { filter.orientation = .up }
+                filter.boostAmount = 0
+                filter.boostShadowAmount = 0
+                filter.localToneMapAmount = 0
+                filter.extendedDynamicRangeAmount = 0
+                filter.exposure = Self.rawDecoderExposure
+                // Always decode at native scaleFactor = 1.0 and downscale via Core Image:
+                // CIRAWFilter.scaleFactor < 1.0 can crop Apple ProRAW to a partial corner (FB23076984)
+                // and mutating scaleFactor on a reused CIRAWFilter can retain stale extents.
+                filter.scaleFactor = 1.0
+
+                guard let rawOut = filter.outputImage else { return nil }
+                let rawExt = rawOut.extent.integral
+                guard rawExt.width > 0, rawExt.height > 0 else { return nil }
+                let normalizedRaw = (rawExt.minX == 0 && rawExt.minY == 0)
+                    ? rawOut
+                    : rawOut.transformed(by: CGAffineTransform(translationX: -rawExt.minX, y: -rawExt.minY))
+
+                func buildImage(targetEdge: Int) -> CIImage? {
+                    if let adobe {
+                        // Scale in sensor space before IndigoRender (GainMap/Masks use normalized 0..1 coords),
+                        // then IndigoRender restores EXIF orientation at the end.
+                        let sized = Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
+                        let base = sized.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
+                        return IndigoRender.process(base, profile: adobe, applyRGBTables: useAdobeSDR)
+                    } else {
+                        return Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
+                    }
+                }
+
+                let nativeLongest = Int(max(rawExt.width, rawExt.height).rounded())
+                let targetEdge = edge >= longest ? nativeLongest : min(edge, nativeLongest)
+
+                if useAdobeSDR {
+                    // Mode A (.adobeSDR): GainMap2 + RGBTables + semantic masks -> 16-bit sRGB PixelBuffer
+                    // directly entering FilmEngine display RGB path (bypassing RawEngine.transformLinear).
+                    guard let image = buildImage(targetEdge: targetEdge),
+                          let buffer = try renderSRGB16(image) else { return nil }
+                    if edge < longest || edge <= 2000 {
+                        storeLinearBuffer(buffer, edge: edge)
+                    }
+                    return buffer
+                }
+
+                let rawTemp = filter.neutralTemperature
+                let tempKelvin: Float = (rawTemp.isFinite && rawTemp > 0) ? min(max(rawTemp, 2000), 15000) : 5500
+
+                var computedSample = linearSample
+                if computedSample == nil {
+                    let sampleEdge = min(256, nativeLongest)
+                    guard let sImg = buildImage(targetEdge: sampleEdge),
+                          let sBuf = try renderLinearProPhotoFloat(sImg) else { return nil }
+                    computedSample = (sBuf.data, sBuf.width, sBuf.height, tempKelvin)
+                }
+
+                guard let image = buildImage(targetEdge: targetEdge),
+                      var buffer = try renderLinearProPhotoFloat(image) else { return nil }
+
+                if linearSample == nil, let s = computedSample {
+                    linearSample = s
+                    SourceImageBufferPool.shared.updateLinearSampleBytes(for: self, bytes: s.data.count)
+                }
+                let sample = linearSample ?? computedSample
+                let recovery: Float = adobe == nil ? -Self.rawDecoderExposure : 0
+                // Neutral RawEngine.transformLinear reference (0.84 EV -> RawSensorToWorking gain = 1.0).
+                // Verified on Project Indigo DNG: BaselineExposure (-1.49) + GainMap2 produces linear ProPhoto
+                // midtone ~0.21 (matching ProRAW ~0.21) and aligns with Adobe SDR without double S-curve.
+                let model = (properties[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFModel as String] as? String ?? ""
+                let family = adobe?.isIndigo == true ? "indigo" : "proraw"
+                let bias: Float = 0.84
+                buffer.linearRaw = LinearRawMeta(
+                    sourceId: "\(family):\(model):\(url.path)",
+                    temperatureKelvin: sample?.temperature ?? tempKelvin,
+                    exposureBiasEv: bias + recovery,
+                    decoderRecoveryEv: recovery,
+                    sampleRgbaFloat: sample?.data,
+                    sampleWidth: sample?.width ?? 0,
+                    sampleHeight: sample?.height ?? 0
+                )
+                // Full-resolution exports (`edge >= longest` when larger than preview) are never cached.
+                if edge < longest || edge <= 2000 {
+                    storeLinearBuffer(buffer, edge: edge)
+                }
+                return buffer
+            }
+        }
+        return decoded?.value
+    }
+
+    private func renderSRGB16(_ image: CIImage) throws -> PixelBuffer? {
+        let extent = image.extent.integral
+        guard extent.width > 0, extent.height > 0, extent.width < 32768, extent.height < 32768 else {
+            return nil
+        }
+        let w = Int(extent.width), h = Int(extent.height)
+        let rowBytes = w * 8
+        let count = rowBytes * h
+        guard var out = PixelBuffer.fileBackedBitmap(count: count) else {
+            throw AppError.message("无法分配 16 位 sRGB 缓存")
+        }
+        try out.withUnsafeMutableBytes { p in
+            let destination = CIRenderDestination(bitmapData: p.baseAddress!, width: w, height: h,
+                                                  bytesPerRow: rowBytes, format: .RGBA16)
+            destination.colorSpace = Self.srgbSpace
+            let task = try Self.linearRawContext.startTask(toRender: image, from: extent, to: destination, at: .zero)
+            _ = try task.waitUntilCompleted()
+            let rgba = p.bindMemory(to: UInt16.self)
+            guard rgba[((h / 2) * w + w / 2) * 4 + 3] > 0 else {
+                throw AppError.message("系统未返回有效 Indigo SDR 像素")
+            }
+        }
+        return PixelBuffer(width: w, height: h, data: out, is16: true, isFloat: false, cameraRaw: nil, linearRaw: nil)
     }
 
     private func renderLinearProPhotoFloat(_ image: CIImage) throws -> PixelBuffer? {
@@ -444,7 +1051,7 @@ final class SourceImage: @unchecked Sendable {
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary),
               let cs = CGColorSpace(name: CGColorSpace.sRGB) else { throw AppError.message("解码失败") }
         let w = cg.width, h = cg.height
-        var out = Data(count: w * h * 4)
+        guard var out = PixelBuffer.fileBackedBitmap(count: w * h * 4) else { throw AppError.message("无法分配解码缓存") }
         let ok: Bool = out.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
@@ -460,6 +1067,7 @@ final class SourceImage: @unchecked Sendable {
     }
 }
 
+#if canImport(CxoShared)
 enum TextureLoader {
     /// Bundled PNG → straight-alpha RGBA, long edge ≤ 1024, as the film engine expects.
     static func load(path: String, root: String) -> Texture {
@@ -497,3 +1105,4 @@ enum TextureLoader {
         return try! IosBridgeKt.makeTexture(rgba: Data([0, 0, 0, 0]), width: 1, height: 1)
     }
 }
+#endif

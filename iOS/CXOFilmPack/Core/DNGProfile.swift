@@ -239,11 +239,16 @@ struct DNGProfile {
                 }
             }
         }
-        // DNG 1.7 MaskSubArea (Tag 52536): [top, left, fullHeight, fullWidth]
-        if let area = ifd[52536], area.count == 4 {
-            let bounds = r.uints(area).map(Int.init)
-            let top = bounds[0], left = bounds[1], fullHeight = bounds[2], fullWidth = bounds[3]
-            if left + W <= fullWidth, top + H <= fullHeight, fullWidth > 0, fullHeight > 0 {
+        // DNG 1.7.1.0 MaskSubArea (Tag 52536): 4 x LONG [top, left, fullWidth, fullHeight]
+        if let area = ifd[52536], area.type == 4, area.count == 4, r.bytes(area).count == 16 {
+            let bounds = r.uints(area)
+            if bounds.count == 4,
+               let top = Int32(exactly: bounds[0]).map(Int.init),
+               let left = Int32(exactly: bounds[1]).map(Int.init),
+               let fullWidth = Int32(exactly: bounds[2]).map(Int.init),
+               let fullHeight = Int32(exactly: bounds[3]).map(Int.init),
+               fullWidth >= W, fullHeight >= H,
+               left <= fullWidth - W, top <= fullHeight - H {
                 return Mask(name: name, width: W, height: H, left: left, top: top,
                             fullWidth: fullWidth, fullHeight: fullHeight, values: values)
             }

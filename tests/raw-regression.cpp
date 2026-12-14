@@ -37,9 +37,18 @@ int main(int argc, char **argv) {
             return 1;
         }
         assert(w == info.width && h == info.height);
+        for (int edge : {360, 2000}) {
+            int dw = 0, dh = 0;
+            assert(cxo_raw_load_scaled(argv[2], info.width, info.height, edge, nullptr, &dw, &dh) == 0);
+            assert(dw > 0 && dh > 0 && std::max(dw, dh) == std::min(edge, std::max(info.width, info.height)));
+            std::vector<uint16_t> rgba(size_t(dw) * size_t(dh) * 4);
+            assert(cxo_raw_load_scaled(argv[2], info.width, info.height, edge, rgba.data(), &dw, &dh) == 0);
+            assert(rgba[3] == 65535 && rgba[(size_t(dh / 2) * size_t(dw) + size_t(dw / 2)) * 4 + 3] == 65535);
+        }
         const auto elapsed = std::chrono::steady_clock::now() - start;
-        std::printf("%s probe %dx%d, cache %dx%d, %.3fs\n", info.model, w, h,
-                    info.width, info.height, std::chrono::duration<double>(elapsed).count());
+        std::printf("%s / %s probe %dx%d, cache %dx%d, scaled 360/2000 OK, %.3fs\n",
+                    info.make, info.model, w, h, info.width, info.height,
+                    std::chrono::duration<double>(elapsed).count());
         return 0;
     }
     assert(argc == 2);

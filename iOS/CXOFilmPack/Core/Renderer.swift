@@ -2,6 +2,9 @@ import Foundation
 import Metal
 import os.signpost
 import CxoShared
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // Instruments records only stage names and pixel counts. No image identifiers.
 private let rawTrace = OSLog(subsystem: "dev.cxo.filmpack", category: .pointsOfInterest)
@@ -36,7 +39,9 @@ enum Renderer {
             edgeId: look.edgeID, edgeIntensity: Int32(look.edgeIntensity),
             edgePosition: Int32(look.edgePosition), edgeSeed: look.edgeSeed)
         let root = runtime.assetsRoot
-        if let raw = source.cameraRaw {
+        switch source.engineInputRoute {
+        case .cameraRaw:
+            guard let raw = source.cameraRaw else { throw AppError.message("缺少相机 RAW 源") }
             return try IosBridgeKt.prepareRawJob(
                 engine: runtime.engine, path: raw.cacheURL.path, fullW: Int32(raw.width), fullH: Int32(raw.height),
                 model: raw.model, make: raw.make, rawBps: raw.rawBps, maximumAfterProcess: raw.maximumAfterProcess,
@@ -44,8 +49,8 @@ enum Renderer {
                 width: Int32(source.width), height: Int32(source.height), film: film?.choice,
                 intensity: Int32(look.strength), grain: grain, post: post,
                 loadTexture: { path in TextureLoader.load(path: path, root: root) })
-        }
-        if let lin = source.linearRaw {
+        case .linearRaw:
+            guard let lin = source.linearRaw else { throw AppError.message("缺少线性 RAW 元数据") }
             return try IosBridgeKt.prepareLinearRawJob(
                 engine: runtime.engine, sourceId: lin.sourceId,
                 width: Int32(source.width), height: Int32(source.height),
@@ -53,12 +58,13 @@ enum Renderer {
                 decoderRecoveryEv: lin.decoderRecoveryEv, sampleRgbaFloat: lin.sampleRgbaFloat, sampleWidth: Int32(lin.sampleWidth), sampleHeight: Int32(lin.sampleHeight),
                 film: film?.choice, intensity: Int32(look.strength), grain: grain, post: post,
                 loadTexture: { path in TextureLoader.load(path: path, root: root) })
+        case .displayRGB:
+            guard let film else { throw AppError.message("缺少胶片") }
+            return try IosBridgeKt.prepareJob(
+                engine: runtime.engine, width: Int32(source.width), height: Int32(source.height), film: film.choice,
+                intensity: Int32(look.strength), grain: grain, post: post,
+                loadTexture: { path in TextureLoader.load(path: path, root: root) })
         }
-        guard let film else { throw AppError.message("缺少胶片") }
-        return try IosBridgeKt.prepareJob(
-            engine: runtime.engine, width: Int32(source.width), height: Int32(source.height), film: film.choice,
-            intensity: Int32(look.strength), grain: grain, post: post,
-            loadTexture: { path in TextureLoader.load(path: path, root: root) })
     }
 }
 
@@ -155,7 +161,7 @@ final class QueuedJob: @unchecked Sendable {
         }
         if rawInput || gpu != nil { chunk = max(1, min(128, MetalOutput.limit / src.width)) }
         let outputBytes = src.width * src.height * 4
-        if priority == .export && (src.isFloat || src.cameraRaw != nil), let bitmap = PixelBuffer.fileBackedBitmap(count: outputBytes) {
+        if priority == .export, let bitmap = PixelBuffer.fileBackedBitmap(count: outputBytes) {
             out = bitmap
         } else {
             out = Data(count: outputBytes)
@@ -800,6 +806,47 @@ final class RenderQueue: @unchecked Sendable {
     private var pending: [QueuedJob] = []
     private var running = false
     private var counter = 0
+    private var memoryReclaimRequested = false
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    init() {
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.requestMemoryReclaim()
+        }
+        #endif
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    /// Requests memory reclamation at the very next `step()` boundary on the serial worker
+    /// (or immediately wakes the worker if idle). Safe to call from any thread.
+    func requestMemoryReclaim() {
+        lock.lock()
+        memoryReclaimRequested = true
+        let shouldWake = !running
+        if shouldWake { running = true }
+        lock.unlock()
+        if shouldWake {
+            worker.async { self.loop() }
+        }
+    }
+
+    private func consumeMemoryReclaimRequested() -> Bool {
+        lock.lock()
+        let requested = memoryReclaimRequested
+        memoryReclaimRequested = false
+        lock.unlock()
+        return requested
+    }
 
     /// Renders `film`+`look` over `input()` and hands the result to `finish`, all on the single worker.
     /// Returns .success(nil) when cancelled or superseded.
@@ -828,6 +875,12 @@ final class RenderQueue: @unchecked Sendable {
     func cancel(keyPrefix: String) {
         lock.lock(); defer { lock.unlock() }
         for job in pending { if let k = job.key, k.hasPrefix(keyPrefix) { job.ticket.cancel() } }
+    }
+
+    /// Drops every queued job whose key satisfies `predicate`.
+    func cancel(where predicate: (String) -> Bool) {
+        lock.lock(); defer { lock.unlock() }
+        for job in pending { if let k = job.key, predicate(k) { job.ticket.cancel() } }
     }
 
     private func submit(_ job: QueuedJob) {
@@ -866,6 +919,11 @@ final class RenderQueue: @unchecked Sendable {
     private func loop() {
         var lastJob: QueuedJob? = nil
         while true {
+            if consumeMemoryReclaimRequested() {
+                autoreleasepool {
+                    SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
+                }
+            }
             let (job, dead) = next()
             for cancelled in dead {
                 if lastJob === cancelled { lastJob = nil }
@@ -874,6 +932,12 @@ final class RenderQueue: @unchecked Sendable {
             }
             guard let job else {
                 lastJob?.pauseForPreemption()
+                // Handle any memory reclaim requested right as the last job drained.
+                if consumeMemoryReclaimRequested() {
+                    autoreleasepool {
+                        SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
+                    }
+                }
                 return
             }
             // Phase 6B Exit Path #3: High-priority preemption drains the previous job's

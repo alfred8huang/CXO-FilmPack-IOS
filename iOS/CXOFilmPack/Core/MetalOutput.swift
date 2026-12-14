@@ -61,8 +61,13 @@ final class MetalOutput: @unchecked Sendable {
     private let slotInputs: [MTLBuffer]
     private let slotOutputs: [MTLBuffer]
     private var slotStates: [SlotState] = [.idle, .idle]
-    private var failed = false
+    private var consecutiveExecutionFailures = 0
+    private var cooldownUntil: CFAbsoluteTime = 0
     private var submittedTileCounter = 0
+    private var executedTileCounter = 0
+
+    static let maxConsecutiveFailures = 3
+    nonisolated(unsafe) static var failureCooldownSeconds: TimeInterval = 30.0
 
     var input: MTLBuffer { slotInputs[0] }
 
@@ -137,12 +142,20 @@ final class MetalOutput: @unchecked Sendable {
             "bcdf99ea65087b2a378ee033c24dafe4e449b121459fbc8c3d219b90cac62b33"
     }
 
-    var available: Bool { !failed && !RenderPerfConfig.forceCPUOnly }
+    var available: Bool {
+        guard !RenderPerfConfig.forceCPUOnly else { return false }
+        return CFAbsoluteTimeGetCurrent() >= cooldownUntil
+    }
 
-    /// Test-only helper to clear injected failure state between regression runs.
+    var consecutiveFailureCount: Int { consecutiveExecutionFailures }
+    var isInCooldown: Bool { CFAbsoluteTimeGetCurrent() < cooldownUntil }
+
+    /// Test-only helper to clear injected failure state between separate test cases.
     func resetFailureForTesting() {
-        failed = false
+        consecutiveExecutionFailures = 0
+        cooldownUntil = 0
         submittedTileCounter = 0
+        executedTileCounter = 0
     }
 
     func parameters(_ bytes: Data) -> MTLBuffer? {
@@ -172,11 +185,18 @@ final class MetalOutput: @unchecked Sendable {
 
     private func submit(_ count: Int, _ params: MTLBuffer?, _ slot: Int,
                         _ grain: MTLBuffer?, _ origin: Int, allowFailureInjection: Bool = true) -> MTLCommandBuffer? {
+        let now = CFAbsoluteTimeGetCurrent()
         guard slot == 0 || slot == 1,
-              count > 0, count <= Self.limit, !failed, !RenderPerfConfig.forceCPUOnly,
+              count > 0, count <= Self.limit, !RenderPerfConfig.forceCPUOnly,
+              now >= cooldownUntil,
               origin >= 0, origin <= Int(UInt32.max) - count,
               let pipe = params == nil ? pipeline : filmPipeline
         else { return nil }
+        if cooldownUntil > 0 {
+            // Cooldown window expired: open a fresh retry window.
+            cooldownUntil = 0
+            consecutiveExecutionFailures = 0
+        }
         if allowFailureInjection {
             if let failAt = RenderPerfConfig.injectGPUFailureAfterTile, submittedTileCounter >= failAt {
                 submittedTileCounter += 1
@@ -205,7 +225,9 @@ final class MetalOutput: @unchecked Sendable {
         return command
     }
 
-    private func waitAndMeasure(_ command: MTLCommandBuffer) -> (ok: Bool, gpuSec: Double, waitSec: Double) {
+    private func waitAndMeasure(_ command: MTLCommandBuffer,
+                                allowFailureInjection: Bool = true,
+                                isDiscardTeardown: Bool = false) -> (ok: Bool, gpuSec: Double, waitSec: Double) {
         let t0 = CFAbsoluteTimeGetCurrent()
         command.waitUntilCompleted()
         let waitSec = CFAbsoluteTimeGetCurrent() - t0
@@ -215,10 +237,40 @@ final class MetalOutput: @unchecked Sendable {
         } else {
             gpuSec = 0
         }
-        if command.status != .completed {
-            failed = true
+
+        var injectedFailure = false
+        if allowFailureInjection && !isDiscardTeardown {
+            if let failAt = RenderPerfConfig.injectGPUExecutionFailureAfterTile, executedTileCounter >= failAt {
+                injectedFailure = true
+            }
+            executedTileCounter += 1
+        }
+
+        if command.status != .completed || injectedFailure {
+            let isNotPermitted: Bool
+            let notPermittedCode = Int(MTLCommandBufferError.notPermitted.rawValue)
+            if injectedFailure {
+                isNotPermitted = RenderPerfConfig.injectGPUExecutionErrorCode == notPermittedCode
+            } else if let nsErr = command.error as NSError? {
+                isNotPermitted = nsErr.domain == MTLCommandBufferErrorDomain &&
+                    nsErr.code == notPermittedCode
+            } else {
+                isNotPermitted = false
+            }
+
+            if !isNotPermitted && !isDiscardTeardown {
+                consecutiveExecutionFailures += 1
+                if consecutiveExecutionFailures >= Self.maxConsecutiveFailures {
+                    cooldownUntil = CFAbsoluteTimeGetCurrent() + Self.failureCooldownSeconds
+                }
+            }
             RenderTelemetry.shared.recordRuntimeFailure()
             return (false, gpuSec, waitSec)
+        }
+
+        if !isDiscardTeardown {
+            consecutiveExecutionFailures = 0
+            cooldownUntil = 0
         }
         return (true, gpuSec, waitSec)
     }
@@ -339,7 +391,7 @@ final class MetalOutput: @unchecked Sendable {
             if case .filling = slotStates[slot] { slotStates[slot] = .idle }
             return DrainResult(ok: true, flight: nil)
         }
-        let (ok, gpuSec, waitSec) = waitAndMeasure(flight.command)
+        let (ok, gpuSec, waitSec) = waitAndMeasure(flight.command, isDiscardTeardown: true)
         slotStates[slot] = .idle
         RenderTelemetry.shared.recordTileTiming(
             cpuPrepare: flight.cpuPrepareSec,
@@ -367,7 +419,7 @@ final class MetalOutput: @unchecked Sendable {
             if recordMetrics { RenderTelemetry.shared.recordRuntimeFailure() }
             return false
         }
-        let (ok, gpuSec, waitSec) = waitAndMeasure(command)
+        let (ok, gpuSec, waitSec) = waitAndMeasure(command, allowFailureInjection: recordMetrics)
         guard ok else { return false }
         let t0 = CFAbsoluteTimeGetCurrent()
         memcpy(dest, slotOutputs[0].contents(), count * 4)

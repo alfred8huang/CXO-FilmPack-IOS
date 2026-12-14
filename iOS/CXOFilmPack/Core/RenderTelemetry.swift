@@ -1,8 +1,33 @@
 import Foundation
+import Darwin
 import Metal
 #if canImport(UIKit)
 import UIKit
 #endif
+
+/// Snapshot of process physical memory footprint from `task_info(TASK_VM_INFO)`.
+struct ProcessMemoryFootprint: Equatable, Sendable {
+    let physFootprintBytes: UInt64
+    let peakFootprintBytes: UInt64
+
+    var physFootprintMiB: Double { Double(physFootprintBytes) / 1_048_576.0 }
+    var peakFootprintMiB: Double { Double(peakFootprintBytes) / 1_048_576.0 }
+
+    static func current() -> ProcessMemoryFootprint {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return ProcessMemoryFootprint(physFootprintBytes: 0, peakFootprintBytes: 0) }
+        return ProcessMemoryFootprint(
+            physFootprintBytes: info.phys_footprint,
+            peakFootprintBytes: UInt64(max(0, info.ledger_phys_footprint_peak))
+        )
+    }
+}
 
 /// Runtime configuration switches (serial baseline preserved permanently for A/B 0-bit verification).
 enum RenderPerfConfig {
@@ -16,8 +41,12 @@ enum RenderPerfConfig {
     /// Phase 8: zero-copy GPU output for page-aligned file-backed export bitmaps.
     /// Kept off by default unless verified >= 5% end-to-end gain on target device.
     nonisolated(unsafe) static var enableExportZeroCopy: Bool = false
-    /// Test hook: inject GPU runtime failure after N tiles to verify CPU fallback completeness.
+    /// Test hook: inject GPU submit() failure after N tiles to verify CPU fallback completeness.
     nonisolated(unsafe) static var injectGPUFailureAfterTile: Int? = nil
+    /// Test hook: inject GPU command execution failure (waitAndMeasure) after N tiles.
+    nonisolated(unsafe) static var injectGPUExecutionFailureAfterTile: Int? = nil
+    /// Test hook: optional MTLCommandBufferError.Code rawValue for injected execution failure (e.g. .notPermitted).
+    nonisolated(unsafe) static var injectGPUExecutionErrorCode: Int? = nil
     /// Test hook: force Metal unavailable (serial CPU baseline comparison).
     nonisolated(unsafe) static var forceCPUOnly: Bool = false
 }

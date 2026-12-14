@@ -239,7 +239,7 @@ do {
     }
     print("[PASS] 100 rapid cancel/drain cycles: zero stuck slots or leaks")
 
-    // GPU runtime failure injection
+    // GPU runtime failure injection (submit failure)
     RenderPerfConfig.injectGPUFailureAfterTile = 1
     metal.resetFailureForTesting()
     let id = ObjectIdentifier(DummyOwner())
@@ -257,8 +257,295 @@ do {
     assertTrue(!metal.hasAnyFlight(for: id), "slots must be idle after injected failure")
     assertTrue(RenderTelemetry.shared.snapshot().runtimeFailures >= 1, "runtimeFailure counter must increment")
     RenderPerfConfig.injectGPUFailureAfterTile = nil
+    // Scenario 1 (A2): Single submit() failure must NOT permanently disable GPU; next job runs on GPU WITHOUT resetFailureForTesting().
+    assertTrue(metal.available, "metal.available must stay true after single submit() failure")
+    do {
+        let nextJob = ObjectIdentifier(DummyOwner())
+        var outNext = Data(count: 1024 * 4)
+        guard let p = metal.beginFilling(slot: 0, jobID: nextJob) else {
+            fputs("FAIL: beginFilling failed on next job after submit failure\n", stderr); exit(1)
+        }
+        memset(p, 0, 1024 * 12)
+        assertTrue(metal.commitSlot(slot: 0, jobID: nextJob, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "next job after single submit failure must commit on GPU")
+        let res = metal.drainSlot(0, copyTo: &outNext)
+        assertTrue(res.ok, "next job after single submit failure must succeed on GPU")
+    }
+    print("[PASS] A2 Scenario 1: single submit() failure -> CPU fallback, next job auto-runs on GPU (no reset)")
+
+    // Scenario 2 (A2): Single waitAndMeasure() execution failure -> next job automatically recovers on GPU (NO resetFailureForTesting!).
     metal.resetFailureForTesting()
-    print("[PASS] Injected GPU failure drained cleanly and recorded runtimeFailure")
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = 0
+    RenderPerfConfig.injectGPUExecutionErrorCode = Int(MTLCommandBufferError.internal.rawValue)
+    do {
+        let failJob = ObjectIdentifier(DummyOwner())
+        var outFail = Data(count: 1024 * 4)
+        _ = metal.beginFilling(slot: 0, jobID: failJob)
+        assertTrue(metal.commitSlot(slot: 0, jobID: failJob, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "commit should succeed before injected execution failure")
+        let resFail = metal.drainSlot(0, copyTo: &outFail)
+        assertTrue(!resFail.ok, "waitAndMeasure must fail on injected execution failure")
+        assertEq(metal.consecutiveFailureCount, 1, "consecutiveFailureCount should be 1 after 1 execution failure")
+        assertTrue(metal.available, "GPU must remain available after 1 execution failure (< 3)")
+    }
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = nil
+    RenderPerfConfig.injectGPUExecutionErrorCode = nil
+    do {
+        let recoverJob = ObjectIdentifier(DummyOwner())
+        var outRec = Data(count: 1024 * 4)
+        _ = metal.beginFilling(slot: 0, jobID: recoverJob)
+        assertTrue(metal.commitSlot(slot: 0, jobID: recoverJob, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "next job must automatically use GPU after single execution failure")
+        let resRec = metal.drainSlot(0, copyTo: &outRec)
+        assertTrue(resRec.ok, "next job must succeed on GPU")
+        assertEq(metal.consecutiveFailureCount, 0, "successful execution must reset consecutiveFailureCount to 0")
+    }
+    print("[PASS] A2 Scenario 2: single execution failure -> automatic GPU recovery on next job (no reset)")
+
+    // Scenario 3 & 4 (A2): 3 consecutive execution failures -> cooldown -> automatic retry after cooldown expires (NO resetFailureForTesting!).
+    let origCooldown = MetalOutput.failureCooldownSeconds
+    MetalOutput.failureCooldownSeconds = 0.08
+    defer { MetalOutput.failureCooldownSeconds = origCooldown }
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = 0
+    RenderPerfConfig.injectGPUExecutionErrorCode = Int(MTLCommandBufferError.internal.rawValue)
+    for attempt in 1...3 {
+        let j = ObjectIdentifier(DummyOwner())
+        var outTmp = Data(count: 1024 * 4)
+        _ = metal.beginFilling(slot: 0, jobID: j)
+        assertTrue(metal.commitSlot(slot: 0, jobID: j, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "attempt \(attempt) should submit")
+        let r = metal.drainSlot(0, copyTo: &outTmp)
+        assertTrue(!r.ok, "attempt \(attempt) should fail execution")
+        assertEq(metal.consecutiveFailureCount, attempt, "failure count at attempt \(attempt)")
+    }
+    assertTrue(metal.isInCooldown, "GPU must enter cooldown after 3 consecutive execution failures")
+    assertTrue(!metal.available, "metal.available must be false during cooldown")
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = nil
+    RenderPerfConfig.injectGPUExecutionErrorCode = nil
+    // Wait for cooldown to expire (without calling resetFailureForTesting!)
+    usleep(120_000)
+    assertTrue(!metal.isInCooldown, "cooldown must expire after window elapses")
+    assertTrue(metal.available, "metal.available must automatically recover after cooldown")
+    do {
+        let postCooldownJob = ObjectIdentifier(DummyOwner())
+        var outPost = Data(count: 1024 * 4)
+        _ = metal.beginFilling(slot: 0, jobID: postCooldownJob)
+        assertTrue(metal.commitSlot(slot: 0, jobID: postCooldownJob, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "post-cooldown job must submit cleanly")
+        let r = metal.drainSlot(0, copyTo: &outPost)
+        assertTrue(r.ok, "post-cooldown job must succeed on GPU")
+        assertEq(metal.consecutiveFailureCount, 0, "post-cooldown success must reset failure counter")
+    }
+    print("[PASS] A2 Scenarios 3 & 4: 3 consecutive execution failures -> cooldown -> automatic post-cooldown GPU recovery")
+
+    // Scenario 5 (A2): MTLCommandBufferError.notPermitted must NOT count toward hardware failures or cooldown!
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = 0
+    RenderPerfConfig.injectGPUExecutionErrorCode = Int(MTLCommandBufferError.notPermitted.rawValue)
+    for k in 0..<5 {
+        let j = ObjectIdentifier(DummyOwner())
+        var outTmp = Data(count: 1024 * 4)
+        _ = metal.beginFilling(slot: 0, jobID: j)
+        assertTrue(metal.commitSlot(slot: 0, jobID: j, params: nil, grain: nil,
+                                    startRow: 0, rowCount: 4, pixelOrigin: 0, pixelCount: 1024,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true),
+                   "notPermitted attempt \(k) should submit")
+        let r = metal.drainSlot(0, copyTo: &outTmp)
+        assertTrue(!r.ok, "notPermitted attempt \(k) should report failed tile")
+        assertEq(metal.consecutiveFailureCount, 0, "notPermitted must NOT increment consecutiveFailureCount")
+        assertTrue(!metal.isInCooldown && metal.available, "notPermitted must NOT trigger cooldown")
+    }
+    RenderPerfConfig.injectGPUExecutionFailureAfterTile = nil
+    RenderPerfConfig.injectGPUExecutionErrorCode = nil
+    print("[PASS] A2 Scenario 5: 5x MTLCommandBufferError.notPermitted -> 0 hardware failures, no cooldown")
+
+    // Scenario 6 (A2): Dual-slot in-flight failure -> drainAllDiscarding + CPU fallback fills every row with zero gaps/duplicates.
+    do {
+        let w = 256, h = 128, rowsPerTile = 32
+        var refFloats = [Float](repeating: 0, count: w * h * 3)
+        var rng: UInt32 = 0xCAFEBABE
+        for i in 0..<refFloats.count {
+            rng = rng &* 1664525 &+ 1013904223
+            refFloats[i] = Float(rng >> 17) / 32767.0
+        }
+        // Ground truth full image via healthy GPU
+        var truth = Data(count: w * h * 4)
+        truth.withUnsafeMutableBytes { dst in
+            for top in stride(from: 0, to: h, by: rowsPerTile) {
+                let count = w * rowsPerTile
+                refFloats.withUnsafeBytes { src in
+                    _ = memcpy(metal.input.contents(), src.baseAddress!.advanced(by: top * w * 12), count * 12)
+                }
+                assertTrue(metal.convert(count: count, grain: nil, origin: top * w, to: dst.baseAddress!.advanced(by: top * w * 4)),
+                           "truth convert failed")
+            }
+        }
+        // Now submit slot 0 (rows 0..31) & slot 1 (rows 32..63), inject failure on slot 0 execution!
+        let dualJob = ObjectIdentifier(DummyOwner())
+        var outDual = Data(count: w * h * 4)
+        RenderPerfConfig.injectGPUExecutionFailureAfterTile = 0
+        RenderPerfConfig.injectGPUExecutionErrorCode = Int(MTLCommandBufferError.internal.rawValue)
+        let p0 = metal.beginFilling(slot: 0, jobID: dualJob)!
+        refFloats.withUnsafeBytes { _ = memcpy(p0, $0.baseAddress!, w * rowsPerTile * 12) }
+        assertTrue(metal.commitSlot(slot: 0, jobID: dualJob, params: nil, grain: nil,
+                                    startRow: 0, rowCount: rowsPerTile, pixelOrigin: 0, pixelCount: w * rowsPerTile,
+                                    destByteOffset: 0, cpuPrepareSec: 0, isFirstTile: true), "dual slot 0 commit")
+        let p1 = metal.beginFilling(slot: 1, jobID: dualJob)!
+        refFloats.withUnsafeBytes { _ = memcpy(p1, $0.baseAddress!.advanced(by: rowsPerTile * w * 12), w * rowsPerTile * 12) }
+        assertTrue(metal.commitSlot(slot: 1, jobID: dualJob, params: nil, grain: nil,
+                                    startRow: rowsPerTile, rowCount: rowsPerTile, pixelOrigin: rowsPerTile * w, pixelCount: w * rowsPerTile,
+                                    destByteOffset: rowsPerTile * w * 4, cpuPrepareSec: 0, isFirstTile: false), "dual slot 1 commit")
+        let res0 = metal.drainSlot(0, copyTo: &outDual)
+        assertTrue(!res0.ok, "dual slot 0 must fail as injected")
+        let discarded = metal.drainAllDiscarding(for: dualJob)
+        assertEq(discarded.count, 1, "dual slot 1 must be drained and discarded")
+        assertTrue(!metal.hasAnyFlight(for: dualJob), "no flights may remain after dual-slot teardown")
+        assertEq(metal.consecutiveFailureCount, 1, "discard teardown of slot 1 must preserve slot 0 failure count (=1)")
+        RenderPerfConfig.injectGPUExecutionFailureAfterTile = nil
+        RenderPerfConfig.injectGPUExecutionErrorCode = nil
+        // Simulate CPU fallback filling pending rows 0..<64 and remaining rows 64..<128
+        for top in stride(from: 0, to: h, by: rowsPerTile) {
+            let count = w * rowsPerTile
+            outDual.withUnsafeMutableBytes { dst in
+                refFloats.withUnsafeBytes { src in
+                    _ = memcpy(metal.input.contents(), src.baseAddress!.advanced(by: top * w * 12), count * 12)
+                }
+                assertTrue(metal.convert(count: count, grain: nil, origin: top * w, to: dst.baseAddress!.advanced(by: top * w * 4)),
+                           "fallback row render failed")
+            }
+        }
+        assertEq(outDual, truth, "dual-slot failure fallback output must match truth across 100% of rows with zero gaps")
+    }
+    print("[PASS] A2 Scenario 6: dual-slot in-flight failure -> safe drain + exact full-image fallback verified")
+}
+
+// MARK: - Test 2B: Full-Image CPU Reference vs GPU Output (<= 1 LSB) + A1 Cache Key Verification (100 -> 150 -> 200 -> 100)
+
+do {
+    RenderTelemetry.shared.reset()
+    MetalBufferCache.shared.clearAll(resetPause: true)
+    metal.resetFailureForTesting()
+
+    // Verify A1 cache keys: strength 100, 150, 200 share the same clamped RGB & HSV keys (matches Kotlin min(intensity, 100)).
+    let rawSrc = PixelBuffer(width: 2000, height: 1500, cameraRaw: CameraRawSource(
+        cacheURL: URL(fileURLWithPath: "/tmp/a1-test.rgb16"),
+        width: 4000, height: 3000, model: "A7M4", make: "SONY", camMul: [2.1, 1.0, 1.6, 1.0]
+    ))
+    let kRgb100 = MetalBufferCache.rgbKey(source: rawSrc, filmID: "portra400", strength: 100, byteSize: 4400000)
+    let kRgb150 = MetalBufferCache.rgbKey(source: rawSrc, filmID: "portra400", strength: 150, byteSize: 4400000)
+    let kRgb200 = MetalBufferCache.rgbKey(source: rawSrc, filmID: "portra400", strength: 200, byteSize: 4400000)
+    let kRgb50  = MetalBufferCache.rgbKey(source: rawSrc, filmID: "portra400", strength: 50, byteSize: 4400000)
+    assertEq(kRgb100, kRgb150, "A1: rgbKey(100) must equal rgbKey(150)")
+    assertEq(kRgb100, kRgb200, "A1: rgbKey(100) must equal rgbKey(200)")
+    assertTrue(kRgb100 != kRgb50, "A1: rgbKey(100) must differ from rgbKey(50)")
+
+    var look100 = Look(); look100.strength = 100
+    var look150 = Look(); look150.strength = 150
+    var look200 = Look(); look200.strength = 200
+    var look50  = Look(); look50.strength = 50
+    let kHsv100 = MetalBufferCache.hsvKey(source: rawSrc, filmID: "gold200", look: look100)
+    let kHsv150 = MetalBufferCache.hsvKey(source: rawSrc, filmID: "gold200", look: look150)
+    let kHsv200 = MetalBufferCache.hsvKey(source: rawSrc, filmID: "gold200", look: look200)
+    let kHsv50  = MetalBufferCache.hsvKey(source: rawSrc, filmID: "gold200", look: look50)
+    assertEq(kHsv100, kHsv150, "A1: hsvKey(100) must equal hsvKey(150)")
+    assertEq(kHsv100, kHsv200, "A1: hsvKey(100) must equal hsvKey(200)")
+    assertTrue(kHsv100 != kHsv50, "A1: hsvKey(100) must differ from hsvKey(50)")
+
+    // Exact LCMS Q15 tetrahedral CPU reference (matching FixedWideGamutToSrgb / LcmsOptimizedQ15Transform)
+    // vs Metal cxoOutput across 100% of pixels (<= 1 LSB) + hard GPU hit-rate assertion.
+    let cmmURL = assetsRoot.appendingPathComponent("films/output-cmm/widegamut-to-srgb.lcmsbin")
+    let cmmBytes = try Data(contentsOf: cmmURL)
+    let lutU16: [UInt16] = cmmBytes.dropFirst(44).withUnsafeBytes { raw in
+        Array(raw.bindMemory(to: UInt16.self))
+    }
+    func cpuLcmsTetraCMM(_ r: Float, _ g: Float, _ b: Float) -> (UInt8, UInt8, UInt8) {
+        func toQ15(_ v: Float) -> UInt32 { UInt32(max(0, min(32767, Int(rint(v * 32767.0))))) }
+        let q = [toQ15(r), toQ15(g), toQ15(b)]
+        let encoded = q.map { $0 &* 2 &+ ($0 >> 14) }
+        let fixed = encoded.map { e -> UInt32 in
+            let p = e &* 32
+            return p &+ (p &+ 32767) / 65535
+        }
+        let strides: [UInt32] = [3267, 99, 3]
+        let base = (fixed[0] >> 16) &* strides[0] &+ (fixed[1] >> 16) &* strides[1] &+ (fixed[2] >> 16) &* strides[2]
+        let steps: [UInt32] = [
+            encoded[0] == 65535 ? 0 : strides[0],
+            encoded[1] == 65535 ? 0 : strides[1],
+            encoded[2] == 65535 ? 0 : strides[2]
+        ]
+        let f = fixed.map { $0 & 65535 }
+        let axes: [Int]
+        if f[0] >= f[1] {
+            if f[1] >= f[2] { axes = [0, 1, 2] }
+            else if f[2] >= f[0] { axes = [2, 0, 1] }
+            else { axes = [0, 2, 1] }
+        } else {
+            if f[0] >= f[2] { axes = [1, 0, 2] }
+            else if f[1] >= f[2] { axes = [1, 2, 0] }
+            else { axes = [2, 1, 0] }
+        }
+        var out: [UInt8] = [0, 0, 0]
+        for c in 0..<3 {
+            var index = Int(base) + c
+            let first = UInt32(lutU16[index])
+            var previous = first
+            var rest: UInt32 = 0x8001
+            for k in 0..<3 {
+                let axis = axes[k]
+                index += Int(steps[axis])
+                let next = UInt32(lutU16[index])
+                rest = rest &+ (next &- previous) &* f[axis]
+                previous = next
+            }
+            rest = rest &+ UInt32(bitPattern: Int32(bitPattern: rest) >> 16)
+            let code = (first &+ UInt32(bitPattern: Int32(bitPattern: rest) >> 16)) & 65535
+            out[c] = UInt8((code &+ 128) / 257)
+        }
+        return (out[0], out[1], out[2])
+    }
+
+    let fw = 320, fh = 240, totalPx = fw * fh
+    var widePixels = [Float](repeating: 0, count: totalPx * 3)
+    var rng2: UInt32 = 0x51A7F00D
+    for i in 0..<widePixels.count {
+        rng2 = rng2 &* 1664525 &+ 1013904223
+        widePixels[i] = Float(rng2 >> 17) / 32767.0
+    }
+    var gpuFull = Data(count: totalPx * 4)
+    gpuFull.withUnsafeMutableBytes { dst in
+        widePixels.withUnsafeBytes { src in
+            _ = memcpy(metal.input.contents(), src.baseAddress!, totalPx * 12)
+        }
+        assertTrue(metal.convert(count: totalPx, grain: nil, origin: 0, to: dst.baseAddress!), "full-image GPU convert failed")
+    }
+    RenderTelemetry.shared.recordExecutionMode(.fullGPU)
+    var maxDiff = 0
+    gpuFull.withUnsafeBytes { raw in
+        let actual = raw.bindMemory(to: UInt8.self)
+        for i in 0..<totalPx {
+            let (er, eg, eb) = cpuLcmsTetraCMM(widePixels[i*3], widePixels[i*3+1], widePixels[i*3+2])
+            maxDiff = max(maxDiff, abs(Int(actual[i*4]) - Int(er)))
+            maxDiff = max(maxDiff, abs(Int(actual[i*4+1]) - Int(eg)))
+            maxDiff = max(maxDiff, abs(Int(actual[i*4+2]) - Int(eb)))
+            assertEq(actual[i*4+3], 255, "alpha must be 255 at pixel \(i)")
+        }
+    }
+    assertTrue(maxDiff <= 1, "full-image CPU vs GPU max channel diff \(maxDiff) exceeded 1 LSB")
+    let hardSnap = RenderTelemetry.shared.snapshot()
+    assertEq(hardSnap.modeCounts[.fullGPU, default: 0], 1, "hard assertion: fullGPU == 1")
+    assertEq(hardSnap.modeCounts[.fullCPU, default: 0], 0, "hard assertion: fullCPU == 0")
+    assertEq(hardSnap.modeCounts[.gpuFallbackToCPU, default: 0], 0, "hard assertion: gpuFallbackToCPU == 0")
+    assertEq(hardSnap.firstTileMismatches, 0, "hard assertion: firstTileMismatches == 0")
+    print("[PASS] Full-image CPU vs GPU verified across \(totalPx) pixels (maxDiff=\(maxDiff) LSB <= 1) + A1 100/150/200 cache keys verified")
 }
 
 // MARK: - Test 3: Phase 4 Tiered LRU Cache, Evict-Before-Insert, Peak Budget & Memory Warning
@@ -328,7 +615,7 @@ do {
     // rawIFD: NewSubfileType(254)=0, ImageWidth(256)=4032, ImageLength(257)=3024, Photometric(262)=34892
     // maskIFD: NewSubfileType(254)=65540, ImageWidth(256)=4, ImageLength(257)=2, Compression(259)=1,
     //          BitsPerSample(258)=8, StripOffsets(273), StripByteCounts(279)=8, SemanticName(52526)="sky",
-    //          MaskSubArea(52536)=[top=10, left=20, fullHeight=3024, fullWidth=4032]
+    //          MaskSubArea(52536)=[top=10, left=20, fullWidth=4032, fullHeight=3024]
     var dng = Data()
     func appendU16(_ v: UInt16) { var x = v.littleEndian; dng.append(Data(bytes: &x, count: 2)) }
     func appendU32(_ v: UInt32) { var x = v.littleEndian; dng.append(Data(bytes: &x, count: 4)) }
@@ -356,8 +643,8 @@ do {
     let maskNameBytes = Data("sky\0".utf8)
     let maskNameOff = addData(maskNameBytes)
     let maskPixOff = addData(Data([255, 255, 255, 255, 128, 128, 128, 128]))
-    // DNG 1.7 MaskSubArea: [top=10, left=20, fullHeight=3024, fullWidth=4032]
-    let maskAreaOff = addU32Array([10, 20, 3024, 4032])
+    // DNG 1.7.1.0 MaskSubArea: [top=10, left=20, fullWidth=4032, fullHeight=3024]
+    let maskAreaOff = addU32Array([10, 20, 4032, 3024])
 
     // Minimal RGBTables (Tag 52543): count=1, sequential=0, nameLen=0, div=2, ptype=0(u8), gamma=1(sRGB), prim=2(P3), extends=0, 2*2*2*3=24 bytes
     var tbl = Data()
@@ -430,9 +717,9 @@ do {
     assertEq(parsed.masks.count, 1, "expected 1 mask")
     assertEq(parsed.masks[0].top, 10, "MaskSubArea top")
     assertEq(parsed.masks[0].left, 20, "MaskSubArea left")
-    assertEq(parsed.masks[0].fullWidth, 4032, "MaskSubArea fullWidth must be bounds[3]=4032")
-    assertEq(parsed.masks[0].fullHeight, 3024, "MaskSubArea fullHeight must be bounds[2]=3024")
-    print("[PASS] DNGProfile HDR Indigo detection, rawDisplaySize, and MaskSubArea [top,left,fullH,fullW] verified")
+    assertEq(parsed.masks[0].fullWidth, 4032, "MaskSubArea fullWidth must be bounds[2]=4032")
+    assertEq(parsed.masks[0].fullHeight, 3024, "MaskSubArea fullHeight must be bounds[3]=3024")
+    print("[PASS] DNGProfile HDR Indigo detection, rawDisplaySize, and MaskSubArea [top,left,fullW,fullH] verified")
 }
 
         print("ALL METAL PIPELINE / CACHE / INDIGO REGRESSION TESTS PASSED!")

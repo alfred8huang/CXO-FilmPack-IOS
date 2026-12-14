@@ -15,14 +15,48 @@ enum IndigoRender {
                                            -0.008565, -0.153273, 1.161838]
 
     private static let linearSRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    private static let cpuContext = CIContext(options: [
+        .workingColorSpace: linearSRGB,
+        .workingFormat: CIFormat.RGBAf.rawValue,
+        .cacheIntermediates: false
+    ])
+    /// Optional library override for standalone macOS regression tests that compile `IndigoRender.metal` at runtime.
+    nonisolated(unsafe) static var customMetalLibrary: MTLLibrary? = nil
+
+    static func clearCaches() {
+        cpuContext.clearCaches()
+    }
+
+    private static func applyOrientation(_ image: CIImage, profile: DNGProfile) -> CIImage {
+        var img = image
+        if let o = CGImagePropertyOrientation(rawValue: UInt32(profile.orientation)), o != .up {
+            img = img.oriented(o)
+            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
+        }
+        return img
+    }
+
+    private static func filteredTables(for profile: DNGProfile, applyRGBTables: Bool) -> [DNGProfile.RGBTable] {
+        guard applyRGBTables else { return [] }
+        return profile.tables.filter { table in
+            (0...4).contains(table.primaries) && (0...4).contains(table.gamma)
+                && (table.name.isEmpty || profile.masks.contains { $0.name == table.name })
+        }
+    }
 
     // MARK: 逐像素处理（优先 Metal Compute Shader，不可用时回退 CPU）
 
-    static func process(_ input: CIImage, profile: DNGProfile) -> CIImage? {
-        if let metalOut = processMetal(input, profile: profile) {
+    static func process(_ input: CIImage, profile: DNGProfile, applyRGBTables: Bool = false) -> CIImage? {
+        let bounds = input.extent.integral
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let validTables = filteredTables(for: profile, applyRGBTables: applyRGBTables)
+        if profile.gainMap == nil && validTables.isEmpty {
+            return applyOrientation(input, profile: profile)
+        }
+        if let metalOut = processMetal(input, profile: profile, applyRGBTables: applyRGBTables) {
             return metalOut
         }
-        return processCPU(input, profile: profile)
+        return processCPU(input, profile: profile, applyRGBTables: applyRGBTables)
     }
 
     private struct IndigoUniforms {
@@ -72,12 +106,33 @@ enum IndigoRender {
     }
 
     private final class IndigoKernel: CIImageProcessorKernel {
-        static let pipeline: MTLComputePipelineState? = {
+        private static let defaultPipeline: MTLComputePipelineState? = {
             guard let dev = MTLCreateSystemDefaultDevice(),
                   let lib = dev.makeDefaultLibrary(),
                   let fn = lib.makeFunction(name: "indigoProcess") else { return nil }
             return try? dev.makeComputePipelineState(function: fn)
         }()
+
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var cachedCustomLibID: ObjectIdentifier?
+        nonisolated(unsafe) private static var cachedCustomPipeline: MTLComputePipelineState?
+
+        static var pipeline: MTLComputePipelineState? {
+            if let customLib = IndigoRender.customMetalLibrary {
+                let id = ObjectIdentifier(customLib)
+                lock.lock()
+                defer { lock.unlock() }
+                if cachedCustomLibID == id { return cachedCustomPipeline }
+                cachedCustomLibID = id
+                if let fn = customLib.makeFunction(name: "indigoProcess") {
+                    cachedCustomPipeline = try? customLib.device.makeComputePipelineState(function: fn)
+                } else {
+                    cachedCustomPipeline = nil
+                }
+                return cachedCustomPipeline
+            }
+            return defaultPipeline
+        }
 
         override class var outputFormat: CIFormat { .RGBAf }
         override class func formatForInput(at input: Int32) -> CIFormat { .RGBAf }
@@ -126,48 +181,72 @@ enum IndigoRender {
         }
     }
 
-    private static func processMetal(_ input: CIImage, profile: DNGProfile) -> CIImage? {
-        guard IndigoKernel.pipeline != nil, let dev = MTLCreateSystemDefaultDevice() else { return nil }
+    static func processMetal(_ input: CIImage, profile: DNGProfile, applyRGBTables: Bool = false) -> CIImage? {
         let bounds = input.extent.integral
         let W = Int(bounds.width), H = Int(bounds.height)
         guard W > 0, H > 0 else { return nil }
 
         let gm = profile.gainMap
+        let validTables = filteredTables(for: profile, applyRGBTables: applyRGBTables)
+        if gm == nil && validTables.isEmpty {
+            return applyOrientation(input, profile: profile)
+        }
+        guard IndigoKernel.pipeline != nil, let dev = MTLCreateSystemDefaultDevice() else { return nil }
+
         let curve: [Float] = [] // CXO applies the display tone curve.
         let crop = profile.cropInActiveArea
         let stepX = Double(crop.width) / Double(W), stepY = Double(crop.height) / Double(H)
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
-
-        let validTables = profile.tables.filter { table in
-            (0...4).contains(table.primaries) && (0...4).contains(table.gamma)
-                && (table.name.isEmpty || profile.masks.contains { $0.name == table.name })
-        }
-        guard gm != nil || !validTables.isEmpty else { return nil }
 
         var metas: [IndigoTableMeta] = []
         var flatTableData: [Float] = []
         var flatMaskData: [Float] = []
         for t in validTables {
             let mask = profile.masks.first { $0.name == t.name }
-            let dataOff = UInt32(flatTableData.count)
+            let maskDims: (width: UInt32, height: UInt32, left: Int32, top: Int32, fullWidth: UInt32, fullHeight: UInt32)?
+            if let mask {
+                guard let mW = UInt32(exactly: mask.width),
+                      let mH = UInt32(exactly: mask.height),
+                      let mLeft = Int32(exactly: mask.left),
+                      let mTop = Int32(exactly: mask.top),
+                      let mFullW = UInt32(exactly: mask.fullWidth),
+                      let mFullH = UInt32(exactly: mask.fullHeight),
+                      mW > 0, mH > 0, mFullW >= mW, mFullH >= mH,
+                      mLeft >= 0, mTop >= 0,
+                      UInt32(mLeft) <= mFullW - mW, UInt32(mTop) <= mFullH - mH else {
+                    continue
+                }
+                maskDims = (mW, mH, mLeft, mTop, mFullW, mFullH)
+            } else {
+                maskDims = nil
+            }
+            guard let divisions = UInt32(exactly: t.divisions),
+                  let gammaType = UInt32(exactly: t.gamma),
+                  let primaries = UInt32(exactly: t.primaries),
+                  let dataOff = UInt32(exactly: flatTableData.count),
+                  let maskOff = UInt32(exactly: flatMaskData.count) else {
+                continue
+            }
             flatTableData.append(contentsOf: t.data)
-            let maskOff = UInt32(flatMaskData.count)
             if let mask { flatMaskData.append(contentsOf: mask.values) }
             metas.append(IndigoTableMeta(
-                divisions: UInt32(t.divisions),
-                gammaType: UInt32(t.gamma),
-                primaries: UInt32(t.primaries),
+                divisions: divisions,
+                gammaType: gammaType,
+                primaries: primaries,
                 extendsGamut: t.extendsGamut ? 1 : 0,
-                hasMask: mask != nil ? 1 : 0,
+                hasMask: maskDims != nil ? 1 : 0,
                 dataOffset: dataOff,
                 maskOffset: maskOff,
-                maskWidth: UInt32(mask?.width ?? 0),
-                maskHeight: UInt32(mask?.height ?? 0),
-                maskLeft: Int32(mask?.left ?? 0),
-                maskTop: Int32(mask?.top ?? 0),
-                maskFullWidth: UInt32(mask?.fullWidth ?? 1),
-                maskFullHeight: UInt32(mask?.fullHeight ?? 1)
+                maskWidth: maskDims?.width ?? 0,
+                maskHeight: maskDims?.height ?? 0,
+                maskLeft: maskDims?.left ?? 0,
+                maskTop: maskDims?.top ?? 0,
+                maskFullWidth: maskDims?.fullWidth ?? 1,
+                maskFullHeight: maskDims?.fullHeight ?? 1
             ))
+        }
+        if gm == nil && metas.isEmpty {
+            return applyOrientation(input, profile: profile)
         }
 
         func makeBuffer<T>(_ array: [T]) -> MTLBuffer? {
@@ -210,41 +289,68 @@ enum IndigoRender {
             "tableData": tableDataBuf,
             "maskData": maskDataBuf
         ]
-        guard var img = try? IndigoKernel.apply(withExtent: bounds, inputs: [input], arguments: args) else { return nil }
-        if let o = CGImagePropertyOrientation(rawValue: UInt32(profile.orientation)), o != .up {
-            img = img.oriented(o)
-            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
-        }
-        return img
+        guard let img = try? IndigoKernel.apply(withExtent: bounds, inputs: [input], arguments: args) else { return nil }
+        return applyOrientation(img, profile: profile)
     }
 
-    private static func processCPU(_ input: CIImage, profile: DNGProfile) -> CIImage? {
+    static func processCPU(_ input: CIImage, profile: DNGProfile, applyRGBTables: Bool = false) -> CIImage? {
         let bounds = input.extent.integral
         let W = Int(bounds.width), H = Int(bounds.height)
         guard W > 0, H > 0 else { return nil }
-        let rowBytes = W * 16
-        var pixels = Data(count: rowBytes * H)
         let gm = profile.gainMap
+        let tables: [TableTransform] = applyRGBTables ? profile.tables.compactMap { table -> TableTransform? in
+            guard (0...4).contains(table.primaries), (0...4).contains(table.gamma) else { return nil }
+            let mask = profile.masks.first { $0.name == table.name }
+            if let mask {
+                guard let mW = UInt32(exactly: mask.width),
+                      let mH = UInt32(exactly: mask.height),
+                      let mLeft = Int32(exactly: mask.left),
+                      let mTop = Int32(exactly: mask.top),
+                      let mFullW = UInt32(exactly: mask.fullWidth),
+                      let mFullH = UInt32(exactly: mask.fullHeight),
+                      mW > 0, mH > 0, mFullW >= mW, mFullH >= mH,
+                      mLeft >= 0, mTop >= 0,
+                      UInt32(mLeft) <= mFullW - mW, UInt32(mTop) <= mFullH - mH else {
+                    return nil
+                }
+            } else {
+                guard table.name.isEmpty else { return nil }
+            }
+            return TableTransform(table: table, mask: mask)
+        } : []
+        if gm == nil && tables.isEmpty {
+            return applyOrientation(input, profile: profile)
+        }
+        let rowBytes = W * 16
+        guard var pixels = PixelBuffer.fileBackedBitmap(count: rowBytes * H) else { return nil }
         let gmGamma = gm.map { PowLUT(gamma: $0.gamma) }
         let crop = profile.cropInActiveArea
         let stepX = Double(crop.width) / Double(W), stepY = Double(crop.height) / Double(H)
         let startX = Double(crop.minX) + 0.5 * stepX, startY = Double(crop.minY) + 0.5 * stepY
-        let tables = profile.tables.compactMap { table -> TableTransform? in
-            guard (0...4).contains(table.primaries), (0...4).contains(table.gamma) else { return nil }
-            let mask = profile.masks.first { $0.name == table.name }
-            guard table.name.isEmpty || mask != nil else { return nil }
-            return TableTransform(table: table, mask: mask)
-        }
-        guard gm != nil || !tables.isEmpty else { return nil }
         let masked = tables.filter { !$0.table.name.isEmpty }
         let background = tables.first { $0.table.name.isEmpty }
         let sequential = profile.compositeSequential
         let a = srgbToPP, b = ppToSRGB
 
-        pixels.withUnsafeMutableBytes { bytes in
-            CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAf.rawValue]).render(input, toBitmap: bytes.baseAddress!, rowBytes: rowBytes,
-                                           bounds: bounds, format: .RGBAf, colorSpace: linearSRGB)
+        let renderedOK: Bool = pixels.withUnsafeMutableBytes { bytes in
+            guard let basePtr = bytes.baseAddress else { return false }
+            let destination = CIRenderDestination(
+                bitmapData: basePtr,
+                width: W,
+                height: H,
+                bytesPerRow: rowBytes,
+                format: .RGBAf
+            )
+            destination.colorSpace = linearSRGB
+            do {
+                let task = try Self.cpuContext.startTask(toRender: input, from: bounds, to: destination, at: .zero)
+                _ = try task.waitUntilCompleted()
+            } catch {
+                return false
+            }
             let base = bytes.bindMemory(to: Float.self).baseAddress!
+            let centerAlpha = base[((H / 2) * W + (W / 2)) * 4 + 3]
+            guard centerAlpha.isFinite && centerAlpha > 0 else { return false }
             DispatchQueue.concurrentPerform(iterations: H) { y in
                 let row = base + y * W * 4
                 // Core Image 位图按从上到下的顺序存行，和 DNG 增益图一致。
@@ -292,14 +398,12 @@ enum IndigoRender {
                     px[3] = 1
                 }
             }
+            return true
         }
+        guard renderedOK else { return nil }
 
-        var img = CIImage(bitmapData: pixels, bytesPerRow: rowBytes, size: CGSize(width: W, height: H), format: .RGBAf, colorSpace: linearSRGB)
-        if let o = CGImagePropertyOrientation(rawValue: UInt32(profile.orientation)), o != .up {
-            img = img.oriented(o)
-            img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
-        }
-        return img
+        let img = CIImage(bitmapData: pixels, bytesPerRow: rowBytes, size: CGSize(width: W, height: H), format: .RGBAf, colorSpace: linearSRGB)
+        return applyOrientation(img, profile: profile)
     }
 
     // MARK: 工具
@@ -458,6 +562,58 @@ enum IndigoRender {
         guard i + 3 < c.count else { return c[c.count - 1] }
         let x0 = c[i], y0 = c[i + 1], x1 = c[i + 2], y1 = c[i + 3]
         return x1 > x0 ? y0 + (y1 - y0) * (x - x0) / (x1 - x0) : y1
+    }
+}
+
+/// Shared CIRAWFilter decoder version candidate ordering & fresh-instance fallback runner.
+enum RawDecoderFallback {
+    /// Returns candidate decoder versions ordered highest-first, falling back to `defaultVersion` last (deduplicated).
+    static func orderedVersions(
+        supported: [CIRAWDecoderVersion],
+        defaultVersion: CIRAWDecoderVersion
+    ) -> [CIRAWDecoderVersion] {
+        let sorted = supported.sorted { a, b in
+            let na = Double(a.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
+            let nb = Double(b.rawValue.prefix { $0.isNumber || $0 == "." }) ?? 0
+            if na != nb { return na > nb }
+            return a.rawValue > b.rawValue
+        }
+        var seen = Set<String>()
+        var result: [CIRAWDecoderVersion] = []
+        for v in sorted where seen.insert(v.rawValue).inserted {
+            result.append(v)
+        }
+        if seen.insert(defaultVersion.rawValue).inserted {
+            result.append(defaultVersion)
+        }
+        return result
+    }
+
+    static func candidates(for filter: CIRAWFilter) -> [CIRAWDecoderVersion] {
+        orderedVersions(supported: filter.supportedDecoderVersions, defaultVersion: filter.decoderVersion)
+    }
+
+    /// Runs `attempt` across `candidates` in order until one succeeds with a non-nil result.
+    /// Invokes `onFailure` after any nil or thrown error before advancing to the next version.
+    static func run<T>(
+        candidates: [CIRAWDecoderVersion],
+        onFailure: (CIRAWDecoderVersion, Error?) -> Void = { _, _ in },
+        attempt: (CIRAWDecoderVersion) throws -> T?
+    ) throws -> (version: CIRAWDecoderVersion, value: T)? {
+        var lastError: Error?
+        for version in candidates {
+            do {
+                if let value = try attempt(version) {
+                    return (version, value)
+                }
+                onFailure(version, nil)
+            } catch {
+                lastError = error
+                onFailure(version, error)
+            }
+        }
+        if let lastError { throw lastError }
+        return nil
     }
 }
 

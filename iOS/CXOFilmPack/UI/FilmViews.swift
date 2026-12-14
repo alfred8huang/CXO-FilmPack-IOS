@@ -4,9 +4,15 @@ struct FilmCard: View {
     @Environment(EditorModel.self) private var model
     let film: FilmEntry
     @State private var thumb: UIImage?
+    @State private var loadedPhotoToken = -1
     var showDetail: (FilmEntry) -> Void = { _ in }
 
     private var selected: Bool { model.selectedFilm?.id == film.id }
+    private var indigoTaskKey: String {
+        model.currentPhoto?.source.isIndigoDNG == true
+            ? "\(model.indigoModeVersion)-\(model.indigoColorMode.rawValue)"
+            : "std"
+    }
 
     var body: some View {
         Button { model.select(film) } label: {
@@ -39,10 +45,21 @@ struct FilmCard: View {
                    systemImage: model.favorites.contains(film.id) ? "star.slash" : "star") { model.toggleFavorite(film) }
             Button("胶片详情", systemImage: "info.circle") { showDetail(film) }
         }
-        .task(id: model.photoToken) {
-            thumb = nil
+        .task(id: "\(model.photoToken)-\(model.backgroundWorkResumeToken)-\(indigoTaskKey)") {
+            let currentToken = model.photoToken
+            if let cached = model.cachedThumbnail(for: film) {
+                thumb = cached
+                loadedPhotoToken = currentToken
+                return
+            }
+            if loadedPhotoToken != currentToken {
+                thumb = nil
+            }
             let image = await model.thumbnail(for: film)
-            if !Task.isCancelled { thumb = image }
+            if !Task.isCancelled, let image {
+                thumb = image
+                loadedPhotoToken = currentToken
+            }
         }
     }
 }
@@ -283,6 +300,7 @@ struct PhotoGridPanel: View {
 
     @State private var kind: Kind = .all
     @State private var filmFilter: String?
+    @State private var isSwipeSelecting = false
     @State private var tileFrames: [UUID: CGRect] = [:]
     @State private var dragMode: DragMode = .idle
 
@@ -298,22 +316,33 @@ struct PhotoGridPanel: View {
         }
     }
 
+    private var filmNamesByID: [String: String] {
+        guard let films = model.runtime?.films else { return [:] }
+        var map: [String: String] = [:]
+        map.reserveCapacity(films.count)
+        for film in films { map[film.id] = film.name }
+        return map
+    }
+
     private var filmOptions: [(id: String, name: String)] {
+        let names = filmNamesByID
         var seen = Set<String>(), out: [(id: String, name: String)] = []
         for photo in model.photos where seen.insert(photo.filmID).inserted {
-            if let film = model.runtime?.films.first(where: { $0.id == photo.filmID }) { out.append((film.id, film.name)) }
+            if let name = names[photo.filmID] { out.append((photo.filmID, name)) }
         }
         return out
     }
 
-    /// Swipe sideways across tiles to select (or, starting on a picked tile, deselect) a run of photos at once;
-    /// a mostly vertical drag is left to scrolling.
+    /// Active only in explicit swipe-select mode (scrolling is locked while active), so dragging
+    /// across tiles in any direction selects or deselects without competing with ScrollView pan gestures.
     private var swipeSelect: some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .named("photoGrid"))
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("photoGrid"))
             .onChanged { value in
                 if dragMode == .idle {
-                    guard abs(value.translation.width) >= abs(value.translation.height),
-                          let start = tile(at: value.startLocation) else { dragMode = .ignored; return }
+                    guard let start = tile(at: value.startLocation) ?? tile(at: value.location) else {
+                        dragMode = .ignored
+                        return
+                    }
                     dragMode = model.selection.contains(start) ? .deselect : .select
                     apply(start)
                 }
@@ -336,40 +365,96 @@ struct PhotoGridPanel: View {
         }
     }
 
-    var body: some View {
-        VStack(spacing: 10) {
-            header
-            filters
-            ScrollView {
-                if visible.isEmpty {
-                    Text("没有符合的照片").font(.footnote).foregroundStyle(.secondary).padding(.top, 40)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: minTile, maximum: 180), spacing: 8)], spacing: 8) {
-                        ForEach(visible) { PhotoGridTile(photo: $0) }
-                    }
-                    .padding(.vertical, 2)
-                    .coordinateSpace(name: "photoGrid")
-                    .onPreferenceChange(TileFrameKey.self) { tileFrames = $0 }
-                    .simultaneousGesture(swipeSelect)
-                }
-            }
-            .overlay(alignment: .top) { feedback.padding(.top, 4) }
-            actionBar
+    private func setSwipeSelecting(_ enabled: Bool) {
+        isSwipeSelecting = enabled
+        if !enabled {
+            tileFrames.removeAll()
+            dragMode = .idle
         }
     }
 
-    private var header: some View {
+    var body: some View {
+        let items = visible
+        let names = filmNamesByID
+        let selection = model.selection
+        let currentID = model.currentID
+        return VStack(spacing: 10) {
+            header(visible: items)
+            filters
+            ScrollView {
+                if items.isEmpty {
+                    Text("没有符合的照片").font(.footnote).foregroundStyle(.secondary).padding(.top, 40)
+                } else {
+                    grid(items: items, filmNames: names, selection: selection, currentID: currentID)
+                }
+            }
+            .scrollDisabled(isSwipeSelecting)
+            .overlay(alignment: .top) { feedback.padding(.top, 4) }
+            actionBar
+        }
+        .onChange(of: items.isEmpty) { _, empty in
+            if empty && isSwipeSelecting { setSwipeSelecting(false) }
+        }
+        .onDisappear {
+            setSwipeSelecting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func grid(items: [Photo], filmNames: [String: String], selection: Set<UUID>, currentID: UUID?) -> some View {
+        let baseGrid = LazyVGrid(columns: [GridItem(.adaptive(minimum: minTile, maximum: 180), spacing: 8)], spacing: 8) {
+            ForEach(items) { photo in
+                PhotoGridTile(
+                    photo: photo,
+                    picked: selection.contains(photo.id),
+                    isCurrent: currentID == photo.id,
+                    filmName: filmNames[photo.filmID],
+                    trackFrame: isSwipeSelecting
+                )
+            }
+        }
+        .padding(.vertical, 2)
+
+        if isSwipeSelecting {
+            baseGrid
+                .coordinateSpace(name: "photoGrid")
+                .onPreferenceChange(TileFrameKey.self) { tileFrames = $0 }
+                .highPriorityGesture(swipeSelect)
+        } else {
+            baseGrid
+        }
+    }
+
+    private func header(visible: [Photo]) -> some View {
         let ids = Set(visible.map(\.id))
         let allVisible = !ids.isEmpty && ids.isSubset(of: model.selection)
-        return HStack(spacing: 14) {
+        return HStack(spacing: 10) {
             Text("已选 \(model.selection.count) / \(model.photos.count)")
                 .font(.headline).monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Spacer(minLength: 0)
+            Button {
+                setSwipeSelecting(!isSwipeSelecting)
+            } label: {
+                Text(isSwipeSelecting ? "退出划选" : "划选")
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(isSwipeSelecting ? Color.accentColor : Color.white.opacity(0.1), in: Capsule())
+                    .foregroundStyle(isSwipeSelecting ? Color.white : Color.primary)
+            }
+            .buttonStyle(.plain)
+            .disabled(ids.isEmpty)
             Button(allVisible ? "全不选" : "全选") {
                 if allVisible { model.selection.subtract(ids) } else { model.selection.formUnion(ids) }
             }
+            .font(.subheadline)
             .disabled(ids.isEmpty)
-            Button("完成") { onClose() }.fontWeight(.semibold)
+            Button("完成") {
+                setSwipeSelecting(false)
+                onClose()
+            }
+            .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -415,7 +500,9 @@ struct PhotoGridPanel: View {
         let film = model.selectedFilm?.name ?? "当前胶片"
         let syncTitle = canSync ? "把 \(film) · \(model.look.strength)% 应用到 \(targets) 张" : "先选中要应用的照片"
         return VStack(spacing: 8) {
-            Text("点选或横向划过连选；标「当前」的这张是设置的来源。")
+            Text(isSwipeSelecting
+                 ? "划选模式：在缩略图上拖动连续选中或取消；退出划选后恢复滚动。"
+                 : "点选照片，或开启「划选」连续多选；标「当前」的这张是设置的来源。")
                 .font(.caption).foregroundStyle(.secondary)
             GlassGroup {
                 VStack(spacing: 10) {
@@ -457,11 +544,12 @@ private struct TileFrameKey: PreferenceKey {
 struct PhotoGridTile: View {
     @Environment(EditorModel.self) private var model
     let photo: Photo
+    let picked: Bool
+    let isCurrent: Bool
+    let filmName: String?
+    let trackFrame: Bool
 
     var body: some View {
-        let picked = model.selection.contains(photo.id)
-        let isCurrent = model.currentID == photo.id
-        let filmName = model.runtime?.films.first { $0.id == photo.filmID }?.name
         Button { model.toggleSelection(photo.id) } label: {
             Color.white.opacity(0.06)
                 .aspectRatio(1, contentMode: .fit)
@@ -510,9 +598,13 @@ struct PhotoGridTile: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
-        .background(GeometryReader { geo in
-            Color.clear.preference(key: TileFrameKey.self, value: [photo.id: geo.frame(in: .named("photoGrid"))])
-        })
+        .background {
+            if trackFrame {
+                GeometryReader { geo in
+                    Color.clear.preference(key: TileFrameKey.self, value: [photo.id: geo.frame(in: .named("photoGrid"))])
+                }
+            }
+        }
         .contextMenu {
             Button("设为当前照片", systemImage: "star.circle") { model.selectPhoto(photo.id) }
             Button("复制设置", systemImage: "doc.on.doc") { model.copySettings(from: photo.id) }

@@ -513,7 +513,7 @@ struct ExportView: View {
     }
 
     private struct PreviewKey: Hashable {
-        let mode: ExportMode, style: WatermarkStyle, orientation: StripOrientation, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>
+        let mode: ExportMode, style: WatermarkStyle, orientation: StripOrientation, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>, indigoMode: IndigoColorMode, renderVersion: Int
     }
 
     private var currentExportSignature: String {
@@ -531,7 +531,7 @@ struct ExportView: View {
                 targetIDs = model.photos.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
             }
         }
-        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)"
+        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(model.indigoColorMode.rawValue)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)"
     }
 
     var body: some View {
@@ -563,7 +563,7 @@ struct ExportView: View {
                 .interactiveDismissDisabled()      // dragging the photo must not pull the sheet down; use 完成
         }
         .task(id: PreviewKey(mode: mode, style: o.style, orientation: o.orientation, format: o.sheetFormat, columns: o.sheetColumns, vertical: o.sheetVertical,
-                             perPhoto: model.photos.map(\.sheetVertical), crops: model.photos.map(\.sheetCrop), photo: model.currentID, count: model.photos.count, picked: model.selection)) {
+                             perPhoto: model.photos.map(\.sheetVertical), crops: model.photos.map(\.sheetCrop), photo: model.currentID, count: model.photos.count, picked: model.selection, indigoMode: model.indigoColorMode, renderVersion: model.renderVersion)) {
             try? await Task.sleep(nanoseconds: 80_000_000)
             if Task.isCancelled { return }
             let image = await model.exportPreview(mode: mode, options: model.exportOptions)
@@ -660,6 +660,7 @@ struct ExportView: View {
             }
 
             PanelSection(title: "导出") {
+                let hasFreshExport = !m.exportedURLs.isEmpty && m.exportSignature == currentExportSignature
                 if m.isExporting {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 10) {
@@ -678,7 +679,6 @@ struct ExportView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    let hasFreshExport = !m.exportedURLs.isEmpty && m.exportSignature == currentExportSignature
                     GlassTextButton(title: hasFreshExport ? "重新渲染" : "渲染并导出", systemName: "wand.and.stars", prominent: true) {
                         m.startExport(mode: mode, scope: effectiveScope, signature: currentExportSignature)
                     }
@@ -690,7 +690,7 @@ struct ExportView: View {
                         .foregroundStyle(status.ok ? Color.green : Color.orange)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if !m.exportedURLs.isEmpty, !m.isExporting {
+                if hasFreshExport, !m.isExporting {
                     HStack(spacing: 10) {
                         ShareLink(items: m.exportedURLs) { Label("分享 / 存到文件", systemImage: "square.and.arrow.up").font(.subheadline.weight(.semibold)) }
                             .id(m.exportedURLs)
@@ -943,9 +943,13 @@ struct SettingsView: View {
                 Section {
                     LabeledContent("相机 RAW", value: "LibRaw · 机身标定")
                     LabeledContent("ProRAW", value: "Core Image · 线性浮点")
-                    LabeledContent("Indigo DNG", value: "Core Image + Adobe 增益图与色彩表")
+                    Picker("Indigo DNG", selection: $m.indigoColorMode) {
+                        ForEach(IndigoColorMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
                 } header: { Text("RAW 处理管线") } footer: {
-                    Text("手机 DNG 优先使用系统支持的最高 RAW 解码版本。相机 RAW 需要对应机身标定。")
+                    Text("线性直通仅应用增益图并保留完整高光宽容度，适合套用 CXO 胶片与精修；Adobe 原厂色彩保留 Indigo 内置色彩表与语义蒙版（SDR 直出观感）。手机 DNG 按支持版本由高到低自动回退解码；相机 RAW 需要对应机身标定。")
                 }
                 Section {
                     if model.modelSpecs.isEmpty {

@@ -70,6 +70,74 @@ struct Photo: Identifiable {
     var rawRoute: RawRoute = .standard
 }
 
+/// Bounded LRU cache for small rendered film-preview thumbnails (`UIImage`), preventing unbounded
+/// cross-photo accumulation on 8 GB iPads. Accessed exclusively on `MainActor`.
+struct ThumbLRUCache {
+    let maxCount: Int
+    private var storage: [String: UIImage] = [:]
+    private var order: [String] = [] // oldest at index 0, newest at end
+
+    init(maxCount: Int = 120) {
+        self.maxCount = max(1, maxCount)
+    }
+
+    var count: Int { storage.count }
+
+    var estimatedBytes: Int {
+        storage.values.reduce(0) { acc, img in
+            guard let cg = img.cgImage else { return acc }
+            return acc + cg.bytesPerRow * cg.height
+        }
+    }
+
+    mutating func get(_ key: String) -> UIImage? {
+        guard let image = storage[key] else { return nil }
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+            order.append(key)
+        }
+        return image
+    }
+
+    func peek(_ key: String) -> UIImage? {
+        storage[key]
+    }
+
+    mutating func set(_ key: String, image: UIImage) {
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        storage[key] = image
+        order.append(key)
+        while storage.count > maxCount, let oldest = order.first {
+            order.removeFirst()
+            storage.removeValue(forKey: oldest)
+        }
+    }
+
+    mutating func removeValues(withPrefix prefix: String) {
+        storage = storage.filter { !$0.key.hasPrefix(prefix) }
+        order.removeAll { $0.hasPrefix(prefix) }
+    }
+
+    mutating func removeAll() {
+        storage.removeAll()
+        order.removeAll()
+    }
+}
+
+/// Complete snapshot of editor + pool + Metal + OS physical memory holdings for diagnostics & regression tests.
+struct EditorMemoryDiagnostics: Sendable {
+    let processFootprint: ProcessMemoryFootprint
+    let sourcePool: SourceImageBufferPool.Stats
+    let previewBufferBytes: Int
+    let photoThumbBytes: Int
+    let filmThumbCacheCount: Int
+    let filmThumbCacheBytes: Int
+    let metalCacheBytes: Int
+    let metalPeakBytes: Int
+}
+
 @MainActor @Observable
 final class EditorModel {
     var runtime: FilmRuntime?
@@ -119,9 +187,24 @@ final class EditorModel {
         }
     }
     let cameraRawPipeline = RawPipeline.original.rawValue
+    private(set) var indigoModeVersion: UInt64 = 0
+    var indigoColorMode: IndigoColorMode = {
+        if let raw = UserDefaults.standard.string(forKey: "indigoColorMode"),
+           let mode = IndigoColorMode(rawValue: raw) {
+            return mode
+        }
+        return .linear
+    }() {
+        didSet {
+            guard indigoColorMode != oldValue else { return }
+            UserDefaults.standard.set(indigoColorMode.rawValue, forKey: "indigoColorMode")
+            handleIndigoColorModeChange()
+        }
+    }
 
     var isExporting = false
     var isSavingToPhotos = false
+    var backgroundWorkResumeToken = 0
     var exportProgress = ""
     var exportStageLabel = ""
     var exportStageFraction: Double? = nil
@@ -184,11 +267,26 @@ final class EditorModel {
     @ObservationIgnored private var renderTask: Task<Void, Never>?
     @ObservationIgnored private var renderGeneration = 0
     @ObservationIgnored private let queue = RenderQueue()      // the only place rendering happens
-    @ObservationIgnored private var thumbs: [String: UIImage] = [:]
+    @ObservationIgnored private var thumbs = ThumbLRUCache(maxCount: 120)
+    @ObservationIgnored private var isBackgroundWorkPaused = false
+    @ObservationIgnored private var deferredStripIDs: Set<UUID> = []
+    @ObservationIgnored private var pendingStripRefreshAfterDecode: Set<UUID> = []
+    @ObservationIgnored private var activeDecodeToken: UUID?
+    @ObservationIgnored private var activeDecodePhotoID: UUID?
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
 
     init() {
         reloadModelInventory()
         look.denoise.model = preferredDenoiseModelID
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryWarning()
+            }
+        }
         PhotoLibraryStore.shared.setSaveEventHandler { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -219,6 +317,61 @@ final class EditorModel {
             }
         } catch {
             startupError = error.localizedDescription
+        }
+    }
+
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+
+    func handleMemoryWarning() {
+        thumbs.removeAll()
+        queue.requestMemoryReclaim()
+        MetalBufferCache.shared.handleMemoryWarning()
+    }
+
+    func memoryDiagnostics() -> EditorMemoryDiagnostics {
+        let photoThumbBytes = photos.reduce(0) { acc, photo in
+            var total = acc + (photo.thumb?.data.count ?? 0)
+            if let cg = photo.originalThumb?.cgImage { total += cg.bytesPerRow * cg.height }
+            if let cg = photo.stripImage?.cgImage { total += cg.bytesPerRow * cg.height }
+            if let cg = photo.placeholder?.cgImage { total += cg.bytesPerRow * cg.height }
+            return total
+        }
+        let metalSnap = RenderTelemetry.shared.snapshot()
+        return EditorMemoryDiagnostics(
+            processFootprint: ProcessMemoryFootprint.current(),
+            sourcePool: SourceImageBufferPool.shared.stats(),
+            previewBufferBytes: previewBuffer?.data.count ?? 0,
+            photoThumbBytes: photoThumbBytes,
+            filmThumbCacheCount: thumbs.count,
+            filmThumbCacheBytes: thumbs.estimatedBytes,
+            metalCacheBytes: metalSnap.memory.totalBytes,
+            metalPeakBytes: metalSnap.peakTotalBytes
+        )
+    }
+
+    private func beginExportBackgroundPause() {
+        isBackgroundWorkPaused = true
+        queue.cancel(keyPrefix: "thumb-")
+        queue.cancel(keyPrefix: "strip-")
+        let activeImportKey = currentID.map { "import-\($0)" }
+        queue.cancel { key in
+            key.hasPrefix("import-") && key != activeImportKey
+        }
+    }
+
+    private func endExportBackgroundPause() {
+        guard isBackgroundWorkPaused else { return }
+        isBackgroundWorkPaused = false
+        backgroundWorkResumeToken += 1
+        let pendingStrips = deferredStripIDs
+        deferredStripIDs.removeAll()
+        decodeNext()
+        for id in pendingStrips {
+            refreshStrip(id)
         }
     }
 
@@ -770,6 +923,7 @@ final class EditorModel {
         saveSessionTask?.cancel()
         saveSessionTask = nil
         renderTask?.cancel()
+        renderGeneration += 1
         renderStatusTask?.cancel()
         queue.cancel(keyPrefix: "import-")
         queue.cancel(keyPrefix: "thumb-")
@@ -784,7 +938,12 @@ final class EditorModel {
         photos = []
         selection = []
         lastBatch = nil
-        thumbs = [:]
+        thumbs.removeAll()
+        deferredStripIDs.removeAll()
+        pendingStripRefreshAfterDecode.removeAll()
+        activeDecodeToken = nil
+        activeDecodePhotoID = nil
+        decoding = false
         currentID = nil
         previewBuffer = nil
         original = nil
@@ -1095,23 +1254,50 @@ final class EditorModel {
             if case .placeholder = photo.phase { return true }
             return false
         }
-        guard let i = currentIndex.flatMap({ waiting(photos[$0]) ? $0 : nil }) ?? photos.firstIndex(where: waiting) else { return }
+        let nextIndex: Int?
+        if isBackgroundWorkPaused {
+            // During export, pause non-current background decoding so `.strip` jobs never starve
+            // `.export`, while keeping the selected photo's own first-decode lane open.
+            nextIndex = currentIndex.flatMap { waiting(photos[$0]) ? $0 : nil }
+        } else {
+            nextIndex = currentIndex.flatMap { waiting(photos[$0]) ? $0 : nil } ?? photos.firstIndex(where: waiting)
+        }
+        guard let i = nextIndex else { return }
+        let decodeToken = UUID()
+        let id = photos[i].id, source = photos[i].source
+        let isIndigo = source.isIndigoDNG
+        activeDecodeToken = decodeToken
+        activeDecodePhotoID = id
         decoding = true
         photos[i].phase = .decoding
-        let id = photos[i].id, source = photos[i].source
         let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        let indigoMode = indigoColorMode
+        let modeVersion = indigoModeVersion
         Task {
-            defer { decoding = false; decodeNext() }
+            defer {
+                if activeDecodeToken == decodeToken {
+                    activeDecodeToken = nil
+                    activeDecodePhotoID = nil
+                    decoding = false
+                }
+                decodeNext()
+            }
             guard photos.contains(where: { $0.id == id }) else { return }
             var route = RawRoute.standard
             let decoded = await queue.run(priority: currentID == id ? .preview : .strip,
                                           key: "import-\(id)", runtime: runtime, film: nil, look: Look(),
                                           input: {
-                let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
+                let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode)
                 route = RawRoute(buffer)
                 return buffer
             }, finish: { ($0, route, $0.uiImage()) })
             guard let j = photos.firstIndex(where: { $0.id == id }) else { return }
+            if isIndigo && modeVersion != indigoModeVersion {
+                if activeDecodeToken == decodeToken, case .decoding = photos[j].phase {
+                    photos[j].phase = .placeholder
+                }
+                return
+            }
             photos[j].placeholder = nil
             switch decoded {
             case .success(let pair?):
@@ -1126,10 +1312,17 @@ final class EditorModel {
                 photos[j].phase = .failed(error.localizedDescription)
                 message = "\(photos[j].name)：\(error.localizedDescription)"
             case .success(nil):
-                photos[j].phase = .placeholder
+                if activeDecodeToken == decodeToken, case .decoding = photos[j].phase {
+                    photos[j].phase = .placeholder
+                }
                 return
             }
-            if currentID == id { selectPhoto(id) }
+            if currentID == id {
+                pendingStripRefreshAfterDecode.remove(id)
+                selectPhoto(id)
+            } else if pendingStripRefreshAfterDecode.remove(id) != nil {
+                refreshStrip(id)
+            }
         }
     }
 
@@ -1137,6 +1330,7 @@ final class EditorModel {
         guard let i = photos.firstIndex(where: { $0.id == id }), let runtime else { return }
         let photo = photos[i]
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
+        renderGeneration += 1
         renderStatusTask?.cancel()
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
@@ -1162,36 +1356,45 @@ final class EditorModel {
             return
         }
         let selectionToken = photoToken
+        let isIndigo = photo.source.isIndigoDNG
         message = nil
         let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        let indigoMode = indigoColorMode
+        let modeVersion = indigoModeVersion
         Task {
             do {
-                guard currentID == id, photoToken == selectionToken else { return }
+                guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
                 var decoded: PixelBuffer?
                 let r = await queue.run(priority: .preview, key: "preview-original", runtime: runtime, film: nil, look: Look(),
                                         input: {
-                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline)
+                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode)
                                             decoded = buffer
                                             return buffer
-                                        }, finish: { ($0.uiImage(), decoded!) })
+                                        }, finish: { rendered -> (UIImage?, PixelBuffer) in
+                                            guard let decoded else { throw AppError.message("预览缓冲未就绪") }
+                                            return (rendered.uiImage(), decoded)
+                                        })
                 let buffer: PixelBuffer
                 let display: UIImage?
                 switch r {
                 case .success(let pair?): display = pair.0; buffer = pair.1
                 case .success(nil):
-                    if currentID == id && photoToken == selectionToken {
+                    if currentID == id && photoToken == selectionToken && (!isIndigo || indigoModeVersion == modeVersion) {
                         isRendering = false
                         renderStatus = .idle
                     }
                     return
                 case .failure(let error): throw error
                 }
-                guard currentID == id, photoToken == selectionToken else { return }
+                guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
+                if let idx = photos.firstIndex(where: { $0.id == id }) {
+                    photos[idx].rawRoute = RawRoute(buffer)
+                }
                 previewBuffer = buffer
                 original = display
                 scheduleRender()
             } catch {
-                guard currentID == id, photoToken == selectionToken else { return }
+                guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
                 isRendering = false
                 setRenderError(error.localizedDescription)
                 message = error.localizedDescription
@@ -1210,7 +1413,9 @@ final class EditorModel {
         selection.remove(id)
         queue.cancel(keyPrefix: "thumb-\(id)-")
         queue.cancel(keyPrefix: "strip-\(id)")
-        thumbs = thumbs.filter { !$0.key.hasPrefix("\(id)-") }
+        deferredStripIDs.remove(id)
+        pendingStripRefreshAfterDecode.remove(id)
+        thumbs.removeValues(withPrefix: "\(id)-")
         if !isExporting { clearExportResult() }
         saveSessionNow()
         if let persistedFilename {
@@ -1218,6 +1423,7 @@ final class EditorModel {
         }
         guard wasCurrent else { return }
         renderTask?.cancel()
+        renderGeneration += 1
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
@@ -1362,21 +1568,85 @@ final class EditorModel {
     private func refreshStrip(_ id: UUID) {
         guard let runtime, let i = photos.firstIndex(where: { $0.id == id }),
               photos[i].ready, let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return }
+        if isBackgroundWorkPaused {
+            deferredStripIDs.insert(id)
+            return
+        }
         let source = photos[i].source, look = photos[i].look
+        let isIndigo = source.isIndigoDNG
         let options = compositionOptions(for: photos[i])
         let pipeline = cameraRawPipeline
         let rawMode = RawPipeline(rawValue: pipeline) ?? .original
+        let indigoMode = indigoColorMode
+        let modeVersion = indigoModeVersion
         Task { [weak self] in
             guard let self else { return }
             let r = await self.queue.run(priority: .strip, key: "strip-\(id)", runtime: runtime, film: film, look: look,
                                          options: options,
-                                         input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
+                                         input: { try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) }, finish: { $0.uiImage() })
+            guard !isIndigo || self.indigoModeVersion == modeVersion else { return }
             if case .success(let image?) = r, let j = self.photos.firstIndex(where: { $0.id == id }),
-               self.photos[j].look == look, self.photos[j].filmID == film.id, self.cameraRawPipeline == pipeline {
+               self.photos[j].look == look, self.photos[j].filmID == film.id,
+               self.cameraRawPipeline == pipeline {
                 self.photos[j].stripImage = image
-            } else if case .failure(let error) = r, self.photos.contains(where: { $0.id == id }), self.cameraRawPipeline == pipeline {
+            } else if case .success(nil) = r, self.isBackgroundWorkPaused, self.photos.contains(where: { $0.id == id }) {
+                self.deferredStripIDs.insert(id)
+            } else if case .failure(let error) = r, self.photos.contains(where: { $0.id == id }),
+                      self.cameraRawPipeline == pipeline {
                 self.message = error.localizedDescription
             }
+        }
+    }
+
+    private func handleIndigoColorModeChange() {
+        indigoModeVersion &+= 1
+        if !isExporting { clearExportResult() }
+
+        var currentAffected = false
+        var affectedAny = false
+        for i in photos.indices where photos[i].source.isIndigoDNG {
+            affectedAny = true
+            let id = photos[i].id
+            let hadStrip = photos[i].stripImage != nil || deferredStripIDs.remove(id) != nil
+            queue.cancel(keyPrefix: "import-\(id)")
+            queue.cancel(keyPrefix: "thumb-\(id)-")
+            queue.cancel(keyPrefix: "strip-\(id)")
+            thumbs.removeValues(withPrefix: "\(id)-")
+            if activeDecodePhotoID == id {
+                activeDecodeToken = nil
+                activeDecodePhotoID = nil
+                decoding = false
+            }
+            photos[i].thumb = nil
+            photos[i].originalThumb = nil
+            photos[i].stripImage = nil
+            photos[i].rawRoute = .standard
+            if case .cancelled = photos[i].phase {
+                // Keep cancelled photos inactive.
+            } else {
+                photos[i].phase = .placeholder
+            }
+            if id == currentID {
+                currentAffected = true
+            } else if hadStrip {
+                pendingStripRefreshAfterDecode.insert(id)
+            }
+        }
+
+        if currentAffected, let id = currentID {
+            renderVersion += 1
+            backgroundWorkResumeToken += 1
+            renderTask?.cancel()
+            renderGeneration += 1
+            renderStatusTask?.cancel()
+            queue.cancel(keyPrefix: "preview")
+            queue.cancel(keyPrefix: "photo-preview")
+            previewBuffer = nil
+            original = nil
+            result = nil
+            selectPhoto(id)
+        } else if affectedAny {
+            decodeNext()
         }
     }
 
@@ -1391,17 +1661,55 @@ final class EditorModel {
 
     func description(for film: FilmEntry) -> FilmDescription? { runtime?.descriptions[film.token] }
 
+    private func thumbCacheKey(
+        photoID: UUID,
+        filmID: String,
+        pipeline: String,
+        isIndigo: Bool,
+        modeVersion: UInt64,
+        indigoMode: IndigoColorMode
+    ) -> String {
+        if isIndigo {
+            return "\(photoID)-\(filmID)-\(pipeline)-\(modeVersion)-\(indigoMode.rawValue)"
+        }
+        return "\(photoID)-\(filmID)-\(pipeline)-std"
+    }
+
+    func cachedThumbnail(for film: FilmEntry) -> UIImage? {
+        guard let id = currentID, let source else { return nil }
+        let key = thumbCacheKey(
+            photoID: id,
+            filmID: film.id,
+            pipeline: cameraRawPipeline,
+            isIndigo: source.isIndigoDNG,
+            modeVersion: indigoModeVersion,
+            indigoMode: indigoColorMode
+        )
+        return thumbs.peek(key)
+    }
+
     func thumbnail(for film: FilmEntry) async -> UIImage? {
         guard currentPhoto?.ready == true, let runtime, let source, let id = currentID else { return nil }
         let pipeline = cameraRawPipeline
         let rawMode = RawPipeline(rawValue: pipeline) ?? .original
-        let key = "\(id)-\(film.id)-\(pipeline)"
-        if let cached = thumbs[key] { return cached }
+        let isIndigo = source.isIndigoDNG
+        let indigoMode = indigoColorMode
+        let modeVersion = indigoModeVersion
+        let key = thumbCacheKey(
+            photoID: id,
+            filmID: film.id,
+            pipeline: pipeline,
+            isIndigo: isIndigo,
+            modeVersion: modeVersion,
+            indigoMode: indigoMode
+        )
+        if let cached = thumbs.get(key) { return cached }
+        guard !isBackgroundWorkPaused else { return nil }
         let r = await queue.run(priority: .thumbnail, key: "thumb-\(key)", runtime: runtime, film: film, look: Look(),
-                                input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode) }, finish: { $0.uiImage() })
-        guard case .success(let image?) = r else { return nil }
-        guard photos.contains(where: { $0.id == id }), cameraRawPipeline == pipeline else { return nil }
-        thumbs[key] = image
+                                input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) }, finish: { $0.uiImage() })
+        guard case .success(let rendered?) = r, let image = rendered else { return nil }
+        guard photos.contains(where: { $0.id == id }), cameraRawPipeline == pipeline, !isIndigo || indigoModeVersion == modeVersion else { return nil }
+        thumbs.set(key, image: image)
         return image
     }
 
@@ -1431,6 +1739,9 @@ final class EditorModel {
         renderStatusTask?.cancel()
         renderGeneration += 1
         let gen = renderGeneration
+        let isIndigo = photo.source.isIndigoDNG
+        let indigoMode = indigoColorMode
+        let modeVersion = indigoModeVersion
         isRendering = true
         renderStatus = .rendering
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -1443,7 +1754,7 @@ final class EditorModel {
             }
             try? await Task.sleep(nanoseconds: 40_000_000)   // coalesce slider drags
             if Task.isCancelled { return }
-            guard let self else { return }
+            guard let self, !isIndigo || self.indigoModeVersion == modeVersion else { return }
             let trace = OSSignpostID(log: rawLog)
             os_signpost(.begin, log: rawLog, name: "FilmPreview", signpostID: trace)
             defer { os_signpost(.end, log: rawLog, name: "FilmPreview", signpostID: trace) }
@@ -1456,15 +1767,16 @@ final class EditorModel {
                     look: look,
                     options: o,
                     previewEdge: 1024,
-                    key: "photo-preview-\(photoID)"
+                    key: "photo-preview-\(photoID)",
+                    indigoMode: indigoMode
                 )
-                guard !Task.isCancelled, self.currentID == photoID else { return }
+                guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
                 switch r {
                 case .success(let rendered?):
                     let pair: (UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
                         (rendered.uiImage(), rendered.downscaled(maxEdge: 360)?.uiImage())
                     }.value
-                    guard !Task.isCancelled, self.currentID == photoID else { return }
+                    guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
                     self.result = pair.0
                     self.renderVersion += 1
                     self.message = nil
@@ -1489,7 +1801,7 @@ final class EditorModel {
                                              finish: { (full: PixelBuffer) -> (UIImage?, UIImage?) in
                                                  (full.uiImage(), full.downscaled(maxEdge: 360)?.uiImage())
                                              })
-                guard !Task.isCancelled, self.currentID == photoID else { return }
+                guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
                 switch r {
                 case .success(let pair?):
                     self.result = pair.0
@@ -1556,22 +1868,53 @@ final class EditorModel {
         queue.cancel(keyPrefix: "export-")
     }
 
+    private func cleanupTempExportFiles(_ urls: [URL]) {
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// Ensures a photo that is still in `.placeholder`/`.decoding` is decoded before export instead of failing immediately.
-    private func ensureReadyForExport(_ photoID: UUID) async -> Photo? {
+    private func ensureReadyForExport(_ photoID: UUID, indigoMode: IndigoColorMode, modeVersion: UInt64) async -> Photo? {
         guard let runtime, let idx = photos.firstIndex(where: { $0.id == photoID }) else { return nil }
-        if photos[idx].ready { return photos[idx] }
-        if case .failed = photos[idx].phase { return nil }
         let source = photos[idx].source
+        let isIndigo = source.isIndigoDNG
+        if photos[idx].ready && (!isIndigo || modeVersion == indigoModeVersion) {
+            return photos[idx]
+        }
+        if case .failed = photos[idx].phase, !isIndigo || modeVersion == indigoModeVersion { return nil }
         let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        let tookDecodingOwnership: Bool
+        if !isIndigo || modeVersion == indigoModeVersion, case .placeholder = photos[idx].phase {
+            photos[idx].phase = .decoding
+            tookDecodingOwnership = true
+        } else {
+            tookDecodingOwnership = false
+        }
         var route = RawRoute.standard
         let decoded = await queue.run(priority: .export, key: "export-prep-\(photoID)",
                                       runtime: runtime, film: nil, look: Look(),
                                       input: {
-            let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline)
+            let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode)
             route = RawRoute(buffer)
             return buffer
         }, finish: { ($0, route, $0.uiImage()) })
         guard let j = photos.firstIndex(where: { $0.id == photoID }) else { return nil }
+        if isIndigo && modeVersion != indigoModeVersion {
+            // Mode switched while export-prep was running for an Indigo photo: never write stale thumb/originalThumb/rawRoute/error back.
+            if tookDecodingOwnership, activeDecodePhotoID != photoID, case .decoding = photos[j].phase {
+                photos[j].phase = .placeholder
+            }
+            if case .success(let pair?) = decoded {
+                var snapshot = photos[j]
+                snapshot.thumb = pair.0
+                snapshot.rawRoute = pair.1
+                snapshot.originalThumb = pair.2
+                snapshot.phase = .ready
+                return snapshot
+            }
+            return nil
+        }
         switch decoded {
         case .success(let pair?):
             photos[j].placeholder = nil
@@ -1584,6 +1927,9 @@ final class EditorModel {
             photos[j].phase = .failed(error.localizedDescription)
             return nil
         case .success(nil):
+            if tookDecodingOwnership, activeDecodePhotoID != photoID, case .decoding = photos[j].phase {
+                photos[j].phase = .placeholder
+            }
             return nil
         }
     }
@@ -1612,11 +1958,13 @@ final class EditorModel {
         }
         guard !targetIDs.isEmpty else { return }
         isExporting = true
+        beginExportBackgroundPause()
         defer {
             isExporting = false
             exportStageLabel = ""
             exportStageFraction = nil
             exportTask = nil
+            endExportBackgroundPause()
         }
         message = nil
         clearExportResult()
@@ -1624,19 +1972,42 @@ final class EditorModel {
         var lastError = ""
         let options = exportOptions
         let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        let indigoMode = indigoColorMode
+        let exportModeVersion = indigoModeVersion
+        let batchContainsIndigo = targetIDs.contains { id in
+            photos.first(where: { $0.id == id })?.source.isIndigoDNG == true
+        }
         var urls: [URL] = []
         for (n, targetID) in targetIDs.enumerated() {
             guard !Task.isCancelled else {
+                cleanupTempExportFiles(urls)
                 exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                return
+            }
+            if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                cleanupTempExportFiles(urls)
+                exportedURLs = []
+                exportSignature = nil
+                exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并导出", ok: false)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 return
             }
             let prefix = targetIDs.count > 1 ? "\(n + 1) / \(targetIDs.count) · " : ""
             exportProgress = targetIDs.count > 1 ? "\(n + 1) / \(targetIDs.count)" : "正在准备全分辨率渲染…"
             exportStageLabel = "\(prefix)正在准备…"
             exportStageFraction = nil
-            guard let photo = await ensureReadyForExport(targetID) else {
+            guard let photo = await ensureReadyForExport(targetID, indigoMode: indigoMode, modeVersion: exportModeVersion) else {
                 if Task.isCancelled {
+                    cleanupTempExportFiles(urls)
                     exportStatus = ExportStatus(text: "已取消导出", ok: false)
+                    return
+                }
+                if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                    cleanupTempExportFiles(urls)
+                    exportedURLs = []
+                    exportSignature = nil
+                    exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并导出", ok: false)
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
                     return
                 }
                 failures += 1
@@ -1646,6 +2017,14 @@ final class EditorModel {
                     lastError = "照片尚未就绪或解码失败"
                 }
                 continue
+            }
+            if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                cleanupTempExportFiles(urls)
+                exportedURLs = []
+                exportSignature = nil
+                exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并导出", ok: false)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                return
             }
             guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
             let source = photo.source
@@ -1670,7 +2049,8 @@ final class EditorModel {
                     look: photo.look,
                     options: photoOptions,
                     previewEdge: nil,
-                    key: "export-\(photo.id)"
+                    key: "export-\(photo.id)",
+                    indigoMode: indigoMode
                 )
                 switch r {
                 case .success(let rendered?):
@@ -1679,18 +2059,19 @@ final class EditorModel {
                     exportProgress = exportStageLabel
                     do {
                         let url = try await Task.detached(priority: .userInitiated) { () -> URL in
-                            let sized: PixelBuffer
-                            if options.maxEdge > 0 && max(rendered.width, rendered.height) > options.maxEdge,
-                               let scaled = rendered.downscaled(maxEdge: options.maxEdge) {
-                                sized = scaled
-                            } else {
-                                sized = rendered
-                            }
-                            let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
-                            let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
-                            let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
                             let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
-                            try data.write(to: url, options: .atomic)
+                            try autoreleasepool {
+                                let sized: PixelBuffer
+                                if options.maxEdge > 0 && max(rendered.width, rendered.height) > options.maxEdge,
+                                   let scaled = rendered.downscaled(maxEdge: options.maxEdge) {
+                                    sized = scaled
+                                } else {
+                                    sized = rendered
+                                }
+                                let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
+                                let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
+                                try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties)
+                            }
                             return url
                         }.value
                         urls.append(url)
@@ -1700,6 +2081,7 @@ final class EditorModel {
                         message = lastError
                     }
                 case .success(nil), .failure(HookError.cancelled):
+                    cleanupTempExportFiles(urls)
                     exportStatus = ExportStatus(text: "已取消导出", ok: false)
                     return
                 case .failure(let error):
@@ -1710,18 +2092,20 @@ final class EditorModel {
             } else {
                 // Decode, render and encode all happen on the single render worker, one photo at a time.
                 let r = await queue.run(priority: .export, key: "export-\(photo.id)", runtime: runtime, film: film, look: photo.look,
-                                        input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: rawMode) },
+                                        input: { try source.makeBuffer(maxEdge: edge, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) },
                                         finish: { (rendered: PixelBuffer) -> URL in
-                    let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
-                    let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
-                    let data = try Encoder.encode(framed, format: options.format, quality: options.quality, properties: source.properties)
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
-                    try data.write(to: url, options: .atomic)
+                    try autoreleasepool {
+                        let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
+                        let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
+                        try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties)
+                    }
                     return url
                 })
                 switch r {
                 case .success(let url?): urls.append(url)
                 case .success(nil):
+                    cleanupTempExportFiles(urls)
                     exportStatus = ExportStatus(text: "已取消导出", ok: false)
                     return
                 case .failure(let error):
@@ -1730,6 +2114,14 @@ final class EditorModel {
                     message = lastError
                 }
             }
+        }
+        if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+            cleanupTempExportFiles(urls)
+            exportedURLs = []
+            exportSignature = nil
+            exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并导出", ok: false)
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            return
         }
         exportedURLs = urls
         exportSignature = signature
@@ -1788,14 +2180,21 @@ final class EditorModel {
         let targetIDs = sheetPhotos.map(\.id)
         guard !targetIDs.isEmpty else { return }
         isExporting = true
+        beginExportBackgroundPause()
         defer {
             isExporting = false
             exportTask = nil
+            endExportBackgroundPause()
         }
         message = nil
         clearExportResult()
         let options = exportOptions
         let rawMode = RawPipeline(rawValue: cameraRawPipeline) ?? .original
+        let indigoMode = indigoColorMode
+        let exportModeVersion = indigoModeVersion
+        let batchContainsIndigo = targetIDs.contains { id in
+            photos.first(where: { $0.id == id })?.source.isIndigoDNG == true
+        }
         let cols = max(1, min(options.sheetColumns, targetIDs.count))
         let edge = Int(min(1000.0, 6000.0 / Double(cols)))
         var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
@@ -1804,14 +2203,28 @@ final class EditorModel {
                 exportStatus = ExportStatus(text: "已取消生成索引图", ok: false)
                 return
             }
+            if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                exportedURLs = []
+                exportSignature = nil
+                exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并生成索引图", ok: false)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                return
+            }
             exportProgress = "\(n + 1) / \(targetIDs.count)"
-            guard let photo = await ensureReadyForExport(targetID),
+            guard let photo = await ensureReadyForExport(targetID, indigoMode: indigoMode, modeVersion: exportModeVersion),
                   let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
+            if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                exportedURLs = []
+                exportSignature = nil
+                exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并生成索引图", ok: false)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                return
+            }
             let source = photo.source
             let longest = max(source.pixelSize.width, source.pixelSize.height)
             let r = await queue.run(priority: .export, key: "export-sheet-\(photo.id)", runtime: runtime, film: film, look: photo.look,
                                     options: compositionOptions(for: photo),
-                                    input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, pipeline: rawMode) },
+                                    input: { try source.makeBuffer(maxEdge: min(edge, longest), runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) },
                                     finish: { (b: PixelBuffer) -> PixelBuffer in b })
             switch r {
             case .success(let buffer?):
@@ -1825,21 +2238,40 @@ final class EditorModel {
             }
         }
         guard !Task.isCancelled else { return }
+        if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+            exportedURLs = []
+            exportSignature = nil
+            exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并生成索引图", ok: false)
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            return
+        }
         // Compositing and encoding a large contact sheet must not block the main actor.
         let completedFrames = frames
         do {
             let url = try await Task.detached(priority: .userInitiated) { () -> URL in
-                guard let sheet = Encoder.contactSheet(completedFrames, is135: options.sheetFormat == .f135,
-                                                       columns: cols, cellEdge: Double(edge), vertical: options.sheetVertical) else {
-                    throw AppError.message("无法生成索引图")
-                }
-                let data = try Encoder.encode(sheet, format: options.format, quality: options.quality, properties: [:])
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("cxo-export-sheet-\(UUID().uuidString).\(options.format.fileExtension)")
-                try data.write(to: url, options: .atomic)
+                try autoreleasepool {
+                    guard let sheet = Encoder.contactSheet(completedFrames, is135: options.sheetFormat == .f135,
+                                                           columns: cols, cellEdge: Double(edge), vertical: options.sheetVertical) else {
+                        throw AppError.message("无法生成索引图")
+                    }
+                    try Encoder.encode(sheet, to: url, format: options.format, quality: options.quality, properties: [:])
+                }
                 return url
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                cleanupTempExportFiles([url])
+                return
+            }
+            if batchContainsIndigo && exportModeVersion != indigoModeVersion {
+                cleanupTempExportFiles([url])
+                exportedURLs = []
+                exportSignature = nil
+                exportStatus = ExportStatus(text: "Indigo 色彩模式已切换，请重新渲染并生成索引图", ok: false)
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                return
+            }
             exportedURLs = [url]
             exportSignature = signature
             exportStatus = ExportStatus(text: "导出成功：索引图已生成（\(completedFrames.count) 张），可分享、存到文件或存入相册", ok: true)

@@ -260,3 +260,24 @@ enum RawPipeline: String, CaseIterable, Identifiable {
     case original, appleLinear, apple
     var id: String { rawValue }
 }
+
+enum IndigoColorMode: String, CaseIterable, Identifiable, Sendable {
+    case linear = "linear"
+    case adobeSDR = "adobeSDR"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .linear: "线性直通（高宽容度）"
+        case .adobeSDR: "Adobe 原厂色彩（SDR）"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .linear: "线性直通 · 高宽容度"
+        case .adobeSDR: "Adobe 原厂色彩 · SDR"
+        }
+    }
+}

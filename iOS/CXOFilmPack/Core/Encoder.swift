@@ -20,6 +20,37 @@ enum Encoder {
         return data as Data
     }
 
+    /// Streams encoded image directly to `url` via `CGImageDestinationCreateWithURL` without buffering
+    /// the entire output file in RAM (crucial for 48–61MP JPEG/TIFF exports on 8 GB iPads).
+    /// Removes any partial/corrupt output file on error.
+    static func encode(_ buffer: PixelBuffer, to url: URL, format: OutputFormat, quality: Int, properties: [String: Any]) throws {
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        try autoreleasepool {
+            guard let image = buffer.cgImage() else { throw AppError.message("无法生成图片") }
+            let type = (format == .jpeg ? UTType.jpeg : UTType.tiff).identifier
+            guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
+                throw AppError.message("无法创建输出文件，请检查存储空间")
+            }
+            var props = metadata(from: properties)
+            if format == .jpeg { props[kCGImageDestinationLossyCompressionQuality as String] = Double(quality) / 100.0 }
+            CGImageDestinationAddImage(destination, image, props as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else {
+                throw AppError.message("编码失败，请检查可用存储空间")
+            }
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 0 else {
+            throw AppError.message("输出文件为空，请检查存储空间")
+        }
+        succeeded = true
+    }
+
     /// Keeps EXIF/GPS/TIFF capture metadata; pixels are already upright, so orientation is reset.
     private static func metadata(from source: [String: Any]) -> [String: Any] {
         var out: [String: Any] = [kCGImagePropertyOrientation as String: 1]
@@ -175,9 +206,14 @@ enum FilmStripArt {
     }
 
     /// Runs `body` in a top-down (y grows downwards) 8-bit sRGB context and returns its pixels.
+    /// Uses a file-backed bitmap when `width * height * 4 > 64 MiB` so large framed/watermarked exports
+    /// do not spike anonymous RAM on 8 GB iPads.
     static func render(width: Int, height: Int, _ body: (CGContext) -> Void) -> Data? {
         guard width > 0, height > 0, let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var data = Data(count: width * height * 4)
+        let (byteCount, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow else { return nil }
+        let (totalBytes, overflow2) = byteCount.multipliedReportingOverflow(by: 4)
+        guard !overflow2, var data = PixelBuffer.fileBackedBitmap(count: totalBytes) else { return nil }
         let ok: Bool = data.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data: p.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
@@ -578,7 +614,7 @@ extension PixelBuffer {
     static func from(cgImage image: CGImage) -> PixelBuffer? {
         let w = image.width, h = image.height
         guard w > 0, h > 0, let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var data = Data(count: w * h * 4)
+        guard var data = PixelBuffer.fileBackedBitmap(count: w * h * 4) else { return nil }
         let ok: Bool = data.withUnsafeMutableBytes { p in
             guard let ctx = CGContext(data: p.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                       space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }

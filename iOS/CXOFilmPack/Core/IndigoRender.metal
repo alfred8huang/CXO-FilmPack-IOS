@@ -103,8 +103,8 @@ static inline float applyGammaEncode(float x, uint gammaType) {
     if (gammaType == 1) {
         return c <= 0.0031308f ? (12.92f * c) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
     }
-    if (gammaType == 2) return pow(c, 1.0f / 1.8f);
-    if (gammaType == 3) return pow(c, 1.0f / 2.2f);
+    if (gammaType == 2) return c > 0.0f ? pow(c, 1.0f / 1.8f) : 0.0f;
+    if (gammaType == 3) return c > 0.0f ? pow(c, 1.0f / 2.2f) : 0.0f;
     if (gammaType == 4) {
         const float alpha = 1.0992968f;
         const float beta = 0.018053969f;
@@ -118,8 +118,8 @@ static inline float applyGammaDecode(float x, uint gammaType) {
     if (gammaType == 1) {
         return c <= 0.04045f ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
     }
-    if (gammaType == 2) return pow(c, 1.8f);
-    if (gammaType == 3) return pow(c, 2.2f);
+    if (gammaType == 2) return c > 0.0f ? pow(c, 1.8f) : 0.0f;
+    if (gammaType == 3) return c > 0.0f ? pow(c, 2.2f) : 0.0f;
     if (gammaType == 4) {
         const float alpha = 1.0992968f;
         const float beta = 0.018053969f;
@@ -151,7 +151,7 @@ static inline float gainAt(constant IndigoUniforms& u, device const float* gains
             + u.gmW3 * min(rgb.x, min(rgb.y, rgb.z))
             + u.gmW4 * max(rgb.x, max(rgb.y, rgb.z));
     t = clamp(t, 0.0f, 1.0f);
-    float fi = (u.gmPointsN > 1) ? pow(t, u.gmGamma) * float(u.gmPointsN - 1) : 0.0f;
+    float fi = (u.gmPointsN > 1 && t > 0.0f) ? pow(t, u.gmGamma) * float(u.gmPointsN - 1) : 0.0f;
     uint i0 = min(uint(fi), u.gmPointsN - 1);
     uint i1 = min(i0 + 1, u.gmPointsN - 1);
     float ft = fi - float(i0);

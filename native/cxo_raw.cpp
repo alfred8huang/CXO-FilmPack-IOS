@@ -121,11 +121,11 @@ public:
                         auto *dst = band.data() + size_t(y) * w * 3;
                         int x = 0;
                         for (; x + 8 <= w; x += 8) {
-                            const auto v = vld4q_u16(src + 4 * x);
+                            const auto v = vld4q_u16(src + size_t(x) * 4);
                             const uint16x8x3_t rgb = {v.val[0], v.val[1], v.val[2]};
-                            vst3q_u16(dst + 3 * x, rgb);
+                            vst3q_u16(dst + size_t(x) * 3, rgb);
                         }
-                        for (; x < w; ++x) std::copy_n(src + 4 * x, 3, dst + 3 * x);
+                        for (; x < w; ++x) std::copy_n(src + size_t(x) * 4, 3, dst + size_t(x) * 3);
                     }
                 } else
 #endif
@@ -143,7 +143,7 @@ public:
                                 for (; x + 8 <= w; x += 8) {
                                     uint16x8_t rgb[3][8];
                                     for (int i = 0; i < 8; ++i) {
-                                        const auto idx = origin + first * rowStep + (x+i) * colStep;
+                                        const auto idx = origin + ptrdiff_t(first) * rowStep + ptrdiff_t(x + i) * colStep;
                                         auto block = vld4q_u16(imgdata.image[idx]);
                                         for (int c = 0; c < 3; ++c) rgb[c][i] = block.val[c];
                                     }
@@ -157,7 +157,7 @@ public:
                             }
 #endif
                             for (; x < w; ++x) {
-                                auto idx = origin + (top+y0)*rowStep + x*colStep;
+                                auto idx = origin + ptrdiff_t(top + y0) * rowStep + ptrdiff_t(x) * colStep;
                                 for (int y = y0; y < yEnd; ++y, idx += rowStep)
                                     std::copy_n(imgdata.image[idx], 3, band.data() + (size_t(y)*w+x)*3);
                             }
@@ -245,7 +245,7 @@ bool hasCameraCrop(const libraw_image_sizes_t &sizes) {
             unsigned(crop.cleft - sizes.left_margin) + crop.cwidth <= sizes.width &&
             unsigned(crop.ctop - sizes.top_margin) + crop.cheight <= sizes.height;
 }
-bool validSize(int w, int h) { return w > 0 && h > 0 && uint64_t(w) * h <= 64'000'000ULL; }  // 64MP: covers 61MP bodies (Sony A7R IV/V, Leica M11, Sigma fp L)
+bool validSize(int w, int h) { return w > 0 && h > 0 && uint64_t(w) * h <= 120'000'000ULL; }  // 120MP: covers 61MP (Sony A7R IV/V, Leica M11, Sigma fp L), 100-102MP (Hasselblad X2D / X2D II 100C, Fujifilm GFX 100 series), and >64MP bodies
 }
 extern "C" int cxo_raw_probe(const char *path) {
     int w, h;
@@ -257,7 +257,7 @@ extern "C" int cxo_raw_probe_size(const char *path, int *w, int *h) {
     try {
         // LibRaw is ~750KB; secondary threads only have 512KB of stack, so it must live on the heap.
         auto holder = std::make_unique<LibRaw>(); LibRaw &raw = *holder;
-        raw.imgdata.rawparams.max_raw_memory_mb = 768;
+        raw.imgdata.rawparams.max_raw_memory_mb = 1280;
         if (raw.open_file(path)) return 0;
         // Simulate the decode crop on this metadata-only instance before
         // LibRaw applies aspect ratio and display orientation.
@@ -283,7 +283,7 @@ extern "C" int cxo_raw_decode_camera(const char *in, const char *out, cxo_raw_in
 #if defined(DEBUG) && DEBUG
         raw.set_progress_handler(Footprint::progress, &footprint);
 #endif
-        raw.imgdata.rawparams.max_raw_memory_mb = 768;
+        raw.imgdata.rawparams.max_raw_memory_mb = 1280;
         auto &p = raw.imgdata.params;
         p.use_camera_wb = 1; p.use_auto_wb = 0;
         p.output_color = 0; p.output_bps = 16;
@@ -302,7 +302,7 @@ extern "C" int cxo_raw_decode_camera(const char *in, const char *out, cxo_raw_in
         std::snprintf(info->model, sizeof(info->model), "%s", raw.imgdata.idata.model);
         std::snprintf(info->make, sizeof(info->make), "%s", raw.imgdata.idata.make);
         if (!raw.imgdata.idata.filters || !validSize(sizes.width, sizes.height))
-            throw std::runtime_error("RAW exceeds supported Bayer/64MP range");
+            throw std::runtime_error("RAW exceeds supported Bayer/120MP range");
         const auto crop = sizes.raw_inset_crops[0];
         if (hasCameraCrop(sizes)) {
             p.cropbox[0] = crop.cleft - sizes.left_margin; p.cropbox[1] = crop.ctop - sizes.top_margin;
@@ -343,7 +343,7 @@ extern "C" int cxo_raw_load_scaled(const char *path, int w, int h, int edge, uin
     *outW = dw; *outH = dh;
     if (!out) return 0;
     try {
-        Mapping cache(path, size_t(w) * h * 6, false);
+        Mapping cache(path, size_t(w) * size_t(h) * 6, false);
         madvise(cache.data, cache.bytes, MADV_SEQUENTIAL);
         const auto *pixels = static_cast<const uint16_t *>(cache.data);
         auto scale = [&] {
