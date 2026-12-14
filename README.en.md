@@ -11,26 +11,26 @@ An iPhone & iPad film photo editor for RAW development, ProRAW / Indigo DNG, ope
 ![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20Core%20ML%20%2B%20Metal-729678)
 [![License](https://img.shields.io/badge/License-Non--commercial-a57762)](LICENSE)
 
-[简体中文](README.md) · [Frontend Handoff Contract](docs/FRONTEND_HANDOFF_CONTRACT.md) · [LibRaw Pipeline Notes](docs/RAW-LibRaw-接入.md) · [iOS Performance Roadmap](docs/iOS-性能优化总规划.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [Report an issue](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
+[简体中文](README.md) · [v1.1.2 Release Notes](docs/v1.1.2-更新说明.md) · [Frontend Handoff Contract](docs/FRONTEND_HANDOFF_CONTRACT.md) · [LibRaw Pipeline Notes](docs/RAW-LibRaw-接入.md) · [iOS Performance Roadmap](docs/iOS-性能优化总规划.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [Report an issue](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
 
 </div>
 
 Bring authentic film color, grain, open-source AI denoising, and automatic perspective rectification to your photos on iPhone and iPad. Powered by a Kotlin Multiplatform + Metal port of the CXO FilmPack 1.1.0 core engine, it develops LibRaw (with LLVM OpenMP parallelism) camera RAW, Apple ProRAW, and Project Indigo DNG alongside JPEG, PNG, and HEIC. All processing (including Core ML inference and geometry) runs 100% offline on device.
 
-## What's New in This Release
+## What's New in This Release (v1.1.2)
 
-- **CPU + Metal GPU Co-Scheduling & RAW Performance Upgrade:**
-  - **LibRaw + LLVM OpenMP 19.1.7 Parallel Decoding:** Bundles statically linked LLVM OpenMP to parallelize camera RAW demosaicing and decoding, paired with optimized temporary RGB16 buffer mapping to keep peak memory under control on 48MP–61MP RAW files.
-  - **Double-Buffered Metal Pipeline & Zero-CoW Readback:** Upgraded 2-slot continuous Metal tile pipelining (`MetalOutput`) overlaps CPU tile prep with GPU shading, writes directly into uniquely owned output buffers to eliminate full-frame copy-on-write (Zero-CoW) copies, guarantees clean preemption/cancellation reclamation, and falls back seamlessly to CPU on GPU faults.
-  - **Tiered Read-Only Metal LRU Cache & Idle Prewarm:** Added `MetalBufferCache` with strict per-layer budgets (RGB LUT ≤ 24 MiB, HSV params ≤ 6 MiB, Grain ≤ 16 MiB, total steady ≤ 48 MiB) that automatically evicts on memory warnings, lightweight idle background Metal prewarming to reduce first-frame/film-switch latency, and read-only runtime telemetry (`RenderTelemetry`).
-  - **Bounded CPU Tile Parallelism:** Enables bounded multi-worker tile execution on audited Display RGB paths while keeping Camera RAW / Linear RAW strictly serial to preserve zero-bit color fidelity.
-- **Apple ProRAW & Project Indigo DNG Rendering & Crop Fixes:**
-  - Fixed cropped/partial rendering on Apple ProRAW and color/orientation mismatches on Project Indigo DNG by completing DNG 1.7 `ProfileGainTableMap`, `RGBTables`, `DefaultCropOrigin` / `DefaultCropSize`, and orientation coordinate mapping with pixel-exact parity between the `IndigoRender.metal` GPU shader and CPU fallback.
-- **Crash-Safe Local Photo Library Persistence & Recovery:**
-  - Added `PhotoLibraryStore` to persist imported media, per-photo looks, active selection, and export options locally (excluded from iCloud backup) across app relaunches, with live storage usage and one-tap library clearing in Settings.
-  - Hardened across multiple review rounds with a **fail-closed lifecycle state machine**, **serialized monotonic-revision writes**, **primary + backup manifests (`session.json` + `session.backup.json`)**, and **isolated `Staging/` + durable `Pending/` import markers**: protects local media against startup backgrounding, write failures (e.g. `ENOSPC`), process termination, corrupt/missing manifests, and unreadable directories, with UI actions to retry saves, reload unreadable photos, or rebuild the library index from disk.
-- **Export Reliability Fixes & Automated Regression Suites:**
-  - Fixed single/batch export state glitches and duplicate triggers; added automated regression suites for Metal pipelining/Zero-CoW/cache/Indigo (`tests/metal-pipeline-regression.sh`), 18 photo-library lifecycle & failure-recovery scenarios (`tests/photo-library-regression.sh`), and LibRaw OpenMP parity/benchmarks (`tests/raw-regression.sh`).
+- **iPad Export Performance, Crash Prevention & Photo Panel Scrolling Fixes:**
+  - Added `SourceImageBufferPool` lifecycle eviction and post-export buffer reclamation to keep peak memory bounded on 8 GB iPads (such as iPad Pro 11" 3rd gen), fixing export slowdowns and post-export tap-to-switch crashes; prevented 2000px preview frames from overwriting persistent `originalThumb` (`<= 360px` cap enforced).
+  - Fixed vertical scrolling in the iPad right-side `PhotoGridPanel` when browsing large photo batches.
+- **Project Indigo DNG Decoder Fallback & Dual A+B Color Pipeline:**
+  - Upgraded `CIRAWFilter` version selection to a descending fallback list with fresh filter instances per attempt (preserving `scaleFactor = 1.0`), fixing decode failures when forcing `9.dng`; fixed DNG 1.7 `MaskSubArea` (Tag 52536) dimension inversion with full TIFF type, payload length, overflow, and `Int32`/`UInt32` bounds validation.
+  - Added an **Indigo DNG** mode picker in Settings: **Linear Pass-Through (High Headroom, default)** applies `GainMap2` only and preserves Float32 HDR headroom `> 1.0` into `RawEngine`; **Adobe Native Color (SDR)** applies `GainMap2 + RGBTables` with fixed semantic masks into 16-bit sRGB `FilmEngine`, eliminating double S-curves and overexposure.
+  - Strictly isolated standard Apple ProRAW (`isIndigo == false`) from Indigo mode toggles and cache invalidation; introduced monotonic `indigoModeVersion` checks to prevent stale preview/thumbnail/export races and included `indigoColorMode` in export signatures.
+- **120 MP High-Resolution Camera RAW & Hasselblad X2D II 100C Calibration:**
+  - Raised the LibRaw camera RAW ceiling from 64 MP to **120 MP** (`max_raw_memory_mb = 1280`), hardened 64-bit cache/scaling math, and added proactive buffer-pool reclamation prior to >50 MP decodes.
+  - Added `cameraCalibrationCandidates` to handle LibRaw's Hasselblad sensor suffix naming; verified bit-exact serial vs. 3-thread OpenMP parity and native calibration matching on **Hasselblad X2D II 100C (105.3 MP `.3fr`)** and **Sony A7R V (60.2 MP `.arw`)**.
+- **Expanded Automated Regression Suites:**
+  - Added `tests/indigo-regression.sh` (7 pipeline tests + 5 controlled async timing tests) and `tests/v112-ipad-regression.sh`, extended `tests/raw-regression.sh` for 61 MP / 102 MP samples, and verified all 5 regression suites pass. See [v1.1.2 Release Notes](docs/v1.1.2-更新说明.md).
 
 ## Interface (iPhone & iPad)
 
@@ -73,8 +73,8 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 
 - **CXO FilmPack 1.1.0 Engine + Metal GPU Rendering Optimization:** 153 films and styles with search, favorites, thumbnail previews, and adjustable strength. A fused Metal compute pipeline (`cxoFilm` / `cxoOutput` / `cxoNoiseMix`) offloads RGB/HSV film shading, grain synthesis, tetrahedral WideGamut-to-sRGB output CMM, and luma/chroma denoise blending to the GPU using a 2-slot double-buffered zero-CoW pipeline, tiered read-only LRU buffer cache (`MetalBufferCache` ≤ 48 MiB), idle background prewarm, startup SHA-256 kernel verification, and automatic CPU fallback.
 - **Dual RAW Pipelines:**
-  - **Standard Camera RAW (LibRaw + LLVM OpenMP + Body Calibration):** Decodes in parallel via LibRaw + LLVM OpenMP into the calibrated linear working space with full support for open-source AI denoising and automatic perspective correction.
-  - **RAW 9 (Apple ProRAW / Project Indigo DNG):** Uses Apple linear floating-point RAW and DNG 1.7 `IndigoRender` Metal development (with full gain-map, RGBTables, crop-origin/size, and orientation support); supports automatic perspective correction while bypassing external AI denoising by design.
+  - **Standard Camera RAW (LibRaw + LLVM OpenMP + Body Calibration, up to 120 MP):** Decodes in parallel via LibRaw + LLVM OpenMP into the calibrated linear working space (including 61 MP Sony A7R V and 102 MP Hasselblad X2D II 100C bodies) with full support for open-source AI denoising and automatic perspective correction.
+  - **RAW 9 (Apple ProRAW / Project Indigo DNG):** Apple ProRAW runs through Apple linear floating-point RAW; Project Indigo DNG features descending decoder-version fallback and dual `IndigoRender` Metal modes (Linear Pass-Through with HDR headroom / Adobe Native Color SDR), with automatic perspective correction and on-device denoise bypass.
 - **Open-Source AI Denoising (Core ML):** Dual-model support (`DRUNet` and `NAFNet`) using linear log-encoded `512×512` tiled inference with separable Hann blending, independent chroma/luma strength sliders, and `DRUNet` Auto ISO / Sigma control. Skips neural inference during interactive slider drags and runs asynchronously at full resolution with stage progress on export.
 - **Full-Screen Composition & Auto Perspective:** Interactive crop frame, 12 aspect presets + orientation flip, snap-to-zero rotation dial (`-45° ~ +45°`), and LSD vanishing-point perspective rectification (`Off / Vertical / Horizontal / Auto`, strength, auto-crop, pose lock, and manual pitch/roll/yaw fine-tune).
 - **Crash-Safe Persistent Photo Library:** Imported photos, edits, and export preferences persist locally across relaunches with primary/backup manifests, monotonic serialized writes, durable `Staging/` + `Pending/` import protection, storage usage reporting, save/read retries, and disk index rebuild.
@@ -86,7 +86,7 @@ These comparisons come from CXO's actual RAW processing pipeline. Each group sho
 
 | Input | Pipeline | AI Denoise | Auto Perspective & Crop |
 | --- | --- | --- | --- |
-| Standard Camera RAW (ARW / NEF / RW2 / CR2 / DNG, etc.) | LibRaw + Body Calibration | Supported (Core ML linear) | Supported |
+| Standard Camera RAW (ARW / NEF / RW2 / CR2 / 3FR / DNG, etc., up to 120 MP) | LibRaw + Body Calibration | Supported (Core ML linear) | Supported |
 | Apple ProRAW / Project Indigo DNG (RAW 9) | Core Image Linear Float / `IndigoRender` Metal | Bypassed (on-device) | Supported |
 | JPEG / PNG / HEIC | Standard sRGB pipeline | Bypassed | Standard pipeline |
 
@@ -111,10 +111,13 @@ python3 iOS/gen_project.py
 # 4. Build an unsigned IPA (or open iOS/CXOFilmPack.xcodeproj in Xcode to sign & run)
 ./build-ipa.command
 
-# 5. Run regression tests (denoise/perspective, Metal pipeline & cache, photo library persistence)
+# 5. Run regression tests (denoise/perspective, Metal pipeline, Indigo & timing, iPad memory, photo library, LibRaw)
 bash tests/run.sh
 bash tests/metal-pipeline-regression.sh
+bash tests/indigo-regression.sh
+bash tests/v112-ipad-regression.sh
 bash tests/photo-library-regression.sh
+bash tests/raw-regression.sh
 ```
 
 | Directory | Contents |

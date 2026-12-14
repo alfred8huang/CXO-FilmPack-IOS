@@ -11,26 +11,26 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 ![Core](https://img.shields.io/badge/Core-Kotlin%20Multiplatform%20%2B%20Core%20ML%20%2B%20Metal-729678)
 [![License](https://img.shields.io/badge/许可-禁止商用-a57762)](LICENSE)
 
-[English](README.en.md) · [前后端接入契约](docs/FRONTEND_HANDOFF_CONTRACT.md) · [LibRaw 接入说明](docs/RAW-LibRaw-接入.md) · [iOS 性能优化总规划](docs/iOS-性能优化总规划.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [反馈问题](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
+[English](README.en.md) · [v1.1.2 更新说明](docs/v1.1.2-更新说明.md) · [前后端接入契约](docs/FRONTEND_HANDOFF_CONTRACT.md) · [LibRaw 接入说明](docs/RAW-LibRaw-接入.md) · [iOS 性能优化总规划](docs/iOS-性能优化总规划.md) · [Releases](https://github.com/alfred8huang/CXO-FilmPack-IOS/releases) · [反馈问题](https://github.com/alfred8huang/CXO-FilmPack-IOS/issues)
 
 </div>
 
 在 iPhone 与 iPad 上给照片加入真实胶片色彩、颗粒、开源 AI 降噪与自动透视矫正。完整移植 CXO FilmPack 1.1.0 核心引擎（Kotlin Multiplatform + Metal 加速），支持 LibRaw（LLVM OpenMP 并行）相机 RAW 机身标定、Apple ProRAW 与 Project Indigo Linear DNG 显影，也可直接编辑 JPEG、PNG 与 HEIC。所有处理（含 Core ML 降噪与几何矫正）均在设备本地离线完成，无需上传。
 
-## 本次版本重点改进
+## 本次版本重点改进（v1.1.2）
 
-- **CPU + Metal GPU 协同调度与 RAW 性能大幅提升**：
-  - **LibRaw + LLVM OpenMP 19.1.7 并行解码**：静态编译集成 LLVM OpenMP，多线程加速标准相机 RAW 解码与去马赛克，并优化临时 RGB16 缓冲映射以降低 48MP–61MP 大像素 RAW 峰值内存。
-  - **Metal 双缓冲跨步流水线与零 CoW 回读**：升级 2-slot 双缓冲瓦片流水线（`MetalOutput`），持续重叠 CPU 瓦片准备与 GPU 着色计算，原地写回输出缓冲区消除大尺寸整图写时复制（Zero-CoW），支持快速抢占取消安全回收与 GPU 异常自动回退 CPU。
-  - **分层只读 Metal LRU 缓存与空闲预热**：新增 `MetalBufferCache`（RGB LUT ≤ 24 MiB / HSV 参数 ≤ 6 MiB / 颗粒 ≤ 16 MiB，总稳态 ≤ 48 MiB），响应系统内存警告自动释放；启动空闲时轻量预热 Metal 管线，减少首帧与切胶片卡顿；新增只读性能遥测（`RenderTelemetry`）。
-  - **有界 CPU 并行瓦片调度**：对 Display RGB 路径启用有界多线程瓦片处理；Camera RAW / Linear RAW 保持严格串行以确保零比特色彩一致。
-- **ProRAW / Project Indigo DNG 显影与裁切修复**：
-  - 修复 Apple ProRAW 只显示局部画面与 Project Indigo DNG 色彩/方向偏差问题，补全 DNG 1.7 `ProfileGainTableMap`、`RGBTables`、`DefaultCropOrigin` / `DefaultCropSize` 与方向坐标映射，确保 `IndigoRender.metal` GPU 与 CPU 路径逐像素一致。
-- **本地照片库持久化与多轮崩溃安全加固**：
-  - 新增 `PhotoLibraryStore`，自动持久化保存已导入照片、调色参数、当前选中项与导出设置（存储于本地应用目录且不占用 iCloud 备份），杀后台或重启应用后无缝恢复，可在设置中查看空间占用并一键清空。
-  - 采用 **fail-closed 生命周期状态机**、**串行单调版本号写入**、**主/备双清单（`session.json` + `session.backup.json`）** 与 **隔离 `Staging/` + 持久化 `Pending/` 导入保护标记**：即使遇到启动恢复期切后台、写入失败（如磁盘满 `ENOSPC`）、进程强杀、清单损坏/缺失或目录权限受限，均优先保护本地照片并提供重试保存、重新加载不可读照片与重建图库索引入口。
-- **导出流程稳定性修复与自动化回归测试**：
-  - 修复单张/批量导出状态残留与重复触发问题；新增 Metal 管线/零 CoW/缓存/Indigo 回归测试（`tests/metal-pipeline-regression.sh`）、18 项照片库持久化与异常恢复回归测试（`tests/photo-library-regression.sh`）以及 LibRaw OpenMP 回归脚本（`tests/raw-regression.sh`）。
+- **iPad 导出性能、防崩溃与照片栏滚动修复**：
+  - 引入 `SourceImageBufferPool` 内存池与导出后主动回收机制，收口全分辨率编码/导出内存峰值，彻底修复 8 GB iPad（如 iPad Pro 11" 第三代）导出变慢及「导完一次再点图片闪退」问题；禁止 2000px 预览回写常驻 `originalThumb`（常驻缩略图严格 `<= 360px`）。
+  - 修复 iPad 右侧照片栏（`PhotoGridPanel`）在照片数量较多时无法向下滑动的布局问题。
+- **Project Indigo DNG 解码降级与 A+B 双色彩模式重构**：
+  - `CIRAWFilter` 升级为降序版本自动降级回退（每次回退新建实例，保持 `scaleFactor = 1.0`），修复部分 Project Indigo DNG 强选高版本解码失败的问题；修复 DNG 1.7 `MaskSubArea`（Tag 52536）宽高反转并补全防溢出/类型/安全整数校验。
+  - 设置页新增 **Indigo DNG 双模式切换**：**线性直通（高宽容度，默认）**仅应用 `GainMap2` 并保留 Float32 高光 `> 1.0` 宽容度进入 `RawEngine`；**Adobe 原厂色彩（SDR）**完整应用 `GainMap2 + RGBTables` 与语义蒙版输出 16-bit sRGB 直入 `FilmEngine`，消除双重 S 曲线与过曝。
+  - 严格隔离普通 Apple ProRAW（不受 Indigo 模式影响），引入 `indigoModeVersion` 单调版本号保护异步预览/缩略图/导出竞态，导出签名纳入模式并在中途切换时拦截旧结果发布。
+- **120 MP 超高像素相机 RAW 与哈苏中画幅标定支持**：
+  - 将 LibRaw 相机 RAW 解码上限从 64 MP 提升至 **120 MP**（`max_raw_memory_mb = 1280`），加固 64 位缓存/缩放索引运算，并在超 50 MP 解码前主动回收缓冲池腾出 Jetsam 空间。
+  - 新增 `cameraCalibrationCandidates` 兼容 LibRaw 哈苏传感器后缀命名，实测 **Hasselblad X2D II 100C（105.3 MP `.3fr`）** 与 **Sony A7R V（60.2 MP `.arw`）** 均命中原生机身标定且串行/OpenMP 3 线程逐字节一致。
+- **扩展自动化回归测试套件**：
+  - 新增 `tests/indigo-regression.sh`（7 项核心管线 + 5 项受控异步时序验证）与 `tests/v112-ipad-regression.sh`，并扩展 `tests/raw-regression.sh` 覆盖 61 MP / 102 MP 真实大文件，与既有 Metal 管线及 18 项照片库持久化回归全部通过。详见 [v1.1.2 更新说明](docs/v1.1.2-更新说明.md)。
 
 ## iOS / iPadOS 界面展示
 
@@ -73,8 +73,8 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 
 - **CXO FilmPack 1.1.0 引擎与 Metal GPU 渲染优化**：153 项胶片与风格，支持搜索、收藏、胶片缩略图预览与强度调整；融合式 Metal Compute 管线（`cxoFilm` / `cxoOutput` / `cxoNoiseMix`）将 RGB/HSV 胶片显影、颗粒叠加、WideGamut → sRGB 四面体输出 CMM 及 AI 降噪亮度/色度混合下沉至 GPU，配合 2-slot 双缓冲零 CoW 流水线、分层只读 LRU 缓存（`MetalBufferCache` ≤ 48 MiB）、空闲后台预热与启动 SHA-256 内核自检，在异常时自动无缝回退 CPU。
 - **双轨 RAW 显影管线**：
-  - **标准相机 RAW（LibRaw + LLVM OpenMP + 机身标定）**：使用集成 LLVM OpenMP 并行解码的 LibRaw 与机身标定数据进入线性工作空间，完整支持开源 AI 降噪与自动透视矫正。
-  - **RAW 9（Apple ProRAW / Project Indigo DNG）**：走 Apple 线性浮点直通与修复后的 DNG 1.7 `IndigoRender` Metal 显影（完整支持增益图、RGBTables、裁切区域与方向映射），支持自动透视矫正，外挂 AI 降噪自动旁路（界面提示 `RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路`）。
+  - **标准相机 RAW（LibRaw + LLVM OpenMP + 机身标定，最高 120 MP）**：使用集成 LLVM OpenMP 并行解码的 LibRaw 与机身标定数据进入线性工作空间（支持 Sony A7R V 61 MP、Hasselblad X2D II 100C 102 MP 等高像素机身），完整支持开源 AI 降噪与自动透视矫正。
+  - **RAW 9（Apple ProRAW / Project Indigo DNG）**：Apple ProRAW 走线性浮点直通；Project Indigo DNG 支持解码器版本自动回退与「线性直通（高宽容度）」/「Adobe 原厂色彩（SDR）」双模式 `IndigoRender` Metal 显影，支持自动透视矫正，外挂 AI 降噪自动旁路（界面提示 `RAW 9 已端侧降噪 · 外挂 AI 降噪已旁路`）。
 - **开源 AI 降噪（Core ML）**：支持 `DRUNet` 与 `NAFNet` 双模型，基于线性对数域 `512×512` 重叠分块与可分离 Hann 融合，支持亮度/色度独立降噪强度与 `DRUNet` Auto ISO / Sigma 控制；拖动滑块时跳过推理以保持流畅交互，全分辨率导出时异步执行并实时展示阶段进度。未检测到权重时自动安全降级，不影响透视与显影。
 - **全屏构图与自动透视矫正**：集成可拖拽裁切框、12 种画幅预设与一键横竖翻转、回零吸附旋转拨盘（`-45° ~ +45°`），以及基于 LSD 消失点的自动透视分析（`关闭 / 垂直 / 水平 / 全自动`、矫正强度、自动去黑边、一键锁定预览角度与手动俯仰/滚转/偏航微调）。
 - **本地照片库持久化与崩溃自愈**：导入的照片与调色/导出状态自动序列化保存并维护主备双清单与 `Staging/` / `Pending/` 跨进程导入保护，重启自动恢复；支持查看本地存储占用、重试保存/读取与重建图库索引。
@@ -86,7 +86,7 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 
 | 输入 | 显影管线 | AI 降噪 | 自动透视与裁切 |
 | --- | --- | --- | --- |
-| 标准相机 RAW（ARW / NEF / RW2 / CR2 / DNG 等） | LibRaw + 机身标定 | 支持（Core ML 线性域） | 支持 |
+| 标准相机 RAW（ARW / NEF / RW2 / CR2 / 3FR / DNG 等，最高 120 MP） | LibRaw + 机身标定 | 支持（Core ML 线性域） | 支持 |
 | Apple ProRAW / Project Indigo DNG（RAW 9） | Core Image 线性浮点 / `IndigoRender` Metal | 端侧直通旁路 | 支持 |
 | JPEG / PNG / HEIC | 原有 sRGB 渲染管线 | 旁路 | 保持原图管线 |
 
@@ -111,10 +111,13 @@ python3 iOS/gen_project.py
 # 4. 打包无签名真机 IPA（或在 Xcode 中打开 iOS/CXOFilmPack.xcodeproj 签名安装）
 ./build-ipa.command
 
-# 5. 运行回归测试（降噪与透视 / Metal 管线与缓存 / 照片库持久化生命周期）
+# 5. 运行回归测试（降噪与透视 / Metal 管线与缓存 / Indigo 双模式与时序 / iPad 内存与导出 / 照片库持久化 / LibRaw）
 bash tests/run.sh
 bash tests/metal-pipeline-regression.sh
+bash tests/indigo-regression.sh
+bash tests/v112-ipad-regression.sh
 bash tests/photo-library-regression.sh
+bash tests/raw-regression.sh
 ```
 
 | 目录 | 内容 |
