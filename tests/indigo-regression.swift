@@ -228,8 +228,20 @@ private func meanLumaSRGB16(_ buf: PixelBuffer) -> Double {
 @main
 struct IndigoRegressionTests {
     static func main() throws {
-        let indigoPath = "Raw-Test/Project Indigo_20250710.dng"
-        let proRawPath = "Raw-Test/Iphone PRORAW IMG_1800.DNG"
+        let rawDirs = [
+            ProcessInfo.processInfo.environment["RAW_TEST_DIR"],
+            "Raw-Test",
+            "../Raw-Test"
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        func resolveSample(_ filename: String) -> String {
+            for dir in rawDirs {
+                let candidate = (dir as NSString).appendingPathComponent(filename)
+                if FileManager.default.fileExists(atPath: candidate) { return candidate }
+            }
+            return "Raw-Test/\(filename)"
+        }
+        let indigoPath = resolveSample("Project Indigo_20250710.dng")
+        let proRawPath = resolveSample("Iphone PRORAW IMG_1800.DNG")
         let indigoURL = URL(fileURLWithPath: indigoPath)
         let proRawURL = URL(fileURLWithPath: proRawPath)
         expect(FileManager.default.fileExists(atPath: indigoPath), "Missing sample file: \(indigoPath)")
@@ -258,6 +270,11 @@ struct IndigoRegressionTests {
             expect(abs(be - (-1.49)) < 1e-6, "Expected baselineExposure == -1.49, got \(be)")
         } else {
             expect(false, "Expected non-nil baselineExposure")
+        }
+        if let beo = profile.baselineExposureOffset {
+            expect(abs(beo - (-0.47)) < 1e-6, "Expected baselineExposureOffset == -0.47, got \(beo)")
+        } else {
+            expect(false, "Expected non-nil baselineExposureOffset")
         }
         guard let gm = profile.gainMap else {
             fputs("FAIL: Expected gainMap\n", stderr)
@@ -466,7 +483,9 @@ struct IndigoRegressionTests {
         expect(abs(prodModeB.linearRaw!.exposureBiasEv - 0.84) < 1e-5 && prodModeB.linearRaw!.decoderRecoveryEv == 0,
                "Production Mode B exposure metadata mismatch: ev=\(prodModeB.linearRaw!.exposureBiasEv), rec=\(prodModeB.linearRaw!.decoderRecoveryEv)")
         let meanB = meanLumaFloat(prodModeB)
-        expect(meanB > 0.12 && meanB < 0.35, "Mode B linear ProPhoto mean should be scene-referred (~0.21), got \(meanB)")
+        let rawOrigDispB = 11.0 * meanB / (1.0 + 10.0 * meanB)
+        expect(meanB > 0.06 && meanB < 0.14 && rawOrigDispB > 0.42 && rawOrigDispB < 0.64,
+               "Mode B linear ProPhoto mean should align to CXO camera-linear midtone (~0.09 -> RawOriginalTone ~0.52), got mean=\(meanB) disp=\(rawOrigDispB)")
 
         let prodModeA = try indigoSrc.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: .original, indigoMode: .adobeSDR)
         expect(prodModeA.is16 && !prodModeA.isFloat && prodModeA.cameraRaw == nil && prodModeA.linearRaw == nil,
@@ -475,7 +494,7 @@ struct IndigoRegressionTests {
                "Production Mode A must route to .displayRGB (prepareJob), bypassing RawEngine.transformLinear")
         expect(prodModeA.cgImage() != nil, "Production Mode A must produce a valid 16-bit CGImage")
         let meanA = meanLumaSRGB16(prodModeA)
-        expect(meanA > 0.45 && meanA < 0.90, "Mode A sRGB16 mean out of expected display range: \(meanA)")
+        expect(meanA > 0.45 && meanA < 0.68, "Mode A sRGB16 mean out of expected non-overexposed display range: \(meanA)")
 
         // Verify real Indigo RGBTables + parsed partial-crop MaskSubArea sky mask modulation
         var profileWithActiveSky = profile

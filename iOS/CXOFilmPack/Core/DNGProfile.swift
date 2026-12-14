@@ -33,6 +33,7 @@ struct DNGProfile {
     var isIndigo = false
     var orientation: Int = 1
     var baselineExposure: Double?
+    var baselineExposureOffset: Double?
     var cropInActiveArea = CGRect(x: 0, y: 0, width: 1, height: 1)
     var rawDisplaySize: (width: Int, height: Int)?
     var toneCurve: [Float]? = nil      // x0,y0,x1,y1…
@@ -55,6 +56,7 @@ struct DNGProfile {
 
         if let e = ifd0[274] { p.orientation = Int(r.uints(e).first ?? 1) }
         if let e = ifd0[50730], e.type == 10, e.count == 1 { p.baselineExposure = r.rationals(e, signed: true).first }
+        if let e = ifd0[51109], e.type == 10, e.count == 1 { p.baselineExposureOffset = r.rationals(e, signed: true).first }
         if let e = ifd0[50940] {
             let c = r.floats(e)
             let identity = c.count == 4 && c[0] == 0 && c[1] == 0 && c[2] == 1 && c[3] == 1

@@ -190,9 +190,7 @@ extension RenderQueue {
   ) async -> Result<PixelBuffer?, Error> {
     var config = options
     config.readExif(source)
-    let edge =
-      previewEdge.map { max(16, min(1024, $0)) }
-      ?? max(source.pixelSize.width, source.pixelSize.height)
+    let edge = previewEdge.map { max(16, min(1024, $0)) } ?? Int.max
     return await run(
       priority: previewEdge == nil ? .export : .preview, key: key, runtime: runtime, film: film,
       look: look,

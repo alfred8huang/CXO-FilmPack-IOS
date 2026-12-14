@@ -172,6 +172,14 @@ struct PadLayout: View {
 
             Divider()
 
+            if model.currentPhoto?.source.isIndigoDNG == true {
+                Picker("Indigo 色彩", selection: $m.indigoColorMode) {
+                    ForEach(IndigoColorMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+            }
+
             Toggle(isOn: $m.alwaysShowHistogram) {
                 Label("常驻 RGB 直方图", systemImage: "chart.bar.xaxis")
             }

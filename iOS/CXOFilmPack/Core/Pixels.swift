@@ -604,25 +604,31 @@ final class SourceImage: @unchecked Sendable {
             w = exif?[kCGImagePropertyExifPixelXDimension as String] as? Int ?? 0
             h = exif?[kCGImagePropertyExifPixelYDimension as String] as? Int ?? 0
         }
-        var raw = type.flatMap { UTType($0) }?.conforms(to: .rawImage) == true
         if w > 0 && h > 0 {
             let orientation = props[kCGImagePropertyOrientation as String] as? Int ?? 1
             if orientation >= 5 { swap(&w, &h) }
-            if let extType = UTType(filenameExtension: url.pathExtension), extType.conforms(to: .rawImage) {
-                raw = true
-            }
-        } else {
-            #if canImport(CxoRaw)
-            // LibRaw already applies display orientation. Do not swap a second time.
-            var width: Int32 = 0, height: Int32 = 0
-            if cxo_raw_probe_size(url.path, &width, &height) != 0 {
-                w = Int(width)
-                h = Int(height)
-                raw = true
-            }
-            #endif
+        }
+        var raw = type.flatMap { UTType($0) }?.conforms(to: .rawImage) == true
+        if let extType = UTType(filenameExtension: url.pathExtension), extType.conforms(to: .rawImage) {
+            raw = true
         }
         let isDNG = type == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
+        #if canImport(CxoRaw)
+        if raw || isDNG || w <= 0 || h <= 0 {
+            // LibRaw already applies display orientation. Do not swap a second time.
+            // Some camera RAWs (e.g. Hasselblad .3fr) expose only the ~10 MP IFD0 preview to ImageIO;
+            // always prefer the larger LibRaw full-sensor dimensions when available.
+            var width: Int32 = 0, height: Int32 = 0
+            if cxo_raw_probe_size(url.path, &width, &height) != 0 {
+                let pw = Int(width), ph = Int(height)
+                if Int64(pw) * Int64(ph) > Int64(w) * Int64(h) {
+                    w = pw
+                    h = ph
+                }
+                raw = true
+            }
+        }
+        #endif
         var detectedIndigoDNG = false
         if isDNG, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
            let profile = DNGProfile.parse(data) {
@@ -766,6 +772,9 @@ final class SourceImage: @unchecked Sendable {
         .cacheIntermediates: false,
     ])
     private static let rawDecoderExposure: Float = -2.0
+    /// Aligns Indigo GainMap2 display-linear ProPhoto output to CXO RawEngine's camera-linear neutral reference
+    /// (RawOriginalTone 11x/(1+10x) maps ~0.083 -> 50% gray), keeping RawSensorToWorking at gain = 1.0.
+    private static let indigoLinearRawAlignEv: Float = -0.84
 
     /// Returns ordered `(model, make)` candidates for `RawEngine` calibration lookup.
     /// LibRaw appends sensor suffixes to some Hasselblad models (e.g. `"X2D II 100C"` -> `"X2D II 100C-100c"`,
@@ -898,9 +907,14 @@ final class SourceImage: @unchecked Sendable {
                 if let hook = Self.testDecoderAttemptHook {
                     guard try hook(version) else { return nil }
                 }
+                let isIndigo = adobe?.isIndigo == true
                 filter.decoderVersion = version
                 filter.isGamutMappingEnabled = true
-                filter.baselineExposure = Float(adobe?.baselineExposure ?? 0)
+                // For Project Indigo DNG, keep CIRAWFilter.baselineExposure = 0 and merge DNG
+                // BaselineExposure (+ BaselineExposureOffset) explicitly in CIExposureAdjust so
+                // negative baseline exposures are never ignored, clamped, or double-applied across
+                // iOS/macOS Core Image versions. Keep Apple ProRAW untouched.
+                filter.baselineExposure = isIndigo ? 0 : Float(adobe?.baselineExposure ?? 0)
                 if adobe != nil { filter.orientation = .up }
                 filter.boostAmount = 0
                 filter.boostShadowAmount = 0
@@ -924,8 +938,17 @@ final class SourceImage: @unchecked Sendable {
                         // Scale in sensor space before IndigoRender (GainMap/Masks use normalized 0..1 coords),
                         // then IndigoRender restores EXIF orientation at the end.
                         let sized = Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
-                        let base = sized.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -Self.rawDecoderExposure])
-                        return IndigoRender.process(base, profile: adobe, applyRGBTables: useAdobeSDR)
+                        let preIndigoEv: Float = isIndigo
+                            ? (-Self.rawDecoderExposure + Float((adobe.baselineExposure ?? 0) + (adobe.baselineExposureOffset ?? 0)))
+                            : -Self.rawDecoderExposure
+                        let base = sized.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: preIndigoEv])
+                        guard let processed = IndigoRender.process(base, profile: adobe, applyRGBTables: useAdobeSDR) else {
+                            return nil
+                        }
+                        if isIndigo && !useAdobeSDR {
+                            return processed.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: Self.indigoLinearRawAlignEv])
+                        }
+                        return processed
                     } else {
                         return Self.scaledLinearImage(normalizedRaw, targetEdge: targetEdge)
                     }
