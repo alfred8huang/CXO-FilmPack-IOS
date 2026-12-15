@@ -759,22 +759,13 @@ struct EmptyStateView: View {
     }
 }
 
-// One stable surface across empty state, editor, first decode and first preview.
+// Show the blocking progress card only while files are downloading/copying into the library.
+// Once files are in, enter the workbench immediately with embedded previews and decode on demand.
 private struct ImportActivity: View {
     @Environment(EditorModel.self) private var model
     var body: some View {
         if let stage = model.importProgress {
             ImportCard(stage: stage, fraction: model.importProgressFraction, cancel: model.cancelImportAndPreview)
-        } else if let photo = model.currentPhoto, photo.traceID != nil, model.isRendering {
-            switch photo.phase {
-            case .placeholder, .decoding:
-                ImportCard(stage: photo.source.isRaw ? "正在解码 RAW 原件…" : "正在解码照片…",
-                           detail: photo.name, cancel: model.stopFirstPreview)
-            case .ready:
-                ImportCard(stage: "正在生成首次预览…", detail: photo.name, cancel: model.stopFirstPreview)
-            default:
-                EmptyView()
-            }
         }
     }
 }

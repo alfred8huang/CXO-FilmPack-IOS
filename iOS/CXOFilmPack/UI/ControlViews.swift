@@ -781,7 +781,7 @@ struct SheetOrientationTile: View {
             Color.white.opacity(0.06)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
-                    if let image = photo.stripImage ?? photo.originalThumb {
+                    if let image = photo.stripImage ?? photo.originalThumb ?? photo.placeholder {
                         Image(uiImage: image).resizable().scaledToFill()
                     }
                 }
@@ -819,7 +819,7 @@ struct SheetCropEditor: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let photo, let image = photo.stripImage ?? photo.originalThumb {
+                if let photo, let image = photo.stripImage ?? photo.originalThumb ?? photo.placeholder {
                     editor(photo, image)
                 } else {
                     Text("照片已移除").foregroundStyle(.secondary)

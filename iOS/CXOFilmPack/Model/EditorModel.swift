@@ -1244,6 +1244,7 @@ final class EditorModel {
                     self.importReadToken = nil
                     self.importTask = nil
                     self.importTaskToken = nil
+                    self.decodeNext()
                 }
             }
             let store = PhotoLibraryStore.shared
@@ -1311,7 +1312,6 @@ final class EditorModel {
                         os_signpost(.event, log: rawLog, name: "PlaceholderPublished", signpostID: trace)
                     }
                     first = false
-                    decodeNext()
                 } catch {
                     if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch { return }
                     failures.append("第 \(index + 1) 张：\(error.localizedDescription)")
@@ -1324,21 +1324,10 @@ final class EditorModel {
     }
 
     private func decodeNext() {
-        // Leave the worker free through the selected photo's 2000px preview and film render.
-        guard !decoding, let runtime, !(isRendering && currentPhoto?.ready == true) else { return }
-        func waiting(_ photo: Photo) -> Bool {
-            if case .placeholder = photo.phase { return true }
-            return false
-        }
-        let nextIndex: Int?
-        if isBackgroundWorkPaused {
-            // During export, pause non-current background decoding so `.strip` jobs never starve
-            // `.export`, while keeping the selected photo's own first-decode lane open.
-            nextIndex = currentIndex.flatMap { waiting(photos[$0]) ? $0 : nil }
-        } else {
-            nextIndex = currentIndex.flatMap { waiting(photos[$0]) ? $0 : nil } ?? photos.firstIndex(where: waiting)
-        }
-        guard let i = nextIndex else { return }
+        // Strictly lazy on-demand decode: wait for active file copies to finish so I/O stays
+        // uncontended, and only decode the currently selected photo (never eager background RAWs).
+        guard !copying, !decoding, let runtime, !(isRendering && currentPhoto?.ready == true) else { return }
+        guard let i = currentIndex, case .placeholder = photos[i].phase else { return }
         let decodeToken = UUID()
         let id = photos[i].id, source = photos[i].source
         let isIndigo = source.isIndigoDNG
@@ -1407,6 +1396,13 @@ final class EditorModel {
 
     func selectPhoto(_ id: UUID) {
         guard let i = photos.firstIndex(where: { $0.id == id }), let runtime else { return }
+        if let activeID = activeDecodePhotoID, activeID != id {
+            activeDecodeProgress?.cancel()
+            queue.cancel(keyPrefix: "import-\(activeID)")
+            if let oldIdx = photos.firstIndex(where: { $0.id == activeID }), case .decoding = photos[oldIdx].phase {
+                photos[oldIdx].phase = .placeholder
+            }
+        }
         let photo = photos[i]
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
         renderGeneration += 1
@@ -2267,7 +2263,9 @@ final class EditorModel {
             var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
             for photo in sheetPhotos {
                 guard let film = runtime.films.first(where: { $0.id == photo.filmID }) else { continue }
-                guard let buffer = photo.stripImage?.cgImage.flatMap({ PixelBuffer.from(cgImage: $0) }) ?? photo.thumb else { return nil }
+                guard let buffer = photo.stripImage?.cgImage.flatMap({ PixelBuffer.from(cgImage: $0) })
+                        ?? photo.thumb
+                        ?? photo.placeholder?.cgImage.flatMap({ PixelBuffer.from(cgImage: $0) }) else { return nil }
                 let params = WatermarkInfo(properties: photo.source.properties, film: film.name, category: film.category,
                                            strength: photo.look.strength, number: 1).edgeParams
                 frames.append((buffer, film.name, film.category, params, photo.sheetVertical, photo.sheetCrop))
