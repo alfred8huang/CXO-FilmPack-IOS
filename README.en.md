@@ -29,8 +29,12 @@ Bring authentic film color, grain, open-source AI denoising, and automatic persp
 - **120 MP High-Resolution Camera RAW & Hasselblad X2D II 100C Calibration:**
   - Raised the LibRaw camera RAW ceiling from 64 MP to **120 MP** (`max_raw_memory_mb = 1280`), hardened 64-bit cache/scaling math, and added proactive buffer-pool reclamation prior to >50 MP decodes.
   - Added `cameraCalibrationCandidates` to handle LibRaw's Hasselblad sensor suffix naming; verified bit-exact serial vs. 3-thread OpenMP parity and native calibration matching on **Hasselblad X2D II 100C (105.3 MP `.3fr`)** and **Sony A7R V (60.2 MP `.arw`)**.
+- **~700× Faster 102 MP RAW Slider Previews & Overhauled Photos / Files Import:**
+  - Fixed `RawEngine.sampleFor()` re-reading the full-resolution (612 MB / 102 MP) disk cache on every non-exposure slider drag by caching a 320px unadjusted preview base sample alongside `PostProcessTransform` optimizations, cutting 102 MP Hasselblad `.3fr` interactive adjustments from several seconds to **~4 ms** while keeping full-resolution exports bit-exact.
+  - Upgraded Photos import to stream original RAW assets via `PHAssetResourceManager` (`preferredItemEncoding: .current`), preventing high-res `.3fr` and paired camera RAWs from degrading to ~11 MP JPEG proxies.
+  - Rebuilt file and folder import on UIKit `DocumentPickerPresenter` (`asCopy: true`), added `Info.plist` file sharing (`UIFileSharingEnabled`, `LSSupportsOpeningDocumentsInPlace`, `CFBundleDocumentTypes`) and `.onOpenURL` ("Open in CXO FilmPack" + direct on-device **On My iPhone → CXO FilmPack** folder browser), added a unified `ImportCard` with live progress, timer, and cancellation, and standardized `build-ipa.command` output to `outputs/IPA/CXOFilmPack.ipa`.
 - **Expanded Automated Regression Suites:**
-  - Added `tests/indigo-regression.sh` (7 pipeline tests + 5 controlled async timing tests) and `tests/v112-ipad-regression.sh`, extended `tests/raw-regression.sh` for 61 MP / 102 MP samples, and verified all 5 regression suites pass. See [v1.1.2 Release Notes](docs/v1.1.2-更新说明.md).
+  - Added `tests/indigo-regression.sh` (7 pipeline tests + 5 controlled async timing tests), `tests/v112-ipad-regression.sh`, `tests/raw-preview.sh`, and `tests/raw-import-regression.swift`, extended `tests/raw-regression.sh` for 61 MP / 102 MP samples, and verified all regression suites pass. See [v1.1.2 Release Notes](docs/v1.1.2-更新说明.md).
 
 ## Interface (iPhone & iPad)
 

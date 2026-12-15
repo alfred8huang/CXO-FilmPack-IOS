@@ -19,7 +19,6 @@ struct PhoneLayout: View {
 
     private var suppressMessageToast: Bool {
         if case .error(let errText) = model.renderStatus,
-           model.importProgress == nil,
            model.message == errText {
             return true
         }
@@ -53,7 +52,7 @@ struct PhoneLayout: View {
                 }
                 .padding(.top, 8)
 
-                if !suppressMessageToast {
+                if model.importProgress != nil || !suppressMessageToast {
                     MessageToast()
                         .padding(.top, 6)
                 }

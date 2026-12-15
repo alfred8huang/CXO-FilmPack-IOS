@@ -20,7 +20,7 @@ enum Renderer {
     }
 
     /// Builds the (immutable) Kotlin render plan for one photograph. Must run on the render worker.
-    static func prepare(runtime: FilmRuntime, source: PixelBuffer, film: FilmEntry?, look rawLook: Look) throws -> RenderJob {
+    static func prepare(runtime: FilmRuntime, source: PixelBuffer, film: FilmEntry?, look rawLook: Look, preview: Bool = false, ticket: RenderTicket? = nil) throws -> RenderJob {
         var look = rawLook
         if !look.lightOn { look.resetLight() }
         if !look.colorOn { look.resetColor() }
@@ -38,6 +38,11 @@ enum Renderer {
             whites: Int32(look.whites), blacks: Int32(look.blacks), curve: Int32(look.curve),
             edgeId: look.edgeID, edgeIntensity: Int32(look.edgeIntensity),
             edgePosition: Int32(look.edgePosition), edgeSeed: look.edgeSeed)
+        if ticket?.isCancelled == true { throw HookError.cancelled }
+        if preview && (source.cameraRaw != nil || source.linearRaw != nil) {
+            IosBridgeKt.prepareRawPreviewLut(post: post)
+            if ticket?.isCancelled == true { throw HookError.cancelled }
+        }
         let root = runtime.assetsRoot
         switch source.engineInputRoute {
         case .cameraRaw:
@@ -48,6 +53,7 @@ enum Renderer {
                 camMul0: raw.camMul[0], camMul1: raw.camMul[1], camMul2: raw.camMul[2], camMul3: raw.camMul[3],
                 width: Int32(source.width), height: Int32(source.height), film: film?.choice,
                 intensity: Int32(look.strength), grain: grain, post: post,
+                preview: preview, cancelled: { KotlinBoolean(bool: ticket?.isCancelled ?? false) },
                 loadTexture: { path in TextureLoader.load(path: path, root: root) })
         case .linearRaw:
             guard let lin = source.linearRaw else { throw AppError.message("缺少线性 RAW 元数据") }
@@ -83,6 +89,12 @@ enum JobPriority: Int { case preview = 0, strip = 1, thumbnail = 2, export = 3 }
 final class RenderTicket: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
+    private var prepared = false
+    func finishPreparation() { lock.lock(); prepared = true; lock.unlock() }
+    func cancelPreparation() {
+        lock.lock(); defer { lock.unlock() }
+        if !prepared { flag = true }
+    }
     func cancel() { lock.lock(); flag = true; lock.unlock() }
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
@@ -149,7 +161,8 @@ final class QueuedJob: @unchecked Sendable {
         if film == nil && src.cameraRaw == nil && src.linearRaw == nil { return }
         os_signpost(.begin, log: rawTrace, name: "Prepare render", signpostID: traceID)
         defer { os_signpost(.end, log: rawTrace, name: "Prepare render", signpostID: traceID) }
-        plan = try Renderer.prepare(runtime: runtime, source: src, film: film, look: look)
+        plan = try Renderer.prepare(runtime: runtime, source: src, film: film, look: look, preview: priority != .export, ticket: ticket)
+        ticket.finishPreparation()
         if src.cacheBacked, let raw = src.cameraRaw {
             let data = try Data(contentsOf: raw.cacheURL, options: .alwaysMapped)
             guard data.count == src.width * src.height * 6 else { throw AppError.message("RAW 缓存尺寸不符") }
@@ -871,6 +884,13 @@ final class RenderQueue: @unchecked Sendable {
         } onCancel: { ticket.cancel() }
     }
 
+    // Supersede slow preparation only. Once tiles are rendering, let the
+    // current frame publish so sustained drags cannot starve the display.
+    func cancelPreparation(key: String) {
+        lock.lock(); defer { lock.unlock() }
+        for job in pending where job.key == key { job.ticket.cancelPreparation() }
+    }
+
     /// Drops every queued job whose key matches (e.g. when the photo changes).
     func cancel(keyPrefix: String) {
         lock.lock(); defer { lock.unlock() }
@@ -961,7 +981,7 @@ final class RenderQueue: @unchecked Sendable {
                 remove(job)
                 lastJob = nil
                 job.drainAndRelease()
-                job.finish(.failure(error))
+                job.finish(job.ticket.isCancelled ? .success(nil) : .failure(error))
             }
         }
     }

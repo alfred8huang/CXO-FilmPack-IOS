@@ -36,6 +36,12 @@ void check(int result, const char *stage) {
 }
 
 struct Footprint {
+    cxo_raw_cancel_fn cancelled = nullptr;
+    void *context = nullptr;
+    bool stopping() const { return cancelled && cancelled(context); }
+    void checkCancellation() const {
+        if (stopping()) throw std::runtime_error("RAW decode cancelled");
+    }
 #if defined(DEBUG) && DEBUG
     uint64_t sampled = 0;
     void record(const char *stage) {
@@ -49,12 +55,14 @@ struct Footprint {
                          (unsigned long long)vm.resident_size_peak);
         }
     }
-    static int progress(void *context, LibRaw_progress, int, int) {
-        static_cast<Footprint *>(context)->record("LibRaw progress"); return 0;
-    }
 #else
     void record(const char *) {}
 #endif
+    static int progress(void *context, LibRaw_progress, int, int) {
+        auto &state = *static_cast<Footprint *>(context);
+        state.record("LibRaw progress");
+        return state.stopping() ? 1 : 0;
+    }
     Footprint() { record("decode begin"); }
     ~Footprint() { record("decode end (LibRaw destroyed)"); }
 };
@@ -112,6 +120,7 @@ public:
         const auto *curve = imgdata.color.curve;
 
         for (int top = 0; top < h; top += rows) {
+            footprint.checkCancellation();
             auto convert = [&] {
                 const int count = std::min(rows, h - top);
 #if defined(__aarch64__)
@@ -273,16 +282,21 @@ extern "C" int cxo_raw_probe_size(const char *path, int *w, int *h) {
     } catch (...) { return 0; }
 }
 extern "C" int cxo_raw_decode_camera(const char *in, const char *out, cxo_raw_info *info, char *err, int errLen) {
+    return cxo_raw_decode_cancellable(in, out, info, err, errLen, nullptr, nullptr);
+}
+extern "C" int cxo_raw_decode_cancellable(const char *in, const char *out, cxo_raw_info *info, char *err, int errLen,
+                                           cxo_raw_cancel_fn cancelled, void *context) {
     Footprint footprint;
+    footprint.cancelled = cancelled;
+    footprint.context = context;
     bool created = false;
     if (err && errLen > 0) err[0] = 0;
     try {
         if (!in || !out || !info || !strcmp(in, out)) throw std::runtime_error("Invalid RAW cache path");
         *info = {};
         auto holder = std::make_unique<CameraRaw>(); CameraRaw &raw = *holder;   // heap: see cxo_raw_probe
-#if defined(DEBUG) && DEBUG
+        footprint.checkCancellation();
         raw.set_progress_handler(Footprint::progress, &footprint);
-#endif
         raw.imgdata.rawparams.max_raw_memory_mb = 1280;
         auto &p = raw.imgdata.params;
         p.use_camera_wb = 1; p.use_auto_wb = 0;
@@ -309,8 +323,10 @@ extern "C" int cxo_raw_decode_camera(const char *in, const char *out, cxo_raw_in
             p.cropbox[2] = crop.cwidth; p.cropbox[3] = crop.cheight;
         }
         check(CXO_TIMED("unpack", raw.unpack()), "RAW unpack");
+        footprint.checkCancellation();
         footprint.record("unpacked");
         check(CXO_TIMED("dcraw_process", raw.dcraw_process()), "RAW develop");
+        footprint.checkCancellation();
         footprint.record("developed");
         int w, h, colors, bps;
         raw.get_mem_image_format(&w, &h, &colors, &bps);

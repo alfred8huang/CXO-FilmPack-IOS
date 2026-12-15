@@ -29,7 +29,21 @@ data class PostProcessSettings(
  * independent implementation, not a recovered native development pipeline. */
 class PostProcessTransform(val settings: PostProcessSettings) {
     private val grid by lazy { if (settings.isIdentity) FloatArray(0) else bake() }
-    private val linearGrid by lazy { FloatArray(grid.size) { decode(grid[it]) } }
+    private val serialLinear = lazy {
+        val encoded = grid
+        FloatArray(encoded.size) { decode(encoded[it]) }
+    }
+    private var previewLinear: FloatArray? = null
+    private val linearGrid get() = previewLinear ?: serialLinear.value
+
+    // Called on the serial render worker. Each synchronous worker writes a
+    // disjoint red slice, using the same arithmetic as the serial export LUT.
+    internal fun prepareRawPreview(parallelFor: (Int, (Int) -> Unit) -> Unit) {
+        val residual = rawResidual
+        if (residual.settings.isIdentity || residual.previewLinear != null ||
+            residual.serialLinear.isInitialized()) return
+        residual.previewLinear = residual.bake(parallelFor)
+    }
 
     /** Encoded RGB16 input for the ordinary RGB film entry. */
     fun applyRgb16InPlace(pixels: ShortArray) {
@@ -129,10 +143,11 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         require(pixels.size % 3 == 0)
         val result = FloatArray(3)
         val table = linearGrid
+        val coordinates = linearCoordinates
         for (i in pixels.indices step 3) {
-            sample(linearCoordinates[pixels[i].toInt().coerceIn(0, 32767)],
-                linearCoordinates[pixels[i + 1].toInt().coerceIn(0, 32767)],
-                linearCoordinates[pixels[i + 2].toInt().coerceIn(0, 32767)], table, result)
+            sample(coordinates[pixels[i].toInt().coerceIn(0, 32767)],
+                coordinates[pixels[i + 1].toInt().coerceIn(0, 32767)],
+                coordinates[pixels[i + 2].toInt().coerceIn(0, 32767)], table, result)
             for (c in 0..2) pixels[i + c] = (result[c] * 32767f).roundToInt().coerceIn(0, 32767).toShort()
         }
     }
@@ -195,7 +210,7 @@ class PostProcessTransform(val settings: PostProcessSettings) {
         }
     }
 
-    private fun bake(): FloatArray {
+    private fun bake(parallelFor: ((Int, (Int) -> Unit) -> Unit)? = null): FloatArray {
         val out=FloatArray(65*65*65*3)
         val gain=2.0.pow(settings.exposureEv.toDouble())
         val warmth=settings.temperature/100.0;val tint=settings.tint/100.0
@@ -208,28 +223,37 @@ class PostProcessTransform(val settings: PostProcessSettings) {
             val v=(lin*gain*gains[c]/norm).coerceIn(0.0,1.0)
             ch[c][i]=(if(v<=.0031308) 12.92*v else 1.055*v.pow(1.0/2.4)-.055).toFloat()
         }
-        var index=0
-        for(ri in 0..64) for(gi in 0..64) for(bi in 0..64) {
-            var r=ch[0][ri];var g=ch[1][gi];var b=ch[2][bi]
-            val y=.2126f*r+.7152f*g+.0722f*b;val delta=tone(y)-y
-            r=(r+delta).coerceIn(0f,1f);g=(g+delta).coerceIn(0f,1f);b=(b+delta).coerceIn(0f,1f)
-            if(settings.hue!=0 || settings.saturation!=0 || settings.vibrance!=0) {
-                val hi=max(r,max(g,b));val lo=min(r,min(g,b));val d=hi-lo;val light=(hi+lo)*.5f
-                var sat=if(d==0f) 0f else d/(1f-abs(2f*light-1f))
-                var h=when {d==0f->0f;hi==r->(g-b)/d+if(g<b) 6f else 0f;hi==g->(b-r)/d+2f;else->(r-g)/d+4f}/6f
-                h=((h+settings.hue/360f)%1f+1f)%1f
-                val s=settings.saturation/100f
-                sat=(sat*(1f+s)).coerceIn(0f,1f)
-                sat=(sat+settings.vibrance/100f*sat*(1f-sat)).coerceIn(0f,1f)
-                val chroma=(1f-abs(2f*light-1f))*sat;val hp=h*6f;val x=chroma*(1f-abs(hp%2f-1f));val m=light-chroma*.5f
-                when(hp.toInt()) {
-                    0->{r=chroma;g=x;b=0f};1->{r=x;g=chroma;b=0f};2->{r=0f;g=chroma;b=x}
-                    3->{r=0f;g=x;b=chroma};4->{r=x;g=0f;b=chroma};else->{r=chroma;g=0f;b=x}
+        val linear = parallelFor != null
+        fun bakeSlice(ri: Int) {
+            var index = ri * 65 * 65 * 3
+            for(gi in 0..64) for(bi in 0..64) {
+                var r=ch[0][ri];var g=ch[1][gi];var b=ch[2][bi]
+                val y=.2126f*r+.7152f*g+.0722f*b;val delta=tone(y)-y
+                r=(r+delta).coerceIn(0f,1f);g=(g+delta).coerceIn(0f,1f);b=(b+delta).coerceIn(0f,1f)
+                if(settings.hue!=0 || settings.saturation!=0 || settings.vibrance!=0) {
+                    val hi=max(r,max(g,b));val lo=min(r,min(g,b));val d=hi-lo;val light=(hi+lo)*.5f
+                    var sat=if(d==0f) 0f else d/(1f-abs(2f*light-1f))
+                    var h=when {d==0f->0f;hi==r->(g-b)/d+if(g<b) 6f else 0f;hi==g->(b-r)/d+2f;else->(r-g)/d+4f}/6f
+                    h=((h+settings.hue/360f)%1f+1f)%1f
+                    val s=settings.saturation/100f
+                    sat=(sat*(1f+s)).coerceIn(0f,1f)
+                    sat=(sat+settings.vibrance/100f*sat*(1f-sat)).coerceIn(0f,1f)
+                    val chroma=(1f-abs(2f*light-1f))*sat;val hp=h*6f;val x=chroma*(1f-abs(hp%2f-1f));val m=light-chroma*.5f
+                    when(hp.toInt()) {
+                        0->{r=chroma;g=x;b=0f};1->{r=x;g=chroma;b=0f};2->{r=0f;g=chroma;b=x}
+                        3->{r=0f;g=x;b=chroma};4->{r=x;g=0f;b=chroma};else->{r=chroma;g=0f;b=x}
+                    }
+                    r+=m;g+=m;b+=m
                 }
-                r+=m;g+=m;b+=m
+                r=r.coerceIn(0f,1f);g=g.coerceIn(0f,1f);b=b.coerceIn(0f,1f)
+                if (linear) {
+                    r=decode(r);g=decode(g);b=decode(b)
+                }
+                out[index++]=r;out[index++]=g;out[index++]=b
             }
-            out[index++]=r.coerceIn(0f,1f);out[index++]=g.coerceIn(0f,1f);out[index++]=b.coerceIn(0f,1f)
         }
+        if (parallelFor == null) for (ri in 0..64) bakeSlice(ri)
+        else parallelFor(65, ::bakeSlice)
         return out
     }
     private fun tone(input:Float):Float {

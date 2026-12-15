@@ -46,7 +46,22 @@ struct RenderStatusBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            statusPill
+            if let photo = model.currentPhoto, case .decoding = photo.phase {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(photo.source.isRaw ? "正在解码 RAW 原件…" : "正在解码照片…")
+                    if model.canCancelCurrentDecode && (photo.traceID == nil || model.importProgress != nil) {
+                        Button("取消") { model.cancelCurrentDecode() }.accessibilityLabel("取消解码")
+                    }
+                }
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 12).padding(.vertical, 8).glass()
+            } else if let photo = model.currentPhoto, case .cancelled = photo.phase {
+                Button("解码已取消 · 重试") { model.retryCurrentDecode() }
+                    .font(.caption.weight(.medium)).padding(8).glass()
+            } else {
+                statusPill
+            }
             if let batch = model.lastBatch {
                 HStack(spacing: 8) {
                     Text(batch.text)

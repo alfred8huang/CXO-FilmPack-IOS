@@ -591,6 +591,58 @@ final class SourceImage: @unchecked Sendable {
     }
 #endif
 
+    let fileBytes: Int?
+    let detectedType: String?
+    let imageIOSize: (width: Int, height: Int)
+
+    // A vendor type can be absent from the device's UTI database.
+    static func isRawType(_ identifier: String?, ext: String) -> Bool {
+        if let identifier, UTType(identifier)?.conforms(to: .rawImage) == true { return true }
+        if UTType(filenameExtension: ext)?.conforms(to: .rawImage) == true { return true }
+        let formats: Set<String> = ["3fr","fff","arw","cr2","cr3","crw","dng","nef","nrw","orf",
+                                    "pef","raf","rw2","srw","srf","sr2","rwl","iiq","x3f","mos","mrw","erf","kdc","dcr"]
+        return formats.contains(ext.lowercased()) || identifier?.lowercased() == "com.hasselblad.3fr-raw-image"
+    }
+
+    private static func fileType(_ url: URL) -> String? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceGetType(src) as String?
+    }
+
+    // A TIFF-based camera file may expose a JPEG preview through ImageIO. Check the
+    // container itself before treating a vendor file as a standalone JPEG.
+    private static func isJPEGFile(_ url: URL) -> Bool {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? file.close() }
+        return (try? file.read(upToCount: 3)) == Data([0xff, 0xd8, 0xff])
+    }
+
+    static func deliveredExtension(_ url: URL) -> String {
+        let type = fileType(url).flatMap { UTType($0) }
+        if isJPEGFile(url) { return "jpg" }
+        if !url.pathExtension.isEmpty && url.pathExtension.lowercased() != "tmp" { return url.pathExtension }
+        return type?.preferredFilenameExtension ?? ""
+    }
+
+    static func hasRawPayload(_ url: URL) -> Bool {
+        guard !isJPEGFile(url) else { return false }
+        let type = fileType(url)
+        if isRawType(type, ext: "") { return true }
+        #if canImport(CxoRaw)
+        if cxo_raw_probe(url.path) != 0 { return true }
+        #endif
+        // Keep unsupported vendor files available for Core Image, but never accept a rendered image.
+        return isRawType(nil, ext: url.pathExtension) && (type == UTType.tiff.identifier || type == nil)
+    }
+
+    func estimatedSize(maxEdge: Int) -> (width: Int, height: Int) {
+        let longest = max(pixelSize.width, pixelSize.height)
+        guard maxEdge > 0, maxEdge < longest else { return pixelSize }
+        let scale = Double(maxEdge) / Double(longest)
+        return (max(1, Int((Double(pixelSize.width) * scale).rounded())),
+                max(1, Int((Double(pixelSize.height) * scale).rounded())))
+    }
+
     init(url: URL, ownsCopy: Bool = false) throws {
         self.ownsCopy = ownsCopy
         let src = CGImageSourceCreateWithURL(url as CFURL, nil)
@@ -608,20 +660,23 @@ final class SourceImage: @unchecked Sendable {
             let orientation = props[kCGImagePropertyOrientation as String] as? Int ?? 1
             if orientation >= 5 { swap(&w, &h) }
         }
-        var raw = type.flatMap { UTType($0) }?.conforms(to: .rawImage) == true
-        if let extType = UTType(filenameExtension: url.pathExtension), extType.conforms(to: .rawImage) {
-            raw = true
-        }
-        let isDNG = type == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"
+        self.fileBytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        self.detectedType = type
+        self.imageIOSize = (w, h)
+        // Old sessions may contain a JPEG named after the asset's advertised RAW type.
+        let jpeg = Self.isJPEGFile(url)
+        var raw = !jpeg && Self.isRawType(type, ext: url.pathExtension)
+        let isDNG = !jpeg && (type == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng")
         #if canImport(CxoRaw)
-        if raw || isDNG || w <= 0 || h <= 0 {
+        if raw || isDNG || type == nil || type == UTType.tiff.identifier || (type == UTType.jpeg.identifier && !jpeg) || w <= 0 || h <= 0 {
             // LibRaw already applies display orientation. Do not swap a second time.
             // Some camera RAWs (e.g. Hasselblad .3fr) expose only the ~10 MP IFD0 preview to ImageIO;
             // always prefer the larger LibRaw full-sensor dimensions when available.
             var width: Int32 = 0, height: Int32 = 0
-            if cxo_raw_probe_size(url.path, &width, &height) != 0 {
+            let probe = cxo_raw_probe_size(url.path, &width, &height)
+            if probe == 1 || (probe == 2 && (raw || isDNG || w <= 0 || h <= 0)) {
                 let pw = Int(width), ph = Int(height)
-                if Int64(pw) * Int64(ph) > Int64(w) * Int64(h) {
+                if (probe == 1 && !isDNG) || Int64(pw) * Int64(ph) > Int64(w) * Int64(h) {
                     w = pw
                     h = ph
                 }
@@ -630,7 +685,7 @@ final class SourceImage: @unchecked Sendable {
         }
         #endif
         var detectedIndigoDNG = false
-        if isDNG, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+        if isDNG, let data = try? Data(contentsOf: url, options: .alwaysMapped),
            let profile = DNGProfile.parse(data) {
             detectedIndigoDNG = profile.isIndigo && profile.needsAdobeRender
             if let rawSize = profile.rawDisplaySize, rawSize.width * rawSize.height > w * h {
@@ -649,7 +704,8 @@ final class SourceImage: @unchecked Sendable {
 
     /// Decode only on the single render worker.
     /// Camera RAW stays on LibRaw, independently of legacy stored settings.
-    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode = .linear) throws -> PixelBuffer {
+    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode = .linear, cancellation: Progress? = nil) throws -> PixelBuffer {
+        if cancellation?.isCancelled == true { throw CancellationError() }
         let longest = max(pixelSize.width, pixelSize.height)
         let edge = max(16, min(maxEdge, longest))
         if isRaw {
@@ -660,7 +716,7 @@ final class SourceImage: @unchecked Sendable {
                 indigoChecked = true
                 if let src = CGImageSourceCreateWithURL(url as CFURL, nil),
                    ((CGImageSourceGetType(src) as String?) == "com.adobe.raw-image" || url.pathExtension.lowercased() == "dng"),
-                   let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                   let data = try? Data(contentsOf: url, options: .alwaysMapped),
                    let profile = DNGProfile.parse(data), profile.needsAdobeRender {
                     if apple || profile.isIndigo { indigoProfile = profile }
                 }
@@ -691,7 +747,16 @@ final class SourceImage: @unchecked Sendable {
                 var info = cxo_raw_info()
                 var error = [CChar](repeating: 0, count: 512)
                 let cache = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-raw-\(UUID().uuidString).rgb16")
-                let status = cxo_raw_decode_camera(url.path, cache.path, &info, &error, Int32(error.count))
+                let status = withExtendedLifetime(cancellation) {
+                    cxo_raw_decode_cancellable(url.path, cache.path, &info, &error, Int32(error.count), { context in
+                        guard let context else { return 0 }
+                        return Unmanaged<Progress>.fromOpaque(context).takeUnretainedValue().isCancelled ? 1 : 0
+                    }, cancellation.map { Unmanaged.passUnretained($0).toOpaque() })
+                }
+                if cancellation?.isCancelled == true {
+                    if status == 0 { try? FileManager.default.removeItem(at: cache) }
+                    throw CancellationError()
+                }
                 if status == 0 {
                     var modelBytes = info.model, makeBytes = info.make
                     let librawModel = withUnsafeBytes(of: &modelBytes) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
@@ -743,6 +808,10 @@ final class SourceImage: @unchecked Sendable {
             }
             // Fallback for linear DNGs, compressed RAWs, or uncalibrated cameras supported by Apple RAW.
             if let fallback = try? linearRawBuffer(edge: edge, longest: longest, indigoMode: indigoMode) {
+                // Allow normal active-area cropping, but reject a preview-only system RAW decode.
+                if maxEdge >= longest && max(fallback.width, fallback.height) < longest / 2 {
+                    throw AppError.message("系统 RAW 仅返回 \(fallback.width)×\(fallback.height)，原图应为 \(pixelSize.width)×\(pixelSize.height)。\(librawError?.localizedDescription ?? "")")
+                }
                 return fallback
             }
             if let librawError { throw librawError }

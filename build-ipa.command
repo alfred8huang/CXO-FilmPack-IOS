@@ -1,33 +1,63 @@
 #!/bin/bash
-# Double-click in Finder. Builds a Release, unsigned IPA for sideloading (SideStore / AltStore re-sign it)
-# and writes CXOFilmPack.ipa next to this script. Log: build-ipa.log.
+# Finder 双击运行。正式包和日志保存在项目 outputs/IPA 下。
+set -euo pipefail
 cd "$(dirname "$0")" || exit 1
-LOG="$PWD/build-ipa.log"
-CACHE=""
-if [ -d /Volumes/Alfred-T5 ] && mkdir -p /Volumes/Alfred-T5/DevCache 2>/dev/null; then
-  CACHE=/Volumes/Alfred-T5/DevCache
+
+OUT="$PWD/outputs/IPA"
+mkdir -p "$OUT/logs"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG="$OUT/logs/CXOFilmPack-$STAMP.log"
+IPA="$OUT/CXOFilmPack.ipa"
+: > "$LOG"
+
+WORK=$(mktemp -d "$OUT/.building.XXXXXXXX")
+cleanup() {
+    local result=$?
+    trap - EXIT
+    if ! rm -rf -- "$WORK"; then
+        echo "清理失败，请检查 $WORK" >&2
+        result=1
+    fi
+    if [[ $result -ne 0 ]]; then
+        echo "构建未正常完成，详情见 $LOG" >&2
+    fi
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+build_ipa() {
+    echo "构建时间  $(date)"
+    xcodebuild -version
+    echo "正在编译 iPhone / iPad Release 版本…"
+    xcodebuild -project iOS/CXOFilmPack.xcodeproj -scheme CXOFilmPack \
+        -destination 'generic/platform=iOS' -configuration Release \
+        -derivedDataPath "$WORK/DerivedData" CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+    local app="$WORK/DerivedData/Build/Products/Release-iphoneos/CXOFilmPack.app"
+    if [[ ! -f "$app/Info.plist" || ! -x "$app/CXOFilmPack" ]]; then
+        echo "error: 未找到完整的 CXOFilmPack.app"
+        return 1
+    fi
+    echo "正在打包并校验未签名 IPA…"
+    mkdir "$WORK/Payload"
+    mv "$app" "$WORK/Payload/"
+    (cd "$WORK" && /usr/bin/zip -qry "CXOFilmPack.ipa" Payload)
+    /usr/bin/unzip -tq "$WORK/CXOFilmPack.ipa"
+    # Verify first, then atomically overwrite the previous IPA.
+    mv -f "$WORK/CXOFilmPack.ipa" "$IPA"
+    if [[ -e "$WORK/CXOFilmPack.ipa" || ! -s "$IPA" ]]; then
+        echo "error: 归档失败"
+        return 1
+    fi
+    echo "打包完成  $IPA ($(du -h "$IPA" | cut -f1))"
+}
+
+echo "构建日志  $LOG"
+build_ipa 2>&1 | tee -a "$LOG" | awk '/^(构建时间|Xcode |正在|打包完成|\*\* BUILD)|error:|^ld:|Undefined symbols/ {print; fflush()}'
+echo "归档目录  $OUT"
+if [[ -t 1 && "${TERM_PROGRAM:-}" == Apple_Terminal ]]; then
+    open -R "$IPA" || echo "请在归档目录中查看 IPA。"
 fi
-DD="${CACHE:-$PWD/build}/ipa-dd"
-{
-  echo "== $(date)"
-  echo "== Xcode: $(xcodebuild -version 2>&1 | head -1)"
-  xcodebuild -project iOS/CXOFilmPack.xcodeproj -scheme CXOFilmPack \
-    -destination 'generic/platform=iOS' -configuration Release \
-    -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 \
-    | grep -E "error:|BUILD|ld:|Undefined|\*\* " | head -200
-  status=${PIPESTATUS[0]}
-  echo "== xcodebuild exit=$status"
-  APP="$DD/Build/Products/Release-iphoneos/CXOFilmPack.app"
-  if [ "$status" = 0 ] && [ -d "$APP" ]; then
-    WORK=$(mktemp -d)
-    mkdir -p "$WORK/Payload" && cp -R "$APP" "$WORK/Payload/"
-    rm -f CXOFilmPack.ipa
-    (cd "$WORK" && /usr/bin/zip -qry "$OLDPWD/CXOFilmPack.ipa" Payload)
-    rm -rf "$WORK"
-    echo "== IPA: $PWD/CXOFilmPack.ipa ($(du -h CXOFilmPack.ipa | cut -f1))"
-    echo "== exit=0"
-  else
-    echo "== exit=1"
-  fi
-} 2>&1 | tee "$LOG"
-echo; echo "已写入 build-ipa.log,可以关闭此窗口。"

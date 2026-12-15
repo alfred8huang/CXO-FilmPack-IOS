@@ -29,8 +29,12 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 - **120 MP 超高像素相机 RAW 与哈苏中画幅标定支持**：
   - 将 LibRaw 相机 RAW 解码上限从 64 MP 提升至 **120 MP**（`max_raw_memory_mb = 1280`），加固 64 位缓存/缩放索引运算，并在超 50 MP 解码前主动回收缓冲池腾出 Jetsam 空间。
   - 新增 `cameraCalibrationCandidates` 兼容 LibRaw 哈苏传感器后缀命名，实测 **Hasselblad X2D II 100C（105.3 MP `.3fr`）** 与 **Sony A7R V（60.2 MP `.arw`）** 均命中原生机身标定且串行/OpenMP 3 线程逐字节一致。
+- **102 MP 大 RAW 滑块 ~700× 预览提速与相册/文件导入全链路重构**：
+  - 修复 `RawEngine.sampleFor()` 在拖动非曝光滑块时反复重读全分辨率（612 MB / 102 MP）磁盘缓存的问题，引入 320px 预览基准样本缓存与 `PostProcessTransform` 优化，102 MP 哈苏 `.3fr` 调色滑块预览由数秒降至 **~4 ms**，同时保持全分辨率导出逐字节一致。
+  - 相册导入升级为 `PHAssetResourceManager` 原件直读（`preferredItemEncoding: .current`），避免哈苏 `.3fr` 等相机 RAW 被降级为 ~11 MP JPEG 代理。
+  - 重构文件与文件夹导入流程：改用 UIKit `DocumentPickerPresenter`（`asCopy: true`），补齐 `Info.plist` 文件共享、`LSSupportsOpeningDocumentsInPlace` 与 `.onOpenURL`（支持系统「文件」App 直接「打开方式 → CXO FilmPack」及「我的 iPhone → CXO FilmPack」本机文件夹直读），统一提供带进度条、耗时与一键取消的 `ImportCard`，并固定 `build-ipa.command` 输出路径为 `outputs/IPA/CXOFilmPack.ipa`。
 - **扩展自动化回归测试套件**：
-  - 新增 `tests/indigo-regression.sh`（7 项核心管线 + 5 项受控异步时序验证）与 `tests/v112-ipad-regression.sh`，并扩展 `tests/raw-regression.sh` 覆盖 61 MP / 102 MP 真实大文件，与既有 Metal 管线及 18 项照片库持久化回归全部通过。详见 [v1.1.2 更新说明](docs/v1.1.2-更新说明.md)。
+  - 新增 `tests/indigo-regression.sh`（7 项核心管线 + 5 项受控异步时序验证）、`tests/v112-ipad-regression.sh`、`tests/raw-preview.sh` 与 `tests/raw-import-regression.swift`，并扩展 `tests/raw-regression.sh` 覆盖 61 MP / 102 MP 真实大文件，与既有 Metal 管线及 18 项照片库持久化回归全部通过。详见 [v1.1.2 更新说明](docs/v1.1.2-更新说明.md)。
 
 ## iOS / iPadOS 界面展示
 

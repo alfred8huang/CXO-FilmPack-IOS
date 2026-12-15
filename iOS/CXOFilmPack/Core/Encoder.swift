@@ -48,7 +48,18 @@ enum Encoder {
         guard fileSize > 0 else {
             throw AppError.message("输出文件为空，请检查存储空间")
         }
+        guard let size = encodedSize(url), size.width == buffer.width, size.height == buffer.height else {
+            throw AppError.message("编码后尺寸与渲染结果不符，已停止导出")
+        }
         succeeded = true
+    }
+
+    static func encodedSize(_ url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let w = props[kCGImagePropertyPixelWidth as String] as? Int,
+              let h = props[kCGImagePropertyPixelHeight as String] as? Int else { return nil }
+        return (w, h)
     }
 
     /// Keeps EXIF/GPS/TIFF capture metadata; pixels are already upright, so orientation is reset.

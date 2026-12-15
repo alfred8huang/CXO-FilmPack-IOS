@@ -178,7 +178,7 @@ final class SourceImage: @unchecked Sendable {
         self.isProRAW = isProRAW
     }
 
-    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode) throws -> PixelBuffer {
+    func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode, cancellation: Progress? = nil) throws -> PixelBuffer {
         if isIndigoDNG {
             if indigoMode == .adobeSDR {
                 return PixelBuffer(tag: "\(label)-e\(maxEdge)-adobeSDR", isFloat: false, is16: true, linearRaw: nil)
@@ -368,6 +368,8 @@ final class RenderQueue: @unchecked Sendable {
         }
     }
 
+    func cancelPreparation(key: String) {}
+
     func cancel(keyPrefix prefix: String) {
         let toCancel: [TestGate] = lock.withLock {
             cancelledPrefixes.append(prefix)
@@ -498,11 +500,14 @@ final class ProductionEditorHarness {
     var previewBuffer: PixelBuffer?
     var renderTask: Task<Void, Never>?
     var renderGeneration = 0
+    var adjustmentGeneration: Int?
+    var adjustmentPending = false
     let queue = RenderQueue()
     var thumbs = ThumbLRUCache(maxCount: 120)
     var isBackgroundWorkPaused = false
     var deferredStripIDs: Set<UUID> = []
     var pendingStripRefreshAfterDecode: Set<UUID> = []
+    var activeDecodeProgress: Progress?
     var activeDecodeToken: UUID?
     var activeDecodePhotoID: UUID?
     var copying = false
@@ -897,6 +902,46 @@ struct IndigoTimingRegressionTests {
                    "T5: ControlViews.swift still contains legacy unverified `!m.exportedURLs.isEmpty` Share/Save guard")
         }
         print("PASS [T5/5]: Verbatim ControlViews.currentExportSignature (single/selected/all/sheet) & hasFreshExport Share/Save gate verified")
+        do {
+            let m = ProductionEditorHarness()
+            let id = UUID()
+            let source = SourceImage(label: "cancel", isIndigoDNG: false)
+            m.photos = [Photo(phase: .placeholder, id: id, source: source, name: "Cancel",
+                              filmID: m.runtime!.films[0].id)]
+            let gate = m.queue.armGate(forKeyPrefix: "import-\(id)")
+            m.selectPhoto(id)
+            await gate.waitUntilEntered()
+            let original = m.activeDecodeProgress
+            m.cancelCurrentDecode()
+            expect(original?.isCancelled == true && !m.isRendering, "first decode did not cancel")
+            if case .cancelled = m.photos[0].phase {} else { fatalError("missing cancelled state") }
+            m.retryCurrentDecode()
+            gate.release()
+            let resumed = await waitUntil { m.photos[0].ready && !m.decoding && !m.isRendering }
+            expect(resumed, "cancelled decode did not resume on retry")
+        }
+        print("PASS: first decode cancellation and immediate retry")
+        do {
+            let m = ProductionEditorHarness()
+            let id = UUID()
+            let source = SourceImage(label: "first-preview", isIndigoDNG: false)
+            var photo = Photo(phase: .ready, traceID: OSSignpostID(log: rawLog), id: id,
+                              source: source, name: "First", filmID: m.runtime!.films[0].id)
+            photo.thumb = try source.makeBuffer(maxEdge: 360, runtime: m.runtime!, pipeline: .original, indigoMode: .linear)
+            m.photos = [photo]
+            let gate = m.queue.armGate(forKeyPrefix: "preview-original")
+            m.selectPhoto(id)
+            await gate.waitUntilEntered()
+            m.stopFirstPreview()
+            gate.release()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            expect(!m.isRendering && m.previewBuffer == nil && m.photos[0].ready,
+                   "cancelled preview published stale data or discarded decoded source")
+            m.retryCurrentDecode()
+            let ready = await waitUntil { m.result != nil && !m.isRendering && m.photos[0].traceID == nil }
+            expect(ready, "first preview retry did not publish")
+        }
+        print("PASS: first preview cancellation, stale completion and retry")
         print("ALL INDIGO EDITOR TIMING TESTS PASSED")
     }
 }

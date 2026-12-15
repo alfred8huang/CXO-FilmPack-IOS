@@ -45,6 +45,8 @@ enum RawRoute: Equatable {
 /// One open photograph with its own film and look.
 private let rawLog = OSLog(subsystem: "CXOFilmPack", category: "RAW")
 
+typealias ImportReport = @Sendable (String, Double?) -> Void
+
 enum ImportPhase {
     case placeholder, decoding, ready, rendered, failed(String), cancelled
 }
@@ -154,7 +156,10 @@ final class EditorModel {
         didSet { if !isSwitching, selectedFilm != oldValue { commit(); scheduleRender() } }
     }
     var look = Look() {
-        didSet { if !isSwitching, look != oldValue { commit(); scheduleRender() } }
+        didSet { if !isSwitching, look != oldValue {
+            commit()
+            scheduleRender(interactive: currentRawRoute != .standard && look.isRawAdjustment(from: oldValue))
+        } }
     }
 
     var isRendering = false {
@@ -164,6 +169,9 @@ final class EditorModel {
     var renderVersion = 0
     var message: String? = nil { didSet { scheduleMessageDismiss() } }
     var importProgress: String?
+    var importProgressFraction: Double?
+    @ObservationIgnored private var importReadToken: UUID?
+    @ObservationIgnored private var activeDecodeProgress: Progress?
     var showOriginal = false
     var alwaysShowHistogram = UserDefaults.standard.bool(forKey: "alwaysShowHistogram") {
         didSet {
@@ -175,7 +183,6 @@ final class EditorModel {
         didSet { if sheet != .photos && sheet != .export && sheet != .contactSheet { clearSelection() } }   // selection only lives with the grid / export sheets
     }
     var showPhotoPicker = false
-    var showFileImporter = false
 
     var favorites: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
     var exportOptions = ExportOptions() {
@@ -425,14 +432,14 @@ final class EditorModel {
                 return
             case .missingWithExistingMedia(let filenames):
                 self.restoreSessionTask = nil
-                self.importTask?.cancel()
+                self.cancelImport()
                 self.sessionState.recordMissingManifestWithMedia(filenames)
                 self.syncSessionUIState()
                 self.message = "检测到 \(filenames.count) 个本地照片文件但图库记录缺失，请在设置中重建索引"
                 return
             case .failed(let reason):
                 self.restoreSessionTask = nil
-                self.importTask?.cancel()
+                self.cancelImport()
                 self.sessionState.recordManifestLoadFailure(reason)
                 self.syncSessionUIState()
                 self.message = "无法读取已保存的图库记录，已保护本地照片文件"
@@ -915,11 +922,9 @@ final class EditorModel {
         rebuildLibraryTask = nil
         isRebuildingLibrary = false
         exportOptionsEditedByUser = false
-        importTask?.cancel()
-        importTask = nil
-        importTaskToken = nil
-        copying = false
-        importProgress = nil
+        cancelImport()
+        activeDecodeProgress?.cancel()
+        activeDecodeProgress = nil
         saveSessionTask?.cancel()
         saveSessionTask = nil
         renderTask?.cancel()
@@ -1158,8 +1163,62 @@ final class EditorModel {
     @ObservationIgnored private var copying = false
     @ObservationIgnored private var decoding = false
 
+    func cancelImportAndPreview() {
+        cancelImport()
+        if isRendering, currentPhoto?.traceID != nil { stopFirstPreview() }
+    }
+
+    func cancelImport() {
+        let task = importTask
+        importTask = nil
+        importReadToken = nil
+        importTaskToken = nil
+        copying = false
+        importProgress = nil
+        importProgressFraction = nil
+        task?.cancel()
+    }
+
+    func stopFirstPreview() {
+        guard let i = currentIndex, photos[i].traceID != nil else { return }
+        if canCancelCurrentDecode {
+            cancelCurrentDecode()
+            return
+        }
+        // Invalidate queued completions even if the render worker is still draining.
+        photoToken += 1
+        renderGeneration += 1
+        renderTask?.cancel()
+        queue.cancel(keyPrefix: "preview")
+        queue.cancel(keyPrefix: "photo-preview")
+        photos[i].phase = .cancelled
+        renderStatus = .idle
+        isRendering = false
+    }
+
+    func cancelCurrentDecode() {
+        guard let i = currentIndex, activeDecodePhotoID == photos[i].id,
+              case .decoding = photos[i].phase else { return }
+        activeDecodeProgress?.cancel()
+        queue.cancel(keyPrefix: "import-\(photos[i].id)")
+        photos[i].phase = .cancelled
+        renderStatus = .idle
+        isRendering = false
+    }
+
+    var canCancelCurrentDecode: Bool {
+        guard let photo = currentPhoto, case .decoding = photo.phase else { return false }
+        return activeDecodePhotoID == photo.id
+    }
+
+    func retryCurrentDecode() {
+        guard let i = currentIndex, case .cancelled = photos[i].phase else { return }
+        photos[i].phase = photos[i].ready ? .ready : .placeholder
+        selectPhoto(photos[i].id)
+    }
+
     // One producer and one serial consumer. Do not enqueue the whole batch ahead of previews.
-    func importBatch(count: Int, copy: @escaping @MainActor (Int) async throws -> (URL, String)) {
+    func importBatch(count: Int, copy: @escaping @MainActor (Int, @escaping ImportReport) async throws -> (URL, String)) {
         guard canImportPhotos else {
             message = isRestoringSession ? "正在恢复上次图库，请稍候再导入" : "请先恢复或清空当前图库后再导入新照片"
             return
@@ -1174,12 +1233,15 @@ final class EditorModel {
         importTaskToken = token
         let trace = OSSignpostID(log: rawLog)
         os_signpost(.event, log: rawLog, name: "Selected", signpostID: trace)
+        importProgressFraction = nil
         importProgress = "正在读取所选照片…"
         importTask = Task {
             defer {
                 if self.importTaskToken == token {
                     self.copying = false
                     self.importProgress = nil
+                    self.importProgressFraction = nil
+                    self.importReadToken = nil
                     self.importTask = nil
                     self.importTaskToken = nil
                 }
@@ -1189,12 +1251,27 @@ final class EditorModel {
             var failures = [String]()
             for index in 0..<count {
                 if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos { return }
+                let prefix = count > 1 ? "\(index + 1)/\(count) · " : ""
+                let readToken = UUID()
+                importReadToken = readToken
+                importProgress = prefix + "正在读取所选照片…"
+                importProgressFraction = nil
+                defer { if importReadToken == readToken { importReadToken = nil } }
                 do {
-                    let (stagedURL, name) = try await copy(index)
+                    let (stagedURL, name) = try await copy(index) { [weak editor = self] stage, value in
+                        Task { @MainActor in
+                            guard let editor, editor.importTaskToken == token, editor.importReadToken == readToken else { return }
+                            editor.importProgress = prefix + stage
+                            editor.importProgressFraction = value.flatMap { $0.isFinite ? min(1, max(0, $0)) : nil }
+                        }
+                    }
                     if Task.isCancelled || self.sessionState.libraryEpoch != batchEpoch || !self.canImportPhotos {
                         store.enqueueDiscardStagedFile(at: stagedURL)
                         return
                     }
+                    importReadToken = nil
+                    importProgress = prefix + "正在读取照片信息…"
+                    importProgressFraction = nil
                     if first { os_signpost(.event, log: rawLog, name: "LocalFile", signpostID: trace) }
                     let mediaURL = try await store.promoteStagedFile(at: stagedURL)
                     let filename = mediaURL.lastPathComponent
@@ -1229,7 +1306,6 @@ final class EditorModel {
                                       name: name, look: initial, filmID: film)
                     photos.append(photo)
                     saveSessionNow()
-                    importProgress = nil
                     if first || currentID == nil { selectPhoto(photo.id) }
                     if first && image != nil {
                         os_signpost(.event, log: rawLog, name: "PlaceholderPublished", signpostID: trace)
@@ -1266,6 +1342,8 @@ final class EditorModel {
         let decodeToken = UUID()
         let id = photos[i].id, source = photos[i].source
         let isIndigo = source.isIndigoDNG
+        let cancellation = Progress(totalUnitCount: 1)
+        activeDecodeProgress = cancellation
         activeDecodeToken = decodeToken
         activeDecodePhotoID = id
         decoding = true
@@ -1277,21 +1355,22 @@ final class EditorModel {
             defer {
                 if activeDecodeToken == decodeToken {
                     activeDecodeToken = nil
+                    activeDecodeProgress = nil
                     activeDecodePhotoID = nil
                     decoding = false
                 }
                 decodeNext()
             }
-            guard photos.contains(where: { $0.id == id }) else { return }
+            guard !cancellation.isCancelled, photos.contains(where: { $0.id == id }) else { return }
             var route = RawRoute.standard
             let decoded = await queue.run(priority: currentID == id ? .preview : .strip,
                                           key: "import-\(id)", runtime: runtime, film: nil, look: Look(),
                                           input: {
-                let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode)
+                let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode, cancellation: cancellation)
                 route = RawRoute(buffer)
                 return buffer
             }, finish: { ($0, route, $0.uiImage()) })
-            guard let j = photos.firstIndex(where: { $0.id == id }) else { return }
+            guard !cancellation.isCancelled, let j = photos.firstIndex(where: { $0.id == id }) else { return }
             if isIndigo && modeVersion != indigoModeVersion {
                 if activeDecodeToken == decodeToken, case .decoding = photos[j].phase {
                     photos[j].phase = .placeholder
@@ -1347,6 +1426,7 @@ final class EditorModel {
         original = photo.originalThumb
         photoToken += 1
         guard photo.ready else {
+            if case .cancelled = photo.phase { isRendering = false; renderStatus = .idle; return }
             if case .failed(let text) = photo.phase {
                 isRendering = false
                 setRenderError(text)
@@ -1407,6 +1487,7 @@ final class EditorModel {
         guard let i = photos.firstIndex(where: { $0.id == id }) else { return }
         let wasCurrent = id == currentID
         let persistedFilename = photos[i].persistedFilename
+        if activeDecodePhotoID == id { activeDecodeProgress?.cancel() }
         photos[i].phase = .cancelled
         queue.cancel(keyPrefix: "import-\(id)")
         photos.remove(at: i)
@@ -1613,6 +1694,8 @@ final class EditorModel {
             queue.cancel(keyPrefix: "strip-\(id)")
             thumbs.removeValues(withPrefix: "\(id)-")
             if activeDecodePhotoID == id {
+                activeDecodeProgress?.cancel()
+                activeDecodeProgress = nil
                 activeDecodeToken = nil
                 activeDecodePhotoID = nil
                 decoding = false
@@ -1725,7 +1808,12 @@ final class EditorModel {
         }
     }
 
-    func scheduleRender() {
+    // Only coalesce RAW slider edits within the same generation. Film changes,
+    // photo switches and cancellation invalidate this token via renderGeneration.
+    @ObservationIgnored private var adjustmentGeneration: Int?
+    @ObservationIgnored private var adjustmentPending = false
+
+    func scheduleRender(interactive: Bool = false) {
         guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else { return }
         let look = self.look
         let route = photo.rawRoute
@@ -1735,10 +1823,18 @@ final class EditorModel {
         if !look.perspective.correctsPerspective { currentPose = nil }
         guard usePhotoPreview || previewBuffer != nil else { return }
         let buffer = previewBuffer
+        // Let one frame finish. The model itself holds the newest requested look.
+        if interactive, adjustmentGeneration == renderGeneration {
+            adjustmentPending = true
+            queue.cancelPreparation(key: usePhotoPreview ? "photo-preview-\(photoID)" : "preview")
+            return
+        }
         renderTask?.cancel()                     // supersedes a queued or running preview (latest wins)
         renderStatusTask?.cancel()
         renderGeneration += 1
         let gen = renderGeneration
+        adjustmentGeneration = interactive ? gen : nil
+        adjustmentPending = false
         let isIndigo = photo.source.isIndigoDNG
         let indigoMode = indigoColorMode
         let modeVersion = indigoModeVersion
@@ -1747,12 +1843,18 @@ final class EditorModel {
         let startTime = CFAbsoluteTimeGetCurrent()
         renderTask = Task { [weak self] in
             defer {
-                if let self, self.renderGeneration == gen, self.isRendering {
-                    self.isRendering = false
-                    if self.renderStatus == .rendering { self.renderStatus = .idle }
+                if let self, self.renderGeneration == gen {
+                    self.adjustmentGeneration = nil
+                    if interactive, !Task.isCancelled, self.currentID == photoID,
+                       (!isIndigo || self.indigoModeVersion == modeVersion), self.adjustmentPending {
+                        self.scheduleRender(interactive: true)
+                    } else if self.isRendering {
+                        self.isRendering = false
+                        if self.renderStatus == .rendering { self.renderStatus = .idle }
+                    }
                 }
             }
-            try? await Task.sleep(nanoseconds: 40_000_000)   // coalesce slider drags
+            if !interactive { try? await Task.sleep(nanoseconds: 40_000_000) }
             if Task.isCancelled { return }
             guard let self, !isIndigo || self.indigoModeVersion == modeVersion else { return }
             let trace = OSSignpostID(log: rawLog)
@@ -1779,10 +1881,14 @@ final class EditorModel {
                     guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
                     self.result = pair.0
                     self.renderVersion += 1
+                    if interactive && self.look != look { return }
+                    self.adjustmentPending = false
                     self.message = nil
                     self.publishPreview(pair.1)
                     self.isRendering = false
                     self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
+                case _ where interactive && self.adjustmentPending:
+                    return
                 case .success(nil):
                     self.isRendering = false
                     self.renderStatus = .idle
@@ -1806,10 +1912,14 @@ final class EditorModel {
                 case .success(let pair?):
                     self.result = pair.0
                     self.renderVersion += 1
+                    if interactive && self.look != look { return }
+                    self.adjustmentPending = false
                     self.message = nil
                     self.publishPreview(pair.1)
                     self.isRendering = false
                     self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
+                case _ where interactive && self.adjustmentPending:
+                    return
                 case .success(nil):
                     self.isRendering = false
                     self.renderStatus = .idle

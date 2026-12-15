@@ -276,10 +276,15 @@ class FilmEngine(private val assets: AssetProvider, grainPackPath: String? = nul
     }
 
     fun prepareRaw(source: RawSource, width: Int, height: Int, film: FilmChoice?, intensity: Int,
-                   grain: GrainSettings, post: PostEditingSettings, loadTexture: (String) -> Texture): RenderJob {
+                   grain: GrainSettings, post: PostEditingSettings, loadTexture: (String) -> Texture): RenderJob =
+        prepareCameraRaw(source, width, height, film, intensity, grain, post, false, { false }, loadTexture)
+
+    internal fun prepareCameraRaw(source: RawSource, width: Int, height: Int, film: FilmChoice?, intensity: Int,
+        grain: GrainSettings, post: PostEditingSettings, preview: Boolean, cancelled: () -> Boolean,
+        loadTexture: (String) -> Texture): RenderJob {
         require(width > 0 && height > 0)
         val stage = RawMetalStage()
-        val apply = raw.transform(source, film, intensity, post.development, metal = stage)
+        val apply = raw.transform(source, film, intensity, post.development, cancelled, stage, preview)
         val layer = film?.let { grainLayer(grain, it, width, height) }
         val postRenderer = if (post.edge.id.isEmpty() || post.edge.intensity == 0) null
             else PostEditingRenderer(assets, loadTexture, post, width, height, 1)

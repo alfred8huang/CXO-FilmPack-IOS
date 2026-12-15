@@ -27,7 +27,6 @@ struct PadLayout: View {
 
     private var suppressMessageToast: Bool {
         if case .error(let errText) = model.renderStatus,
-           model.importProgress == nil,
            model.message == errText {
             return true
         }
@@ -49,8 +48,8 @@ struct PadLayout: View {
                 }
                 .padding(.top, 8)
 
-                if !suppressMessageToast {
-                    MessageToast().padding(.top, 6)
+                if model.importProgress != nil || !suppressMessageToast {
+                    MessageToast().padding(.trailing, rightInset).padding(.top, 6)
                 }
 
                 Spacer(minLength: 0)

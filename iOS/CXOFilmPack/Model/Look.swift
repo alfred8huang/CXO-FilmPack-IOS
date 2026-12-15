@@ -281,3 +281,21 @@ enum IndigoColorMode: String, CaseIterable, Identifiable, Sendable {
         }
     }
 }
+
+extension Look {
+    // Only the residual LUT controls opt into continuous RAW previews.
+    func isRawAdjustment(from previous: Look) -> Bool {
+        var unchanged = self
+        unchanged.brightness = previous.brightness
+        unchanged.contrast = previous.contrast
+        unchanged.highlights = previous.highlights
+        unchanged.shadows = previous.shadows
+        unchanged.whites = previous.whites
+        unchanged.blacks = previous.blacks
+        unchanged.curve = previous.curve
+        unchanged.hue = previous.hue
+        unchanged.saturation = previous.saturation
+        unchanged.vibrance = previous.vibrance
+        return self != previous && unchanged == previous
+    }
+}

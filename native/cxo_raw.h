@@ -19,6 +19,10 @@ int cxo_raw_probe(const char *path);
 int cxo_raw_probe_size(const char *path, int *w, int *h);
 /* Camera-linear RGB16LE, headerless, display orientation. 0 = success; error text on failure. */
 int cxo_raw_decode_camera(const char *in, const char *out_cache, cxo_raw_info *info, char *err, int err_len);
+/* Synchronous. The cancellation predicate must be thread-safe and lives only for this call. */
+typedef int (*cxo_raw_cancel_fn)(void *context);
+int cxo_raw_decode_cancellable(const char *in, const char *out, cxo_raw_info *info, char *err, int errLen,
+                               cxo_raw_cancel_fn cancelled, void *context);
 /* Query dimensions with out_rgba16=NULL, then allocate outW*outH*4 uint16_t values.
    max_edge<=0 means full size. Uniform area means; alpha=65535. Returns 0 on success. */
 int cxo_raw_load_scaled(const char *cache, int w, int h, int max_edge, uint16_t *out_rgba16, int *out_w, int *out_h);

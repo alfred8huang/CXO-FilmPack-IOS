@@ -33,6 +33,17 @@ object RawColorIntentEstimator {
         readRow: (row: Int, destination: ShortArray) -> Unit,
         isCancelled: () -> Boolean = { false },
     ): SampledImage {
+        return meanDownsample(width, height, readRow, isCancelled, 0x7fff)
+    }
+
+    // Preserve all 16 bits until after averaging. Signed Q15 would clip highlights.
+    internal fun meanDownsampleRgb16(width: Int, height: Int,
+        readRow: (Int, ShortArray) -> Unit, isCancelled: () -> Boolean
+    ) = meanDownsample(width, height, readRow, isCancelled, 0xffff)
+
+    private fun meanDownsample(width: Int, height: Int, readRow: (Int, ShortArray) -> Unit,
+        isCancelled: () -> Boolean, mask: Int
+    ): SampledImage {
         val (ow, oh) = sampledDimensions(width, height)
         val xs = windows(width, ow)
         val ys = windows(height, oh)
@@ -45,12 +56,14 @@ object RawColorIntentEstimator {
             for (sy in ys[y * 2] until ys[y * 2 + 1]) {
                 if (isCancelled()) throw CancellationException("RAW color intent cancelled")
                 readRow(sy, sourceRow)
-                require(sourceRow.all { it >= 0 }) { "Expected nonnegative camera-linear Q15" }
+                if (mask == 0x7fff) require(sourceRow.all { it >= 0 }) { "Expected nonnegative camera-linear Q15" }
                 for (x in 0 until ow) {
                     var sr = 0L; var sg = 0L; var sb = 0L
                     for (sx in xs[x * 2] until xs[x * 2 + 1]) {
                         val i = sx * 3
-                        sr += sourceRow[i]; sg += sourceRow[i + 1]; sb += sourceRow[i + 2]
+                        sr += sourceRow[i].toInt() and mask
+                        sg += sourceRow[i + 1].toInt() and mask
+                        sb += sourceRow[i + 2].toInt() and mask
                     }
                     sums[x * 3] += sr; sums[x * 3 + 1] += sg; sums[x * 3 + 2] += sb
                 }

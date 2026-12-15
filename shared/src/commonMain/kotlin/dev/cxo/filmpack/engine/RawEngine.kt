@@ -3,6 +3,7 @@ package dev.cxo.filmpack.engine
 import kotlin.math.pow
 import dev.cxo.filmpack.core.*
 import java.io.ByteArrayInputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 /*
  * The original camera-RAW route of the Android app (RawRenderPipeline / RawCameraProfiles /
@@ -241,61 +242,81 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
         return value
     }
 
-    private fun selectIntentSource(source: RawSource, development: PostProcessSettings) {
-        val id = "${source.path}:$development"
+    // Bounded independently of the developed scene and film caches (~600 KiB per source).
+    private val rawBaseSamples = linkedMapOf<String, RawColorIntentEstimator.SampledImage>()
+
+    private fun selectIntentSource(source: RawSource, development: PostProcessSettings, preview: Boolean) {
+        val id = "$preview:${source.width}x${source.height}:${source.path}:$development"
         if (intentSourceId != id) {
             intentSourceId = id; intentSample = null; sceneRenderingIntent = null; sceneIntents.clear()
         }
     }
 
-    private fun sampleFor(source: RawSource, development: PostProcessSettings, cancelled: () -> Boolean): RawColorIntentEstimator.SampledImage {
-        selectIntentSource(source, development)
-        return intentSample ?: run {
-            val raw = ShortArray(source.width * 3)
-            val adjustment = PostProcessTransform.cached(development)
-            val scale = RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps)
-            // Adjacent sample windows may overlap. Cache aligned bands, not one handle per row.
-            val stride = raw.size
+    internal fun sampleFor(source: RawSource, development: PostProcessSettings, cancelled: () -> Boolean,
+                           preview: Boolean): RawColorIntentEstimator.SampledImage {
+        if (cancelled()) throw CancellationException("RAW preparation cancelled")
+        selectIntentSource(source, development, preview)
+        intentSample?.let { return it }
+        val adjustment = PostProcessTransform.cached(development)
+        val scale = RawCameraNormalization.scale(source.maximumAfterProcess, source.rawBps)
+        fun downsample(base: Boolean): RawColorIntentEstimator.SampledImage {
+            val stride = source.width * 3
             val rows = (524288 / stride).coerceIn(1,64)
             val band = ShortArray(rows * stride)
+            val raw = ShortArray(stride)
             val file = openFileSource(source.path)
             var top = -rows
             try {
-                RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
+                fun read(y: Int, dst: ShortArray) {
                     if (y < top || y >= top + rows) {
                         top = y / rows * rows
                         file.readShorts(top.toLong()*stride*2, band, minOf(rows,source.height-top)*stride)
                     }
                     val offset = (y-top)*stride
-                    band.copyInto(raw,0,offset,offset+stride)
+                    band.copyInto(dst,0,offset,offset+stride)
+                }
+                if (base) return RawColorIntentEstimator.meanDownsampleRgb16(source.width, source.height, ::read, cancelled)
+                return RawColorIntentEstimator.meanDownsampleQ15(source.width, source.height, { y, normalized ->
+                    read(y, raw)
                     adjustment.applyScaledLinearRgb16ToQ15(raw, normalized, scale)
-                }, cancelled).also { intentSample = it }
+                }, cancelled)
             } finally { file.close() }
         }
+        // Nonlinear corrections do not commute with averaging. Export always
+        // develops full rows, and never consumes a preview histogram.
+        val sample = if (!preview) downsample(false) else {
+            val base = rawBaseSamples.bounded(8, "${source.width}x${source.height}:${source.path}") { downsample(true) }
+            val pixels = ShortArray(base.pixels.size)
+            adjustment.applyScaledLinearRgb16ToQ15(base.pixels, pixels, scale)
+            base.copy(pixels = pixels)
+        }
+        if (cancelled()) throw CancellationException("RAW preparation cancelled")
+        intentSample = sample
+        return sample
     }
 
-    private fun colorIntent(source: RawSource, film: FilmChoice, intensity: Int, development: PostProcessSettings, cancelled: () -> Boolean): Float {
+    internal fun colorIntent(source: RawSource, film: FilmChoice, intensity: Int, development: PostProcessSettings, cancelled: () -> Boolean, preview: Boolean): Float {
         val camera = requireNotNull(cameraProfiles.forModel(source.model, source.make))
         val provider = requireNotNull(providerFor(film))
         if (!provider.requiresAdditionalColorStage || intensity == 0) return 0f
         val key = "${film.id}:${minOf(intensity, 100)}"
-        selectIntentSource(source, development)
+        selectIntentSource(source, development, preview)
         sceneIntents[key]?.let { return it }
         val temperature = camera.whiteBalance.estimate(source.camMul).temperatureKelvin
         val intents = RawColorIntentEstimator.estimateIntentsSampledQ15(
-            sampleFor(source, development, cancelled).pixels, camera.fidelity.sensorToWorking(temperature), camera.exposureBiasEv - .84f,
+            sampleFor(source, development, cancelled, preview).pixels, camera.fidelity.sensorToWorking(temperature), camera.exposureBiasEv - .84f,
             provider.scaleFilterMatrix(intensity), estimateRenderingIntent = sceneRenderingIntent == null, isCancelled = cancelled)
         intents.rendering?.let { sceneRenderingIntent = RawColorIntentEstimator.throughNativePercent(it) }
         return RawColorIntentEstimator.throughNativePercent(requireNotNull(intents.scalesAndFilter)).also { sceneIntents[key] = it }
     }
 
-    private fun renderingIntent(source: RawSource, development: PostProcessSettings, cancelled: () -> Boolean): Float {
-        selectIntentSource(source, development)
+    internal fun renderingIntent(source: RawSource, development: PostProcessSettings, cancelled: () -> Boolean, preview: Boolean): Float {
+        selectIntentSource(source, development, preview)
         sceneRenderingIntent?.let { return it }
         val camera = requireNotNull(cameraProfiles.forModel(source.model, source.make))
         val temperature = camera.whiteBalance.estimate(source.camMul).temperatureKelvin
         val intents = RawColorIntentEstimator.estimateIntentsSampledQ15(
-            sampleFor(source, development, cancelled).pixels, camera.fidelity.sensorToWorking(temperature),
+            sampleFor(source, development, cancelled, preview).pixels, camera.fidelity.sensorToWorking(temperature),
             camera.exposureBiasEv - .84f, isCancelled = cancelled)
         return RawColorIntentEstimator.throughNativePercent(requireNotNull(intents.rendering)).also { sceneRenderingIntent = it }
     }
@@ -303,9 +324,10 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
     /** Camera-linear RGB16 rows → wide-gamut film output in 0..1 floats. */
     fun transform(source: RawSource, film: FilmChoice?, intensity: Int,
                   development: PostProcessSettings = PostProcessSettings(),
-                  cancelled: () -> Boolean = { false }, metal: RawMetalStage? = null): (ShortArray, FloatArray, Int, Int) -> Unit {
+                  cancelled: () -> Boolean = { false }, metal: RawMetalStage? = null, preview: Boolean = false): (ShortArray, FloatArray, Int, Int) -> Unit {
         require(intensity in 0..200) { "强度必须在 0 到 200 之间" }
-        if (intensity == 0 && film != null) return transform(source, null, 100, development, cancelled, metal)
+        if (intensity == 0 && film != null) return transform(source, null, 100, development, cancelled, metal, preview)
+        if (cancelled()) throw CancellationException("RAW preparation cancelled")
         requireSupported(source, film)
         val camera = requireNotNull(cameraProfiles.forModel(source.model, source.make))
         val temperature = camera.whiteBalance.estimate(source.camMul).temperatureKelvin
@@ -324,7 +346,7 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
         }
         val runtimeBw = rgbContext?.runtimeBw ?: bake?.runtimeBw ?: false
         val sensor = RawSensorToWorking(matrix, exposureEv = camera.exposureBiasEv,
-            highlightControl = if (film != null && !runtimeBw) renderingIntent(source, development, cancelled) else 0f)
+            highlightControl = if (film != null && !runtimeBw) renderingIntent(source, development, cancelled, preview) else 0f)
         val rgbRenderer = rgbContext?.let { context ->
             rgbRenderers.bounded(2, requireNotNull(rgbKey)) { RawRgbFilmRenderer(RawRgbGridBaker.bake(context.bakeParameters()), context.runtimeBw) }
         }
@@ -333,7 +355,7 @@ class RawFilmPipeline internal constructor(private val assets: AssetProvider) {
         val renderer = bake?.let { prepared ->
             val selected = requireNotNull(film)
             val stage = providerFor(selected)?.let { provider ->
-                if (provider.requiresAdditionalColorStage && intensity > 0) provider.colorStage(colorIntent(source, selected, intensity, development, cancelled), intensity) else null
+                if (provider.requiresAdditionalColorStage && intensity > 0) provider.colorStage(colorIntent(source, selected, intensity, development, cancelled, preview), intensity) else null
             }
             prepared.renderer(stage).also { metal?.renderer = it }
         }

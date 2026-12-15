@@ -71,7 +71,8 @@ enum PhotoBackend {
     var clean = look
     clean.grainOn = false
     clean.edgeOn = false
-    let job = try Renderer.prepare(runtime: runtime, source: src, film: film, look: clean)
+    let job = try Renderer.prepare(runtime: runtime, source: src, film: film, look: clean, preview: interactive, ticket: ticket)
+    ticket.finishPreparation()
     let hook = try PhotoHooksKt.makePhotoHooks(job: job, root: runtime.assetsRoot)
     let w = src.width
     let h = src.height

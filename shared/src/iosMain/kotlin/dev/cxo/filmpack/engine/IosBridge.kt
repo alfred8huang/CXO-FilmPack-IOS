@@ -16,6 +16,17 @@ import kotlinx.cinterop.usePinned
 import platform.Foundation.NSData
 import platform.Foundation.create
 
+// dispatch_apply joins all slices before the cache is published.
+fun prepareRawPreviewLut(post: PostEditingSettings) {
+    val settings = post.development
+    if (settings.copy(exposureEv = 0f, temperature = 0, tint = 0).isIdentity) return
+    dev.cxo.filmpack.core.PostProcessTransform.cached(settings).prepareRawPreview { count, slice ->
+        platform.darwin.dispatch_apply(count.toULong(), platform.darwin.dispatch_get_global_queue(0, 0u)) {
+            slice(it.toInt())
+        }
+    }
+}
+
 /** Bundle/asset directory on disk, e.g. the app's `Assets` folder. */
 class FileAssetProvider(private val root: String) : AssetProvider {
     override fun read(path: String): ByteArray {
@@ -150,10 +161,10 @@ fun prepareRawJob(
     engine: FilmEngine, path: String, fullW: Int, fullH: Int, model: String, make: String,
     rawBps: Int, maximumAfterProcess: Int, camMul0: Float, camMul1: Float, camMul2: Float, camMul3: Float,
     width: Int, height: Int, film: FilmChoice?, intensity: Int, grain: GrainSettings,
-    post: PostEditingSettings, loadTexture: (String) -> Texture,
-): RenderJob = engine.prepareRaw(
+    post: PostEditingSettings, preview: Boolean, cancelled: () -> Boolean, loadTexture: (String) -> Texture,
+): RenderJob = engine.prepareCameraRaw(
     RawSource(path, fullW, fullH, model, make, rawBps, maximumAfterProcess, floatArrayOf(camMul0, camMul1, camMul2, camMul3)),
-    width, height, film, intensity, grain, post, loadTexture)
+    width, height, film, intensity, grain, post, preview, cancelled, loadTexture)
 
 /** Linear Float32 ROMM RGB direct entry into the shared RAW film core. */
 @Throws(Throwable::class)

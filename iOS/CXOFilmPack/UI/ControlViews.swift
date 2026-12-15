@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import CxoShared
 
 private let curveTitles = ["线性", "柔和对比", "强对比", "哑光"]
@@ -516,6 +517,45 @@ struct ExportView: View {
         let mode: ExportMode, style: WatermarkStyle, orientation: StripOrientation, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>, indigoMode: IndigoColorMode, renderVersion: Int
     }
 
+    @State private var encodedSummary: String?
+
+    private func dimensions(_ size: (width: Int, height: Int)) -> String {
+        let mp = Double(size.width) * Double(size.height) / 1_000_000
+        return "\(size.width)×\(size.height) · \(String(format: "%.2f", mp)) MP"
+    }
+
+    private func sourceDetails(_ photo: Photo) -> some View {
+        let source = photo.source
+        let ext = source.url.pathExtension.uppercased()
+        let bytes = source.fileBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "大小未知"
+        let kind = source.detectedType.flatMap { UTType($0)?.preferredFilenameExtension?.uppercased() }
+        let detected = kind.flatMap { $0 == ext ? nil : " · ImageIO \($0)" } ?? ""
+        let route = photo.thumb?.cameraRaw != nil ? "LibRaw" : (photo.thumb?.linearRaw != nil ? "系统 RAW" : "图像")
+        let edge = model.exportOptions.maxEdge
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("当前照片 · \(photo.name)").fontWeight(.medium)
+            Text("导入  \(ext.isEmpty ? "无后缀" : ext) · \(bytes)\(detected)")
+            Text("原图  \(dimensions(source.pixelSize))")
+            if source.imageIOSize.width > 0 && source.imageIOSize != source.pixelSize {
+                Text("ImageIO  \(dimensions(source.imageIOSize))")
+            }
+            if photo.ready { Text("预览解码  \(photo.source.isIndigoDNG ? "Indigo" : route)") }
+            Text("预计输出  \(dimensions(source.estimatedSize(maxEdge: edge)))")
+            if edge > 0 {
+                Text("长边限制为 \(edge) px，需要全像素请选择「原尺寸」。").foregroundStyle(.orange)
+            }
+            if photo.look.perspective.appliesGeometry || model.exportOptions.style != .none {
+                Text("估算未计入透视裁切和边框。")
+            }
+            if !source.isRaw {
+                Text("当前文件不是 RAW。如需 RAW，请确认相册中有原件且已授权访问该照片，再重新导入。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.footnote).monospacedDigit().textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var currentExportSignature: String {
         let o = model.exportOptions
         let targetIDs: String
@@ -651,6 +691,7 @@ struct ExportView: View {
                         range: 50...100, defaultValue: 98)
                 }
                 if mode == .single {
+                    if let photo = m.currentPhoto { sourceDetails(photo) }
                     Picker("长边", selection: $m.exportOptions.maxEdge) {
                         Text("原尺寸").tag(0)
                         ForEach([4096, 3072, 2048, 1080], id: \.self) { Text("\($0) px").tag($0) }
@@ -691,6 +732,22 @@ struct ExportView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if hasFreshExport, !m.isExporting {
+                    if let url = m.exportedURLs.first {
+                        Group {
+                            if let encodedSummary {
+                                Text((m.exportedURLs.count > 1 ? "首个文件实测  " : "导出文件实测  ") + encodedSummary)
+                                    .font(.footnote).monospacedDigit().textSelection(.enabled)
+                            } else {
+                                Text("正在核对导出尺寸…").font(.footnote)
+                            }
+                        }
+                        .task(id: url) {
+                            encodedSummary = nil
+                            let size = await Task.detached { Encoder.encodedSize(url) }.value
+                            guard !Task.isCancelled else { return }
+                            encodedSummary = size.map(dimensions) ?? "无法读取"
+                        }
+                    }
                     HStack(spacing: 10) {
                         ShareLink(items: m.exportedURLs) { Label("分享 / 存到文件", systemImage: "square.and.arrow.up").font(.subheadline.weight(.semibold)) }
                             .id(m.exportedURLs)

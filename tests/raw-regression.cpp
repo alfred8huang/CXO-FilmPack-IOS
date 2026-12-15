@@ -31,6 +31,17 @@ int main(int argc, char **argv) {
         assert(cxo_raw_probe_size(argv[1], &w, &h) == 1 && w > 0 && h > 0);
         cxo_raw_info info{};
         char error[512]{};
+        if (std::getenv("CXO_TEST_CANCEL")) {
+            // Cancel after the first cache band was written. The next call must be able to
+            // create the same output path with O_EXCL, with no stale partial file.
+            auto cancel = [](void *ctx) -> int {
+                struct stat st{};
+                return !stat(static_cast<const char *>(ctx), &st) && st.st_size > 0;
+            };
+            assert(cxo_raw_decode_cancellable(argv[1], argv[2], &info, error, sizeof(error), cancel, argv[2]) != 0);
+            assert(strstr(error, "cancelled") && access(argv[2], F_OK) != 0);
+            puts("PASS: cancelled RAW removed partial cache");
+        }
         const auto start = std::chrono::steady_clock::now();
         if (cxo_raw_decode_camera(argv[1], argv[2], &info, error, sizeof(error))) {
             std::fprintf(stderr, "%s\n", error);
