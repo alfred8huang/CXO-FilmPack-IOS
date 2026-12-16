@@ -19,5 +19,12 @@
     "file": "DepthAnythingV2SmallF16.mlpackage",
     "kind": "depth",
     "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/latest/download/DepthAnythingV2SmallF16.mlpackage.zip"
+  },
+  {
+    "id": "face_parsing_512",
+    "channels": 3,
+    "file": "face_parsing_512.mlpackage",
+    "kind": "face_parsing",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/latest/download/face_parsing_512.mlpackage.zip"
   }
 ]

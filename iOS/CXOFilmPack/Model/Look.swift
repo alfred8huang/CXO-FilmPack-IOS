@@ -24,69 +24,311 @@ extension Pose: Equatable {
     }
 }
 
-/// High/low-frequency portrait retouching parameters.
-struct PortraitConfig: Equatable, Codable, Sendable {
-    var enabled: Bool = false
-    var smooth: Float = 0          // 0...1 high/low-freq skin smoothing
-    var texture: Float = 0.65      // 0...1 pore/micro-texture preservation (default 65% prevents plastic look)
-    var skinTone: Float = 0        // -1...1 skin tone brightening & evening
-    var darkCircles: Float = 0     // 0...1 under-eye tear trough softening
-    var smileLines: Float = 0      // 0...1 nasolabial fold softening
-    var eyeBrighten: Float = 0     // 0...1 iris contrast & catchlight
-    var teethWhiten: Float = 0     // 0...1 natural yellow removal & whitening
-    var faceSlim: Float = 0        // 0...0.35 subtle jawline contour tightening
+/// Preset brush sizes for optional tap-to-remove blemish spots.
+enum BlemishSpotBrushSize: String, CaseIterable, Identifiable, Sendable {
+    case small
+    case medium
+    case large
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .small: "小"
+        case .medium: "中"
+        case .large: "大"
+        }
+    }
+
+    /// Normalized radius relative to image width.
+    var normalizedRadius: Float {
+        switch self {
+        case .small: 0.009
+        case .medium: 0.016
+        case .large: 0.026
+        }
+    }
+}
+
+/// 4-section PixelCake-style portrait workbench categories.
+enum PortraitSectionTab: String, CaseIterable, Identifiable, Sendable {
+    case blemish
+    case skin
+    case face
+    case body
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .blemish: "祛瑕"
+        case .skin: "磨皮肤色"
+        case .face: "面部"
+        case .body: "瘦身"
+        }
+    }
+}
+
+/// Skin smoothing algorithm mode for portrait retouching.
+enum PortraitSmoothMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case neutralGray
+    case frequencySeparation
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .neutralGray: "中性灰"
+        case .frequencySeparation: "高低频"
+        }
+    }
+}
+
+/// Optional manual tap-to-remove blemish spot in normalized [0, 1] top-left image coordinates.
+struct BlemishSpot: Equatable, Identifiable, Codable, Sendable {
+    var id: UUID = UUID()
+    var x: Float
+    var y: Float
+    var radius: Float
 
     enum CodingKeys: String, CodingKey {
-        case enabled, smooth, texture, skinTone, darkCircles, smileLines, eyeBrighten, teethWhiten, faceSlim
+        case id, x, y, radius
+    }
+
+    init(id: UUID = UUID(), x: Float, y: Float, radius: Float) {
+        self.id = id
+        self.x = x
+        self.y = y
+        self.radius = radius
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        x = try c.decodeIfPresent(Float.self, forKey: .x) ?? 0.5
+        y = try c.decodeIfPresent(Float.self, forKey: .y) ?? 0.5
+        radius = try c.decodeIfPresent(Float.self, forKey: .radius) ?? 0.015
+    }
+}
+
+/// PixelCake-grade 4-section portrait & full-body retouching parameters.
+struct PortraitConfig: Equatable, Codable, Sendable {
+    var enabled: Bool = false
+
+    // ① 面部祛瑕疵 (Pass 1, before skin smoothing)
+    var acne: Float = 0              // 0...1 auto acne & red blemish removal
+    var freckles: Float = 0          // 0...1 auto freckle/spot removal (separate from acne)
+    var deShine: Float = 0           // 0...1 oil/specular shine removal on skin
+    var wrinkles: Float = 0          // 0...1 forehead & crow's-feet fine wrinkle reduction
+    var blemishSpots: [BlemishSpot] = []
+    var darkCircles: Float = 0       // 0...1 under-eye tear trough softening (preserves aegyo-sal)
+    var smileLines: Float = 0        // 0...1 nasolabial fold softening
+
+    // ② 皮肤磨皮与肤色 (Pass 2)
+    var smoothMode: PortraitSmoothMode = .neutralGray
+    var smooth: Float = 0            // 0...1 neutral-gray or frequency-separation skin smoothing
+    var texture: Float = 0.65        // 0...1 pore/micro-texture preservation (default 65% prevents plastic look)
+    var skinTone: Float = 0          // -1...1 skin tone brightening & evening
+    var skinEven: Float = 0          // 0...1 chromatic skin evening (reduces local redness/yellowness drift)
+    var skinRosy: Float = 0          // 0...1 healthy natural rosy glow
+
+    // ③ 面部自动重塑 & 眼牙气色 (Pass 3)
+    var faceSlim: Float = 0          // 0...1 multi-point jawline tightening
+    var vFace: Float = 0             // 0...1 lower jaw angle / V-face taper
+    var cheekboneSlim: Float = 0     // 0...1 outer cheekbone contour refinement
+    var eyeEnlarge: Float = 0        // 0...1 subtle natural eye enlargement (capped <= 12%)
+    var eyeBrighten: Float = 0       // 0...1 iris contrast & catchlight
+    var teethWhiten: Float = 0       // 0...1 natural yellow removal & whitening
+    var lipTint: Float = 0           // 0...1 natural healthy lip tint
+
+    // ④ 一键身材瘦身 / 全身美型 (Pass 4, skeleton-driven + anti-warp background protection)
+    var bodySlim: Float = 0          // 0...1 one-tap proportional overall slimming
+    var waistSlim: Float = 0         // 0...1 automatic waist slimming
+    var legLengthen: Float = 0       // 0...1 natural leg lengthening (hip-to-ankle only)
+    var headShrink: Float = 0        // 0...1 subtle head shrink anchored at neck (<= 8%)
+    var limbSlim: Float = 0          // 0...1 arms, thighs & calves slimming
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case acne, freckles, deShine, wrinkles, blemishSpots, darkCircles, smileLines
+        case smoothMode, smooth, texture, skinTone, skinEven, skinRosy
+        case faceSlim, vFace, cheekboneSlim, eyeEnlarge, eyeBrighten, teethWhiten, lipTint
+        case bodySlim, waistSlim, legLengthen, headShrink, limbSlim
     }
 
     init(
         enabled: Bool = false,
+        acne: Float = 0,
+        freckles: Float = 0,
+        deShine: Float = 0,
+        wrinkles: Float = 0,
+        blemishSpots: [BlemishSpot] = [],
+        darkCircles: Float = 0,
+        smileLines: Float = 0,
+        smoothMode: PortraitSmoothMode = .neutralGray,
         smooth: Float = 0,
         texture: Float = 0.65,
         skinTone: Float = 0,
-        darkCircles: Float = 0,
-        smileLines: Float = 0,
+        skinEven: Float = 0,
+        skinRosy: Float = 0,
+        faceSlim: Float = 0,
+        vFace: Float = 0,
+        cheekboneSlim: Float = 0,
+        eyeEnlarge: Float = 0,
         eyeBrighten: Float = 0,
         teethWhiten: Float = 0,
-        faceSlim: Float = 0
+        lipTint: Float = 0,
+        bodySlim: Float = 0,
+        waistSlim: Float = 0,
+        legLengthen: Float = 0,
+        headShrink: Float = 0,
+        limbSlim: Float = 0
     ) {
         self.enabled = enabled
+        self.acne = acne
+        self.freckles = freckles
+        self.deShine = deShine
+        self.wrinkles = wrinkles
+        self.blemishSpots = blemishSpots
+        self.darkCircles = darkCircles
+        self.smileLines = smileLines
+        self.smoothMode = smoothMode
         self.smooth = smooth
         self.texture = texture
         self.skinTone = skinTone
-        self.darkCircles = darkCircles
-        self.smileLines = smileLines
+        self.skinEven = skinEven
+        self.skinRosy = skinRosy
+        self.faceSlim = faceSlim
+        self.vFace = vFace
+        self.cheekboneSlim = cheekboneSlim
+        self.eyeEnlarge = eyeEnlarge
         self.eyeBrighten = eyeBrighten
         self.teethWhiten = teethWhiten
-        self.faceSlim = faceSlim
+        self.lipTint = lipTint
+        self.bodySlim = bodySlim
+        self.waistSlim = waistSlim
+        self.legLengthen = legLengthen
+        self.headShrink = headShrink
+        self.limbSlim = limbSlim
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        smooth = try c.decodeIfPresent(Float.self, forKey: .smooth) ?? 0
-        texture = try c.decodeIfPresent(Float.self, forKey: .texture) ?? 0.65
-        skinTone = try c.decodeIfPresent(Float.self, forKey: .skinTone) ?? 0
-        darkCircles = try c.decodeIfPresent(Float.self, forKey: .darkCircles) ?? 0
-        smileLines = try c.decodeIfPresent(Float.self, forKey: .smileLines) ?? 0
-        eyeBrighten = try c.decodeIfPresent(Float.self, forKey: .eyeBrighten) ?? 0
-        teethWhiten = try c.decodeIfPresent(Float.self, forKey: .teethWhiten) ?? 0
-        faceSlim = min(0.35, max(0, try c.decodeIfPresent(Float.self, forKey: .faceSlim) ?? 0))
+
+        acne = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .acne) ?? 0))
+        freckles = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .freckles) ?? 0))
+        deShine = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .deShine) ?? 0))
+        wrinkles = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .wrinkles) ?? 0))
+        blemishSpots = try c.decodeIfPresent([BlemishSpot].self, forKey: .blemishSpots) ?? []
+        darkCircles = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .darkCircles) ?? 0))
+        smileLines = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .smileLines) ?? 0))
+
+        smoothMode = try c.decodeIfPresent(PortraitSmoothMode.self, forKey: .smoothMode) ?? .neutralGray
+        smooth = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .smooth) ?? 0))
+        texture = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .texture) ?? 0.65))
+        skinTone = min(1, max(-1, try c.decodeIfPresent(Float.self, forKey: .skinTone) ?? 0))
+        skinEven = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinEven) ?? 0))
+        skinRosy = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinRosy) ?? 0))
+
+        faceSlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .faceSlim) ?? 0))
+        vFace = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .vFace) ?? 0))
+        cheekboneSlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .cheekboneSlim) ?? 0))
+        eyeEnlarge = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .eyeEnlarge) ?? 0))
+        eyeBrighten = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .eyeBrighten) ?? 0))
+        teethWhiten = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .teethWhiten) ?? 0))
+        lipTint = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .lipTint) ?? 0))
+
+        bodySlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .bodySlim) ?? 0))
+        waistSlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .waistSlim) ?? 0))
+        legLengthen = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .legLengthen) ?? 0))
+        headShrink = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .headShrink) ?? 0))
+        limbSlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .limbSlim) ?? 0))
+    }
+
+    var hasBlemishWork: Bool {
+        acne > 0.0001 || freckles > 0.0001 || deShine > 0.0001 || wrinkles > 0.0001 ||
+        !blemishSpots.isEmpty || darkCircles > 0.0001 || smileLines > 0.0001
+    }
+
+    var hasSkinWork: Bool {
+        smooth > 0.0001 || abs(skinTone) > 0.0001 || skinEven > 0.0001 || skinRosy > 0.0001
+    }
+
+    var hasFaceReshapeWork: Bool {
+        faceSlim > 0.0001 || vFace > 0.0001 || cheekboneSlim > 0.0001 || eyeEnlarge > 0.0001
+    }
+
+    var hasFaceFeatureWork: Bool {
+        eyeBrighten > 0.0001 || teethWhiten > 0.0001 || lipTint > 0.0001
+    }
+
+    var hasBodyWork: Bool {
+        bodySlim > 0.0001 || waistSlim > 0.0001 || legLengthen > 0.0001 ||
+        headShrink > 0.0001 || limbSlim > 0.0001
     }
 
     var isActive: Bool {
         enabled && (
-            smooth > 0.0001 || abs(skinTone) > 0.0001 || darkCircles > 0.0001 ||
-            smileLines > 0.0001 || eyeBrighten > 0.0001 || teethWhiten > 0.0001 ||
-            faceSlim > 0.0001
+            hasBlemishWork || hasSkinWork || hasFaceReshapeWork || hasFaceFeatureWork || hasBodyWork
         )
     }
 
+    var hasBlemishChanges: Bool {
+        hasBlemishWork
+    }
+
+    var hasSkinChanges: Bool {
+        smoothMode != .neutralGray || hasSkinWork || abs(texture - 0.65) > 0.0001
+    }
+
+    var hasFaceChanges: Bool {
+        hasFaceReshapeWork || hasFaceFeatureWork
+    }
+
+    var hasBodyChanges: Bool {
+        hasBodyWork
+    }
+
     var hasChanges: Bool {
-        enabled || smooth > 0.0001 || abs(texture - 0.65) > 0.0001 ||
-        abs(skinTone) > 0.0001 || darkCircles > 0.0001 || smileLines > 0.0001 ||
-        eyeBrighten > 0.0001 || teethWhiten > 0.0001 || faceSlim > 0.0001
+        enabled || hasBlemishChanges || hasSkinChanges || hasFaceChanges || hasBodyChanges
+    }
+
+    mutating func resetBlemish() {
+        acne = 0
+        freckles = 0
+        deShine = 0
+        wrinkles = 0
+        blemishSpots = []
+        darkCircles = 0
+        smileLines = 0
+    }
+
+    mutating func resetSkin() {
+        smoothMode = .neutralGray
+        smooth = 0
+        texture = 0.65
+        skinTone = 0
+        skinEven = 0
+        skinRosy = 0
+    }
+
+    mutating func resetFace() {
+        faceSlim = 0
+        vFace = 0
+        cheekboneSlim = 0
+        eyeEnlarge = 0
+        eyeBrighten = 0
+        teethWhiten = 0
+        lipTint = 0
+    }
+
+    mutating func resetBody() {
+        bodySlim = 0
+        waistSlim = 0
+        legLengthen = 0
+        headShrink = 0
+        limbSlim = 0
     }
 }
 

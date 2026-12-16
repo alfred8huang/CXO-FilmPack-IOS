@@ -238,8 +238,13 @@ final class EditorModel {
     var currentPose: Pose? = nil
     var currentDepthSource: DepthSourceKind? = nil
     var currentPortraitFaceCount: Int? = nil
+    var currentPortraitBodyCount: Int? = nil
     var isBokehFocusTapActive = false
     var focusIndicatorPoint: CGPoint? = nil
+    var isBlemishSpotTapActive = false
+    var blemishSpotSize: BlemishSpotBrushSize = .medium
+    var blemishTapIndicatorPoint: CGPoint? = nil
+    @ObservationIgnored private var blemishIndicatorTask: Task<Void, Never>? = nil
 
     // Full-screen composition mode (crop + auto perspective)
     var isCompositionMode = false
@@ -983,6 +988,9 @@ final class EditorModel {
         currentPose = nil
         currentDepthSource = nil
         currentPortraitFaceCount = nil
+        currentPortraitBodyCount = nil
+        isBlemishSpotTapActive = false
+        blemishTapIndicatorPoint = nil
         isRendering = false
         renderStatus = .idle
         photoToken += 1
@@ -1065,6 +1073,7 @@ final class EditorModel {
         case "drunet_rgb_512": "DRUNet RGB 512"
         case "nafnet_rgb_512": "NAFNet RGB 512"
         case "depth_anything_v2_small": "Depth Anything V2 Small"
+        case "face_parsing_512": "BiSeNet 人脸分割 512"
         default: id
         }
     }
@@ -1219,6 +1228,29 @@ final class EditorModel {
         }
     }
 
+    func addBlemishSpot(normalizedPoint: CGPoint) {
+        let x = Float(min(1, max(0, normalizedPoint.x)))
+        let y = Float(min(1, max(0, normalizedPoint.y)))
+        var next = look.portrait
+        if !next.enabled { next.enabled = true }
+        next.blemishSpots.append(BlemishSpot(x: x, y: y, radius: blemishSpotSize.normalizedRadius))
+        look.portrait = next
+        blemishTapIndicatorPoint = CGPoint(x: CGFloat(x), y: CGFloat(y))
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        blemishIndicatorTask?.cancel()
+        blemishIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled else { return }
+            self?.blemishTapIndicatorPoint = nil
+        }
+    }
+
+    func undoLastBlemishSpot() {
+        guard !look.portrait.blemishSpots.isEmpty else { return }
+        look.portrait.blemishSpots.removeLast()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
     func describeError(_ error: Error) -> String {
         if let hookError = error as? HookError {
             switch hookError {
@@ -1273,6 +1305,7 @@ final class EditorModel {
         }
         if currentID == photoID {
             currentPortraitFaceCount = analysis.faceCount
+            currentPortraitBodyCount = analysis.bodyCount
         }
     }
 
@@ -1698,7 +1731,9 @@ final class EditorModel {
         currentPose = photo.analyzedPose
         currentDepthSource = photo.depthMap?.source
         currentPortraitFaceCount = photo.portraitAnalysis?.faceCount
+        currentPortraitBodyCount = photo.portraitAnalysis?.bodyCount
         focusIndicatorPoint = nil
+        blemishTapIndicatorPoint = nil
         selectedFilm = runtime.films.first { $0.id == photo.filmID } ?? runtime.films.first
         isSwitching = false
         previewBuffer = nil
@@ -1788,7 +1823,7 @@ final class EditorModel {
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
-            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; currentDepthSource = nil; currentPortraitFaceCount = nil; isRendering = false; renderStatus = .idle
+            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; currentDepthSource = nil; currentPortraitFaceCount = nil; currentPortraitBodyCount = nil; isBlemishSpotTapActive = false; isRendering = false; renderStatus = .idle
         } else {
             selectPhoto(photos[min(i, photos.count - 1)].id)
         }
@@ -1844,6 +1879,9 @@ final class EditorModel {
                 currentPose = nil
                 currentDepthSource = nil
                 currentPortraitFaceCount = nil
+        currentPortraitBodyCount = nil
+        isBlemishSpotTapActive = false
+        blemishTapIndicatorPoint = nil
                 isRendering = false
                 renderStatus = .idle
                 isPhotoGridMode = false

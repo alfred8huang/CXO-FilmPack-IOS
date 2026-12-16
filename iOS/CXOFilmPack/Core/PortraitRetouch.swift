@@ -1,10 +1,12 @@
 import CoreGraphics
+import CoreML
+import CoreVideo
 import Foundation
 import Metal
 import Vision
 import simd
 
-/// Geometry fingerprint so cached Vision face landmarks stay valid across color/portrait/bokeh edits
+/// Geometry fingerprint so cached Vision face/body landmarks stay valid across color/portrait/bokeh edits
 /// and automatically invalidate if the user changes rotation, crop, or perspective warp.
 struct PortraitGeometryKey: Equatable, Sendable {
   let width: Int
@@ -48,21 +50,89 @@ struct PortraitFaceGeometry: Sendable {
   let rollAngle: Float
 }
 
-/// Cached Vision detection result stored on `Photo`.
+/// Normalized [0, 1] top-left body pose keypoints from `VNDetectHumanBodyPoseRequest`.
+struct PortraitBodyGeometry: Sendable {
+  let nose: SIMD2<Float>?
+  let neck: SIMD2<Float>?
+  let leftShoulder: SIMD2<Float>?
+  let rightShoulder: SIMD2<Float>?
+  let leftElbow: SIMD2<Float>?
+  let rightElbow: SIMD2<Float>?
+  let leftWrist: SIMD2<Float>?
+  let rightWrist: SIMD2<Float>?
+  let root: SIMD2<Float>?
+  let leftHip: SIMD2<Float>?
+  let rightHip: SIMD2<Float>?
+  let leftKnee: SIMD2<Float>?
+  let rightKnee: SIMD2<Float>?
+  let leftAnkle: SIMD2<Float>?
+  let rightAnkle: SIMD2<Float>?
+
+  var hasUsableSkeleton: Bool {
+    let hasTorso = (leftShoulder != nil || rightShoulder != nil || neck != nil)
+      && (leftHip != nil || rightHip != nil || root != nil)
+    let hasArm = (leftShoulder != nil && leftElbow != nil) || (rightShoulder != nil && rightElbow != nil)
+    let hasLeg = (leftHip != nil && leftKnee != nil) || (rightHip != nil && rightKnee != nil)
+    let hasHeadNeck = neck != nil && (leftShoulder != nil || rightShoulder != nil)
+    return hasTorso || hasArm || hasLeg || hasHeadNeck
+  }
+}
+
+/// Compact 8-bit single-channel mask plane (top-left origin, [0, 255]).
+struct PortraitMaskPlane: Sendable {
+  let width: Int
+  let height: Int
+  let bytes: [UInt8]
+  let isAccurate: Bool
+}
+
+/// Cached Vision face + body + person segmentation + optional BiSeNet analysis stored on `Photo`.
 struct PortraitFaceAnalysis: Sendable {
   let faces: [PortraitFaceGeometry]
+  let bodies: [PortraitBodyGeometry]
+  let personMask: PortraitMaskPlane?
+  let biSeNetSkinMask: PortraitMaskPlane?
+  let biSeNetLipMask: PortraitMaskPlane?
   let geometryKey: PortraitGeometryKey
 
   var faceCount: Int { faces.count }
+  var bodyCount: Int { bodies.count }
+  var hasBodyPose: Bool { !bodies.isEmpty }
+  var usedBiSeNet: Bool { biSeNetSkinMask != nil }
 }
 
 enum PortraitRetouch {
-  private struct SlimPointGPU {
+  // MARK: - GPU Structs (Exact 16-byte aligned match with PortraitRetouch.metal)
+
+  private struct BlemishSpotGPU {
+    var center: SIMD2<Float>
+    var radius: Float
+    var aspect: Float
+  }
+
+  private struct WarpPointGPU {
     var anchor: SIMD2<Float>
     var delta: SIMD2<Float>
     var radius: Float
     var aspect: Float
-    var pad: SIMD2<Float> = .zero
+    var kind: UInt32
+    var pad: Float = 0
+  }
+
+  private struct BodyBoneGPU {
+    var p0: SIMD2<Float>
+    var p1: SIMD2<Float>
+    var radius: Float
+    var strength: Float
+    var aspect: Float
+    var kind: UInt32
+  }
+
+  private struct LegBandGPU {
+    var hipY: Float
+    var ankleY: Float
+    var strength: Float
+    var pad: Float = 0
   }
 
   private struct UniformsGPU {
@@ -73,26 +143,38 @@ enum PortraitRetouch {
     var tileTop: Int32
     var srcTop: Int32
     var srcHeight: UInt32
-    var slimCount: UInt32
+    var smoothMode: UInt32
+    var blemishSpotCount: UInt32
+    var faceWarpCount: UInt32
+    var bodyBoneCount: UInt32
+    var legBandCount: UInt32
+    var acne: Float
+    var freckles: Float
+    var deShine: Float
+    var wrinkles: Float
+    var darkCircles: Float
+    var smileLines: Float
     var smooth: Float
     var texture: Float
     var skinTone: Float
-    var darkCircles: Float
-    var smileLines: Float
+    var skinEven: Float
+    var skinRosy: Float
     var eyeBrighten: Float
     var teethWhiten: Float
+    var lipTint: Float
     var filterRadiusPx: Float
     var sigmaColor: Float
-    var pad0: Float = 0
-    var pad1: Float = 0
-    var pad2: Float = 0
+    var refSkinChroma: SIMD4<Float>
   }
 
   private final class GPUState: @unchecked Sendable {
     let device: MTLDevice
     let queue: MTLCommandQueue
+    let blemishPipeline: MTLComputePipelineState?
     let retouchPipeline: MTLComputePipelineState
-    let slimPipeline: MTLComputePipelineState?
+    let faceWarpPipeline: MTLComputePipelineState?
+    let bgExtrapolatePipeline: MTLComputePipelineState?
+    let bodyWarpPipeline: MTLComputePipelineState?
 
     init?() {
       guard let device = MTLCreateSystemDefaultDevice(),
@@ -104,7 +186,16 @@ enum PortraitRetouch {
       self.device = device
       self.queue = queue
       self.retouchPipeline = retouchPipeline
-      self.slimPipeline = lib.makeFunction(name: "cxoPortraitSlim").flatMap {
+      self.blemishPipeline = lib.makeFunction(name: "cxoPortraitBlemish").flatMap {
+        try? device.makeComputePipelineState(function: $0)
+      }
+      self.faceWarpPipeline = lib.makeFunction(name: "cxoPortraitFaceWarp").flatMap {
+        try? device.makeComputePipelineState(function: $0)
+      }
+      self.bgExtrapolatePipeline = lib.makeFunction(name: "cxoPortraitBgExtrapolate").flatMap {
+        try? device.makeComputePipelineState(function: $0)
+      }
+      self.bodyWarpPipeline = lib.makeFunction(name: "cxoPortraitBodyWarp").flatMap {
         try? device.makeComputePipelineState(function: $0)
       }
     }
@@ -112,24 +203,123 @@ enum PortraitRetouch {
 
   private static let gpuState = GPUState()
 
-  // MARK: - Vision Multi-Face Landmark Detection
+  // MARK: - Optional External BiSeNet 19-Class Face Parsing Cache
 
-  static func detectFaces(in frame: LinearFrame, geometryKey: PortraitGeometryKey) -> PortraitFaceAnalysis {
-    guard let cg = makeDisplayCGImage(from: frame, maxEdge: 1024) else {
-      return PortraitFaceAnalysis(faces: [], geometryKey: geometryKey)
+  private final class BiSeNetCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedURL: URL?
+    private var cachedModel: MLModel?
+
+    func loadModel() -> MLModel? {
+      guard let resolved = ModelSpec.resolve(file: "face_parsing_512.mlpackage") else { return nil }
+      lock.lock()
+      defer { lock.unlock() }
+      if cachedURL == resolved.url, let model = cachedModel {
+        return model
+      }
+      let cfg = MLModelConfiguration()
+      cfg.computeUnits = .all
+      let compiledURL: URL
+      if resolved.url.pathExtension.lowercased() == "mlmodelc" {
+        compiledURL = resolved.url
+      } else {
+        guard let tmp = try? MLModel.compileModel(at: resolved.url) else { return nil }
+        compiledURL = tmp
+      }
+      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else { return nil }
+      cachedURL = resolved.url
+      cachedModel = model
+      return model
     }
-    let request = VNDetectFaceLandmarksRequest()
+  }
+
+  private static let biSeNetCache = BiSeNetCache()
+
+  // MARK: - Vision Multi-Face + 19-Point Body Pose + Person Segmentation + Optional BiSeNet
+
+  static func detectFaces(
+    in frame: LinearFrame,
+    geometryKey: PortraitGeometryKey,
+    interactive: Bool = false
+  ) -> PortraitFaceAnalysis {
+    guard let cg = makeDisplayCGImage(from: frame, maxEdge: 1024) else {
+      return PortraitFaceAnalysis(
+        faces: [], bodies: [], personMask: nil,
+        biSeNetSkinMask: nil, biSeNetLipMask: nil, geometryKey: geometryKey
+      )
+    }
+
+    let faceReq = VNDetectFaceLandmarksRequest()
+    let bodyReq = VNDetectHumanBodyPoseRequest()
+    let segReq = VNGeneratePersonSegmentationRequest()
+    segReq.qualityLevel = interactive ? .balanced : .accurate
+    segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
+
     let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
     do {
-      try handler.perform([request])
+      try handler.perform([faceReq, bodyReq, segReq])
     } catch {
-      return PortraitFaceAnalysis(faces: [], geometryKey: geometryKey)
-    }
-    guard let observations = request.results, !observations.isEmpty else {
-      return PortraitFaceAnalysis(faces: [], geometryKey: geometryKey)
+      // Fallback: try face landmarks alone if combined request fails on older hardware.
+      try? handler.perform([faceReq])
     }
 
-    let faces: [PortraitFaceGeometry] = observations.compactMap { obs in
+    let faces = extractFaces(from: faceReq.results ?? [])
+    let bodies = extractBodies(from: bodyReq.results ?? [])
+    let personMask = extractPersonMask(from: segReq.results?.first, isAccurate: !interactive)
+
+    // Optional external BiSeNet 19-class face semantic parsing (auto-fallback to Vision polygon when absent).
+    var biSeNetSkin: PortraitMaskPlane? = nil
+    var biSeNetLip: PortraitMaskPlane? = nil
+    if !faces.isEmpty, let model = biSeNetCache.loadModel() {
+      let maskScale = min(1.0, 512.0 / Double(max(frame.w, frame.h)))
+      let mw = max(64, Int((Double(frame.w) * maskScale).rounded()))
+      let mh = max(64, Int((Double(frame.h) * maskScale).rounded()))
+      if let parsed = runBiSeNetParsing(model: model, cgImage: cg, faces: faces, maskW: mw, maskH: mh) {
+        biSeNetSkin = parsed.skin
+        biSeNetLip = parsed.lips
+      }
+    }
+
+    return PortraitFaceAnalysis(
+      faces: faces,
+      bodies: bodies,
+      personMask: personMask,
+      biSeNetSkinMask: biSeNetSkin,
+      biSeNetLipMask: biSeNetLip,
+      geometryKey: geometryKey
+    )
+  }
+
+  /// Upgrades cached balanced person segmentation mask to `.accurate` when exporting with body slimming active.
+  static func upgradePersonMaskIfNeeded(
+    _ analysis: PortraitFaceAnalysis,
+    frame: LinearFrame,
+    config: PortraitConfig,
+    interactive: Bool
+  ) -> PortraitFaceAnalysis {
+    guard !interactive, config.hasBodyWork, analysis.hasBodyPose else { return analysis }
+    if let pm = analysis.personMask, pm.isAccurate { return analysis }
+    guard let cg = makeDisplayCGImage(from: frame, maxEdge: 1024) else { return analysis }
+    let segReq = VNGeneratePersonSegmentationRequest()
+    segReq.qualityLevel = .accurate
+    segReq.outputPixelFormat = kCVPixelFormatType_OneComponent8
+    let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+    try? handler.perform([segReq])
+    guard let accurateMask = extractPersonMask(from: segReq.results?.first, isAccurate: true) else {
+      return analysis
+    }
+    return PortraitFaceAnalysis(
+      faces: analysis.faces,
+      bodies: analysis.bodies,
+      personMask: accurateMask,
+      biSeNetSkinMask: analysis.biSeNetSkinMask,
+      biSeNetLipMask: analysis.biSeNetLipMask,
+      geometryKey: analysis.geometryKey
+    )
+  }
+
+  private static func extractFaces(from observations: [VNFaceObservation]) -> [PortraitFaceGeometry] {
+    observations.compactMap { obs in
       let bb = obs.boundingBox
       guard bb.width > 0.015, bb.height > 0.015 else { return nil }
 
@@ -166,7 +356,268 @@ enum PortraitRetouch {
         rollAngle: roll
       )
     }
-    return PortraitFaceAnalysis(faces: faces, geometryKey: geometryKey)
+  }
+
+  private static func extractBodies(from observations: [VNHumanBodyPoseObservation]) -> [PortraitBodyGeometry] {
+    observations.compactMap { obs in
+      guard let pts = try? obs.recognizedPoints(.all) else { return nil }
+      func pt(_ key: VNHumanBodyPoseObservation.JointName, minConf: Float = 0.22) -> SIMD2<Float>? {
+        guard let p = pts[key], p.confidence >= minConf else { return nil }
+        let x = Float(min(1, max(0, p.location.x)))
+        let y = Float(min(1, max(0, 1.0 - p.location.y)))
+        return SIMD2<Float>(x, y)
+      }
+      let geom = PortraitBodyGeometry(
+        nose: pt(.nose),
+        neck: pt(.neck),
+        leftShoulder: pt(.leftShoulder),
+        rightShoulder: pt(.rightShoulder),
+        leftElbow: pt(.leftElbow),
+        rightElbow: pt(.rightElbow),
+        leftWrist: pt(.leftWrist),
+        rightWrist: pt(.rightWrist),
+        root: pt(.root),
+        leftHip: pt(.leftHip),
+        rightHip: pt(.rightHip),
+        leftKnee: pt(.leftKnee),
+        rightKnee: pt(.rightKnee),
+        leftAnkle: pt(.leftAnkle),
+        rightAnkle: pt(.rightAnkle)
+      )
+      return geom.hasUsableSkeleton ? geom : nil
+    }
+  }
+
+  private static func extractPersonMask(
+    from observation: VNPixelBufferObservation?,
+    isAccurate: Bool
+  ) -> PortraitMaskPlane? {
+    guard let pb = observation?.pixelBuffer else { return nil }
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let w = CVPixelBufferGetWidth(pb)
+    let h = CVPixelBufferGetHeight(pb)
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    guard w > 4, h > 4 else { return nil }
+
+    var bytes = [UInt8](repeating: 0, count: w * h)
+    let src = base.assumingMemoryBound(to: UInt8.self)
+    for y in 0..<h {
+      let srcRow = y * bpr
+      let dstRow = y * w
+      for x in 0..<w {
+        bytes[dstRow + x] = src[srcRow + x]
+      }
+    }
+    return PortraitMaskPlane(width: w, height: h, bytes: bytes, isAccurate: isAccurate)
+  }
+
+  /// Runs optional external BiSeNet 19-class face semantic parsing on 1.8x expanded crops around each face.
+  /// Merges classes: skin(1), l_ear(7), r_ear(8), nose(10), neck(14), excluding hair(17), eye_g(6), eyes(4,5), brows(2,3), lips(12,13), mouth(11), hat(18).
+  private static func runBiSeNetParsing(
+    model: MLModel,
+    cgImage: CGImage,
+    faces: [PortraitFaceGeometry],
+    maskW: Int,
+    maskH: Int
+  ) -> (skin: PortraitMaskPlane, lips: PortraitMaskPlane)? {
+    guard let inputDesc = model.modelDescription.inputDescriptionsByName.first else { return nil }
+    let inputName = inputDesc.key
+    let inputSize = 512
+
+    var skinPlane = [UInt8](repeating: 0, count: maskW * maskH)
+    var lipPlane = [UInt8](repeating: 0, count: maskW * maskH)
+    var parsedAny = false
+
+    let imgW = CGFloat(cgImage.width)
+    let imgH = CGFloat(cgImage.height)
+
+    for face in faces.prefix(6) {
+      let cx = face.bounds.midX
+      let cy = face.bounds.midY
+      let side = max(face.bounds.width, face.bounds.height) * 1.8
+      let cropNorm = CGRect(
+        x: max(0, cx - side * 0.5),
+        y: max(0, cy - side * 0.48),
+        width: min(1.0 - max(0, cx - side * 0.5), side),
+        height: min(1.0 - max(0, cy - side * 0.48), side)
+      )
+      guard cropNorm.width > 0.02, cropNorm.height > 0.02 else { continue }
+
+      let cropPx = CGRect(
+        x: (cropNorm.minX * imgW).rounded(.down),
+        y: (cropNorm.minY * imgH).rounded(.down),
+        width: max(8, (cropNorm.width * imgW).rounded(.up)),
+        height: max(8, (cropNorm.height * imgH).rounded(.up))
+      ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+      guard let cropped = cgImage.cropping(to: cropPx) else { continue }
+
+      // Render 512x512 RGB buffer for BiSeNet input.
+      var rgba = [UInt8](repeating: 0, count: inputSize * inputSize * 4)
+      let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+      let ok = rgba.withUnsafeMutableBytes { raw -> Bool in
+        guard let ctx = CGContext(
+          data: raw.baseAddress,
+          width: inputSize, height: inputSize,
+          bitsPerComponent: 8, bytesPerRow: inputSize * 4,
+          space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: inputSize, height: inputSize))
+        return true
+      }
+      guard ok else { continue }
+
+      // Build MLFeatureProvider supporting either MLMultiArray [1,3,512,512] or CVPixelBuffer image input.
+      let provider: MLFeatureProvider
+      if inputDesc.value.type == .multiArray {
+        guard let arr = try? MLMultiArray(shape: [1, 3, NSNumber(value: inputSize), NSNumber(value: inputSize)], dataType: .float32) else {
+          continue
+        }
+        let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+        let planeCount = inputSize * inputSize
+        let mean: (Float, Float, Float) = (0.485, 0.456, 0.406)
+        let std: (Float, Float, Float) = (0.229, 0.224, 0.225)
+        for i in 0..<planeCount {
+          let o = i * 4
+          ptr[i] = (Float(rgba[o]) / 255.0 - mean.0) / std.0
+          ptr[planeCount + i] = (Float(rgba[o + 1]) / 255.0 - mean.1) / std.1
+          ptr[planeCount * 2 + i] = (Float(rgba[o + 2]) / 255.0 - mean.2) / std.2
+        }
+        guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: arr)]) else {
+          continue
+        }
+        provider = p
+      } else if inputDesc.value.type == .image {
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+          kCFAllocatorDefault, inputSize, inputSize, kCVPixelFormatType_32BGRA,
+          [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary,
+          &pb
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer = pb else { continue }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        if let dstBase = CVPixelBufferGetBaseAddress(pixelBuffer) {
+          let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+          let dst = dstBase.assumingMemoryBound(to: UInt8.self)
+          for y in 0..<inputSize {
+            for x in 0..<inputSize {
+              let s = (y * inputSize + x) * 4
+              let d = y * bpr + x * 4
+              dst[d] = rgba[s + 2]
+              dst[d + 1] = rgba[s + 1]
+              dst[d + 2] = rgba[s]
+              dst[d + 3] = 255
+            }
+          }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+        guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: pixelBuffer)]) else {
+          continue
+        }
+        provider = p
+      } else {
+        continue
+      }
+
+      guard let out = try? model.prediction(from: provider) else { continue }
+      // Locate first multiArray output (expected [1, 19, H, W] logits or [1, H, W] class IDs).
+      guard let outArr = out.featureNames.compactMap({ out.featureValue(for: $0)?.multiArrayValue }).first else {
+        continue
+      }
+
+      let shape = outArr.shape.map(\.intValue)
+      var outH = inputSize
+      var outW = inputSize
+      var classMap = [UInt8](repeating: 0, count: inputSize * inputSize)
+
+      if shape.count == 4, shape[1] >= 15 {
+        let classes = shape[1]
+        outH = shape[2]
+        outW = shape[3]
+        classMap = [UInt8](repeating: 0, count: outW * outH)
+        let strideC = outArr.strides[1].intValue
+        let strideY = outArr.strides[2].intValue
+        let strideX = outArr.strides[3].intValue
+        if outArr.dataType == .float32 {
+          let ptr = outArr.dataPointer.assumingMemoryBound(to: Float.self)
+          for y in 0..<outH {
+            for x in 0..<outW {
+              let baseIdx = y * strideY + x * strideX
+              var bestC: UInt8 = 0
+              var bestV = -Float.greatestFiniteMagnitude
+              for c in 0..<classes {
+                let v = ptr[c * strideC + baseIdx]
+                if v > bestV { bestV = v; bestC = UInt8(c) }
+              }
+              classMap[y * outW + x] = bestC
+            }
+          }
+        } else {
+          for y in 0..<outH {
+            for x in 0..<outW {
+              var bestC: UInt8 = 0
+              var bestV = -Double.greatestFiniteMagnitude
+              for c in 0..<classes {
+                let v = outArr[[0, NSNumber(value: c), NSNumber(value: y), NSNumber(value: x)]].doubleValue
+                if v > bestV { bestV = v; bestC = UInt8(c) }
+              }
+              classMap[y * outW + x] = bestC
+            }
+          }
+        }
+      } else if shape.count >= 2 {
+        outH = shape[shape.count - 2]
+        outW = shape[shape.count - 1]
+        classMap = [UInt8](repeating: 0, count: outW * outH)
+        for y in 0..<outH {
+          for x in 0..<outW {
+            let idx = y * outW + x
+            classMap[idx] = UInt8(min(255, max(0, outArr[idx].intValue)))
+          }
+        }
+      } else {
+        continue
+      }
+
+      // Composite parsed classes back into full-frame mask coordinates.
+      let x0 = max(0, Int((cropNorm.minX * CGFloat(maskW)).rounded(.down)))
+      let x1 = min(maskW - 1, Int((cropNorm.maxX * CGFloat(maskW)).rounded(.up)))
+      let y0 = max(0, Int((cropNorm.minY * CGFloat(maskH)).rounded(.down)))
+      let y1 = min(maskH - 1, Int((cropNorm.maxY * CGFloat(maskH)).rounded(.up)))
+      guard x1 > x0, y1 > y0 else { continue }
+
+      for my in y0...y1 {
+        let ny = (CGFloat(my) + 0.5) / CGFloat(maskH)
+        let ly = (ny - cropNorm.minY) / cropNorm.height
+        let py = min(outH - 1, max(0, Int((ly * CGFloat(outH)).rounded(.down))))
+        for mx in x0...x1 {
+          let nx = (CGFloat(mx) + 0.5) / CGFloat(maskW)
+          let lx = (nx - cropNorm.minX) / cropNorm.width
+          let px = min(outW - 1, max(0, Int((lx * CGFloat(outW)).rounded(.down))))
+          let cls = classMap[py * outW + px]
+          // CelebAMask-HQ 19-class IDs:
+          // 1:skin, 7:l_ear, 8:r_ear, 10:nose, 14:neck -> skin
+          // 12:u_lip, 13:l_lip -> lips
+          // 2,3:brows, 4,5:eyes, 6:eye_g(glasses), 11:mouth, 17:hair, 18:hat -> excluded
+          if cls == 1 || cls == 7 || cls == 8 || cls == 10 || cls == 14 {
+            skinPlane[my * maskW + mx] = 255
+          } else if cls == 12 || cls == 13 {
+            lipPlane[my * maskW + mx] = 255
+          }
+        }
+      }
+      parsedAny = true
+    }
+
+    guard parsedAny else { return nil }
+    let softSkin = boxBlur(skinPlane, width: maskW, height: maskH, radius: 2)
+    let softLip = boxBlur(lipPlane, width: maskW, height: maskH, radius: 1)
+    return (
+      PortraitMaskPlane(width: maskW, height: maskH, bytes: softSkin, isAccurate: true),
+      PortraitMaskPlane(width: maskW, height: maskH, bytes: softLip, isAccurate: true)
+    )
   }
 
   /// Fast downscaled sRGB CGImage from display-referred float3 LinearFrame for Vision analysis.
@@ -202,7 +653,7 @@ enum PortraitRetouch {
     )
   }
 
-  // MARK: - Main Retouch Pipeline (Runs after film development & geometry, before film grain)
+  // MARK: - Main 4-Pass Retouch Pipeline (Runs after film dev & geometry, before film grain)
 
   static func apply(
     _ frame: LinearFrame,
@@ -210,197 +661,383 @@ enum PortraitRetouch {
     analysis: PortraitFaceAnalysis,
     progress: (Double) throws -> Void
   ) throws -> LinearFrame {
-    guard config.isActive, !analysis.faces.isEmpty else { return frame }
+    let hasFaces = !analysis.faces.isEmpty
+    let hasBodies = !analysis.bodies.isEmpty
+    let hasManualSpots = !config.blemishSpots.isEmpty
+    guard config.isActive, (hasFaces || (hasBodies && config.hasBodyWork) || hasManualSpots) else {
+      return frame
+    }
     guard let state = gpuState else { return frame }
 
     try progress(0.05)
 
-    // Rasterize compact 512px RGBA8 facial protection & regional masks once per render.
+    // Rasterize compact 512px RGBA8 facial/body protection & regional masks once per render.
     let maskScale = min(1.0, 512.0 / Double(max(frame.w, frame.h)))
     let mw = max(64, Int((Double(frame.w) * maskScale).rounded()))
     let mh = max(64, Int((Double(frame.h) * maskScale).rounded()))
-    let (maskABytes, maskBBytes) = buildMasks(faces: analysis.faces, width: mw, height: mh)
+    let (maskABytes, maskBBytes, maskCBytes) = buildMasks(
+      faces: analysis.faces,
+      personMask: analysis.personMask,
+      biSeNetSkin: analysis.biSeNetSkinMask,
+      biSeNetLips: analysis.biSeNetLipMask,
+      width: mw,
+      height: mh
+    )
 
     guard let maskATex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskABytes),
-          let maskBTex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskBBytes)
+          let maskBTex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskBBytes),
+          let maskCTex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskCBytes)
     else { return frame }
 
-    let slimPoints = buildSlimPoints(faces: analysis.faces, config: config, width: frame.w, height: frame.h)
-    let useSlim = !slimPoints.isEmpty && state.slimPipeline != nil
+    // Prepare control point buffers for Pass 1 (blemish spots), Pass 3 (face warp), Pass 4 (body warp).
+    let aspect = Float(frame.w) / max(1, Float(frame.h))
+    let blemishSpotsGPU: [BlemishSpotGPU] = config.blemishSpots.prefix(64).map { sp in
+      BlemishSpotGPU(center: SIMD2<Float>(sp.x, sp.y), radius: max(0.003, sp.radius), aspect: aspect)
+    }
+    let faceWarpsGPU = hasFaces ? buildFaceWarpPoints(faces: analysis.faces, config: config, width: frame.w, height: frame.h) : []
+    let bodyBonesGPU = hasBodies ? buildBodyBones(bodies: analysis.bodies, faces: analysis.faces, config: config, width: frame.w, height: frame.h) : []
+    let legBandsGPU = hasBodies ? buildLegBands(bodies: analysis.bodies, config: config) : []
 
-    // Compute bilateral filter radius scaled to the median detected face width for resolution independence.
-    let avgFaceWidth = analysis.faces.map { Float($0.bounds.width) }.reduce(0, +) / Float(analysis.faces.count)
+    let useBlemishPass = state.blemishPipeline != nil && (
+      (hasFaces && (config.acne > 0.001 || config.freckles > 0.001 || config.deShine > 0.001 || config.wrinkles > 0.001))
+      || !blemishSpotsGPU.isEmpty
+    )
+    let useSkinPass = hasFaces && (
+      config.smooth > 0.001 || abs(config.skinTone) > 0.001 || config.skinEven > 0.001 ||
+      config.skinRosy > 0.001 || config.darkCircles > 0.001 || config.smileLines > 0.001 ||
+      config.eyeBrighten > 0.001 || config.teethWhiten > 0.001 || config.lipTint > 0.001
+    )
+    let useFaceWarp = !faceWarpsGPU.isEmpty && state.faceWarpPipeline != nil
+    let useBodyWarp = (!bodyBonesGPU.isEmpty || !legBandsGPU.isEmpty) && state.bodyWarpPipeline != nil && state.bgExtrapolatePipeline != nil
+
+    guard useBlemishPass || useSkinPass || useFaceWarp || useBodyWarp else { return frame }
+
+    // Compute bilateral / neutral-gray filter radius scaled to detected face width.
+    let avgFaceWidth: Float = hasFaces
+      ? (analysis.faces.map { Float($0.bounds.width) }.reduce(0, +) / Float(analysis.faces.count))
+      : 0.18
     let facePx = max(32.0, avgFaceWidth * Float(frame.w))
     let filterRadiusPx = min(22.0, max(2.5, facePx * 0.028))
-    let pad = Int(ceil(filterRadiusPx)) + (useSlim ? Int(ceil(facePx * 0.05)) + 6 : 4)
-    let tileH = min(frame.h, 1024)
+    let refSkinChroma = (hasFaces && config.skinEven > 0.001)
+      ? sampleReferenceCheekSkin(frame: frame, faces: analysis.faces)
+      : SIMD4<Float>(0, 0, 0, 0)
 
-    var slimBuffer: MTLBuffer? = nil
-    if useSlim {
-      slimBuffer = slimPoints.withUnsafeBytes { raw in
-        state.device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+    // Execute Pass 1..3 (face/skin/blemish/faceWarp) in one tiled sweep, then Pass 4 (bodyWarp) if active.
+    var working = frame
+    let hasStage123 = useBlemishPass || useSkinPass || useFaceWarp
+    let stage123ProgressSpan = useBodyWarp ? 0.55 : 0.88
+
+    if hasStage123 {
+      let pad = Int(ceil(filterRadiusPx * 2.1)) + (useFaceWarp ? Int(ceil(facePx * 0.06)) + 8 : 6)
+      let tileH = min(working.h, 1024)
+
+      let spotBuffer = makeBuffer(device: state.device, array: blemishSpotsGPU)
+      let faceWarpBuffer = makeBuffer(device: state.device, array: faceWarpsGPU)
+
+      let dst = try LinearFrame(working.w, working.h)
+      var rowUpload = [Float](repeating: 0, count: working.w * (tileH + pad * 2) * 4)
+      var rowDownload = [Float](repeating: 0, count: working.w * tileH * 4)
+
+      let totalTiles = (working.h + tileH - 1) / tileH
+      var tileIdx = 0
+
+      for tileTop in stride(from: 0, to: working.h, by: tileH) {
+        try progress(0.08 + stage123ProgressSpan * Double(tileIdx) / Double(max(1, totalTiles)))
+        let curH = min(tileH, working.h - tileTop)
+        let srcTop = max(0, tileTop - pad)
+        let srcBot = min(working.h, tileTop + curH + pad)
+        let srcH = srcBot - srcTop
+
+        try autoreleasepool {
+          uploadSlice(frame: working, srcTop: srcTop, srcH: srcH, scratch: &rowUpload)
+          guard let srcTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead]),
+                let dstTex = makeRGBA32FTexture(device: state.device, width: working.w, height: curH, usage: [.shaderWrite])
+          else { throw HookError.storage }
+          replaceRGBA32F(srcTex, width: working.w, height: srcH, bytes: rowUpload)
+
+          var currentTex: MTLTexture = srcTex
+          var keepAlive: [MTLTexture] = []
+
+          var u = makeUniforms(
+            tileWidth: working.w, tileHeight: curH, fullWidth: working.w, fullHeight: working.h,
+            tileTop: tileTop, srcTop: srcTop, srcHeight: srcH,
+            config: config, filterRadiusPx: filterRadiusPx, refSkinChroma: refSkinChroma,
+            blemishSpotCount: blemishSpotsGPU.count, faceWarpCount: faceWarpsGPU.count,
+            bodyBoneCount: 0, legBandCount: 0
+          )
+
+          guard let cmd = state.queue.makeCommandBuffer() else { throw HookError.storage }
+
+          // Pass 1: Blemish / Acne / Freckles / DeShine / Wrinkles / Manual Spots (BEFORE smoothing)
+          if useBlemishPass, let pipe = state.blemishPipeline {
+            guard let bTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead, .shaderWrite]),
+                  let enc = cmd.makeComputeCommandEncoder()
+            else { throw HookError.storage }
+            keepAlive.append(bTex)
+            enc.setComputePipelineState(pipe)
+            enc.setTexture(currentTex, index: 0)
+            enc.setTexture(maskATex, index: 1)
+            enc.setTexture(maskCTex, index: 2)
+            enc.setTexture(bTex, index: 3)
+            enc.setBytes(&u, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+            if let spotBuffer {
+              enc.setBuffer(spotBuffer, offset: 0, index: 1)
+            } else {
+              var dummy = BlemishSpotGPU(center: .zero, radius: 0, aspect: 1)
+              enc.setBytes(&dummy, length: MemoryLayout<BlemishSpotGPU>.stride, index: 1)
+            }
+            dispatch2D(enc, pipeline: pipe, width: working.w, height: srcH)
+            enc.endEncoding()
+            currentTex = bTex
+          }
+
+          // Pass 3 (geometry warp on face): runs before or after Pass 2?
+          // Running FaceWarp before Pass 2 or after Pass 2: running after Pass 2 ensures masks align with original
+          // face landmarks during Pass 1 & Pass 2, and Pass 3 warps the already-retouched skin cleanly!
+          // If Pass 2 is active, write Pass 2 into an intermediate srcH or curH texture depending on whether Pass 3 follows.
+          if useSkinPass && useFaceWarp, let warpPipe = state.faceWarpPipeline, let faceWarpBuffer {
+            // Run Pass 3 first on currentTex -> warpedTex, OR run Pass 2 on full srcH -> then Pass 3 into dstTex.
+            // Running Pass 2 on full srcH keeps landmarks 100% aligned for skin/eye/lip masks, then Pass 3 warps into dstTex!
+            guard let skinTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead, .shaderWrite])
+            else { throw HookError.storage }
+            keepAlive.append(skinTex)
+
+            var uSkin = u
+            uSkin.tileTop = Int32(srcTop)
+            uSkin.tileHeight = UInt32(srcH)
+            guard let encSkin = cmd.makeComputeCommandEncoder() else { throw HookError.storage }
+            encSkin.setComputePipelineState(state.retouchPipeline)
+            encSkin.setTexture(currentTex, index: 0)
+            encSkin.setTexture(maskATex, index: 1)
+            encSkin.setTexture(maskBTex, index: 2)
+            encSkin.setTexture(skinTex, index: 3)
+            encSkin.setBytes(&uSkin, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+            dispatch2D(encSkin, pipeline: state.retouchPipeline, width: working.w, height: srcH)
+            encSkin.endEncoding()
+
+            // Pass 3: Face Warp reading skinTex (srcH) and writing warped full-srcH -> slice to dstTex
+            var uWarp = u
+            uWarp.srcTop = Int32(srcTop)
+            uWarp.srcHeight = UInt32(srcH)
+            // Adjust faceWarp to write directly for tileTop..tileTop+curH by offsetting srcTop = tileTop?
+            // cxoPortraitFaceWarp uses gid.y with u.srcTop for output row, and maps warpedFull.y relative to u.srcTop.
+            // So run it at srcH into wTex, then copy or read? Even simpler: pass skinTex to warpPipe at srcH -> wTex,
+            // and download from (tileTop - srcTop) offset!
+            guard let wTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead, .shaderWrite]),
+                  let encWarp = cmd.makeComputeCommandEncoder()
+            else { throw HookError.storage }
+            keepAlive.append(wTex)
+            encWarp.setComputePipelineState(warpPipe)
+            encWarp.setTexture(skinTex, index: 0)
+            encWarp.setTexture(maskBTex, index: 1)
+            encWarp.setTexture(wTex, index: 2)
+            encWarp.setBytes(&uWarp, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+            encWarp.setBuffer(faceWarpBuffer, offset: 0, index: 1)
+            dispatch2D(encWarp, pipeline: warpPipe, width: working.w, height: srcH)
+            encWarp.endEncoding()
+
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw HookError.storage }
+
+            downloadSlice(tex: wTex, yOffset: tileTop - srcTop, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
+          } else if useSkinPass {
+            guard let encSkin = cmd.makeComputeCommandEncoder() else { throw HookError.storage }
+            encSkin.setComputePipelineState(state.retouchPipeline)
+            encSkin.setTexture(currentTex, index: 0)
+            encSkin.setTexture(maskATex, index: 1)
+            encSkin.setTexture(maskBTex, index: 2)
+            encSkin.setTexture(dstTex, index: 3)
+            encSkin.setBytes(&u, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+            dispatch2D(encSkin, pipeline: state.retouchPipeline, width: working.w, height: curH)
+            encSkin.endEncoding()
+
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw HookError.storage }
+
+            downloadSlice(tex: dstTex, yOffset: 0, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
+          } else if useFaceWarp, let warpPipe = state.faceWarpPipeline, let faceWarpBuffer {
+            guard let wTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead, .shaderWrite]),
+                  let encWarp = cmd.makeComputeCommandEncoder()
+            else { throw HookError.storage }
+            keepAlive.append(wTex)
+            encWarp.setComputePipelineState(warpPipe)
+            encWarp.setTexture(currentTex, index: 0)
+            encWarp.setTexture(maskBTex, index: 1)
+            encWarp.setTexture(wTex, index: 2)
+            encWarp.setBytes(&u, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+            encWarp.setBuffer(faceWarpBuffer, offset: 0, index: 1)
+            dispatch2D(encWarp, pipeline: warpPipe, width: working.w, height: srcH)
+            encWarp.endEncoding()
+
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw HookError.storage }
+
+            downloadSlice(tex: wTex, yOffset: tileTop - srcTop, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
+          } else {
+            // Only Pass 1 (blemish) ran into currentTex (srcH).
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            guard cmd.status == .completed else { throw HookError.storage }
+
+            downloadSlice(tex: currentTex, yOffset: tileTop - srcTop, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
+          }
+          _ = keepAlive
+        }
+        tileIdx += 1
       }
+      working = dst
     }
 
-    let dst = try LinearFrame(frame.w, frame.h)
-    var rowUpload = [Float](repeating: 0, count: frame.w * (tileH + pad * 2) * 4)
-    var rowDownload = [Float](repeating: 0, count: frame.w * tileH * 4)
+    // Pass 4: Skeleton-Driven Body Slimming + Leg Lengthen + Background Anti-Warp Protection
+    if useBodyWarp, let bgPipe = state.bgExtrapolatePipeline, let bodyPipe = state.bodyWarpPipeline {
+      let baseProgress = hasStage123 ? 0.65 : 0.10
+      let spanProgress = hasStage123 ? 0.32 : 0.85
 
-    let totalTiles = (frame.h + tileH - 1) / tileH
-    var tileIdx = 0
+      // Vertical padding covers leg lengthening (~10% height) + background extrapolation (~5% width).
+      let vPad = max(48, Int(ceil(Float(working.h) * (legBandsGPU.isEmpty ? 0.05 : 0.12))))
+      let tileH = min(working.h, 1024)
 
-    for tileTop in stride(from: 0, to: frame.h, by: tileH) {
-      try progress(0.1 + 0.85 * Double(tileIdx) / Double(max(1, totalTiles)))
-      let curH = min(tileH, frame.h - tileTop)
-      let srcTop = max(0, tileTop - pad)
-      let srcBot = min(frame.h, tileTop + curH + pad)
-      let srcH = srcBot - srcTop
+      let boneBuffer = makeBuffer(device: state.device, array: bodyBonesGPU)
+      let legBuffer = makeBuffer(device: state.device, array: legBandsGPU)
 
-      try autoreleasepool {
-        // Upload RGBA32F slice from packed float3 LinearFrame.
-        for y in 0..<srcH {
-          let srcRow = (srcTop + y) * frame.w * 3
-          let dstRow = y * frame.w * 4
-          for x in 0..<frame.w {
-            rowUpload[dstRow + x * 4] = frame.data[srcRow + x * 3]
-            rowUpload[dstRow + x * 4 + 1] = frame.data[srcRow + x * 3 + 1]
-            rowUpload[dstRow + x * 4 + 2] = frame.data[srcRow + x * 3 + 2]
-            rowUpload[dstRow + x * 4 + 3] = 1
+      let dst = try LinearFrame(working.w, working.h)
+      var rowUpload = [Float](repeating: 0, count: working.w * min(working.h, tileH + vPad * 2) * 4)
+      var rowDownload = [Float](repeating: 0, count: working.w * tileH * 4)
+
+      let totalTiles = (working.h + tileH - 1) / tileH
+      var tileIdx = 0
+
+      for tileTop in stride(from: 0, to: working.h, by: tileH) {
+        try progress(baseProgress + spanProgress * Double(tileIdx) / Double(max(1, totalTiles)))
+        let curH = min(tileH, working.h - tileTop)
+        let srcTop = max(0, tileTop - vPad)
+        let srcBot = min(working.h, tileTop + curH + vPad)
+        let srcH = srcBot - srcTop
+
+        try autoreleasepool {
+          if rowUpload.count < working.w * srcH * 4 {
+            rowUpload = [Float](repeating: 0, count: working.w * srcH * 4)
           }
-        }
+          uploadSlice(frame: working, srcTop: srcTop, srcH: srcH, scratch: &rowUpload)
+          guard let srcTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead]),
+                let bgTex = makeRGBA32FTexture(device: state.device, width: working.w, height: srcH, usage: [.shaderRead, .shaderWrite]),
+                let dstTex = makeRGBA32FTexture(device: state.device, width: working.w, height: curH, usage: [.shaderWrite])
+          else { throw HookError.storage }
+          replaceRGBA32F(srcTex, width: working.w, height: srcH, bytes: rowUpload)
 
-        guard let srcTex = makeRGBA32FTexture(device: state.device, width: frame.w, height: srcH, usage: [.shaderRead]),
-              let dstTex = makeRGBA32FTexture(device: state.device, width: frame.w, height: curH, usage: [.shaderWrite])
-        else { throw HookError.storage }
-
-        rowUpload.withUnsafeBytes { raw in
-          srcTex.replace(
-            region: MTLRegionMake2D(0, 0, frame.w, srcH),
-            mipmapLevel: 0,
-            withBytes: raw.baseAddress!,
-            bytesPerRow: frame.w * 16
-          )
-        }
-
-        var retouchInputTex = srcTex
-        var warpedTex: MTLTexture? = nil
-        if useSlim, let slimPipe = state.slimPipeline, let slimBuffer {
-          guard let wTex = makeRGBA32FTexture(
-            device: state.device, width: frame.w, height: srcH, usage: [.shaderRead, .shaderWrite]
-          ) else { throw HookError.storage }
-          warpedTex = wTex
-          retouchInputTex = wTex
-
-          var slimUniforms = UniformsGPU(
-            tileWidth: UInt32(frame.w),
-            tileHeight: UInt32(curH),
-            fullWidth: UInt32(frame.w),
-            fullHeight: UInt32(frame.h),
-            tileTop: Int32(tileTop),
-            srcTop: Int32(srcTop),
-            srcHeight: UInt32(srcH),
-            slimCount: UInt32(slimPoints.count),
-            smooth: config.smooth,
-            texture: config.texture,
-            skinTone: config.skinTone,
-            darkCircles: config.darkCircles,
-            smileLines: config.smileLines,
-            eyeBrighten: config.eyeBrighten,
-            teethWhiten: config.teethWhiten,
-            filterRadiusPx: filterRadiusPx,
-            sigmaColor: 0.13
+          var u = makeUniforms(
+            tileWidth: working.w, tileHeight: curH, fullWidth: working.w, fullHeight: working.h,
+            tileTop: tileTop, srcTop: srcTop, srcHeight: srcH,
+            config: config, filterRadiusPx: filterRadiusPx, refSkinChroma: refSkinChroma,
+            blemishSpotCount: 0, faceWarpCount: 0,
+            bodyBoneCount: bodyBonesGPU.count, legBandCount: legBandsGPU.count
           )
 
           guard let cmd = state.queue.makeCommandBuffer(),
-                let enc = cmd.makeComputeCommandEncoder()
+                let encBg = cmd.makeComputeCommandEncoder()
           else { throw HookError.storage }
-          enc.setComputePipelineState(slimPipe)
-          enc.setTexture(srcTex, index: 0)
-          enc.setTexture(maskBTex, index: 1)
-          enc.setTexture(wTex, index: 2)
-          enc.setBytes(&slimUniforms, length: MemoryLayout<UniformsGPU>.stride, index: 0)
-          enc.setBuffer(slimBuffer, offset: 0, index: 1)
-          let tw = slimPipe.threadExecutionWidth
-          let th = max(1, slimPipe.maxTotalThreadsPerThreadgroup / tw)
-          enc.dispatchThreads(MTLSize(width: frame.w, height: srcH, depth: 1),
-                              threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
-          enc.endEncoding()
+
+          // 4A: Extrapolate clean background into person rim strip.
+          encBg.setComputePipelineState(bgPipe)
+          encBg.setTexture(srcTex, index: 0)
+          encBg.setTexture(maskCTex, index: 1)
+          encBg.setTexture(bgTex, index: 2)
+          encBg.setBytes(&u, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+          dispatch2D(encBg, pipeline: bgPipe, width: working.w, height: srcH)
+          encBg.endEncoding()
+
+          // 4B: Skeleton body warp + anti-warp background composite.
+          guard let encBody = cmd.makeComputeCommandEncoder() else { throw HookError.storage }
+          encBody.setComputePipelineState(bodyPipe)
+          encBody.setTexture(srcTex, index: 0)
+          encBody.setTexture(bgTex, index: 1)
+          encBody.setTexture(maskCTex, index: 2)
+          encBody.setTexture(dstTex, index: 3)
+          encBody.setBytes(&u, length: MemoryLayout<UniformsGPU>.stride, index: 0)
+          if let boneBuffer {
+            encBody.setBuffer(boneBuffer, offset: 0, index: 1)
+          } else {
+            var dummy = BodyBoneGPU(p0: .zero, p1: .zero, radius: 0, strength: 0, aspect: 1, kind: 0)
+            encBody.setBytes(&dummy, length: MemoryLayout<BodyBoneGPU>.stride, index: 1)
+          }
+          if let legBuffer {
+            encBody.setBuffer(legBuffer, offset: 0, index: 2)
+          } else {
+            var dummy = LegBandGPU(hipY: 0, ankleY: 0, strength: 0)
+            encBody.setBytes(&dummy, length: MemoryLayout<LegBandGPU>.stride, index: 2)
+          }
+          dispatch2D(encBody, pipeline: bodyPipe, width: working.w, height: curH)
+          encBody.endEncoding()
+
           cmd.commit()
           cmd.waitUntilCompleted()
           guard cmd.status == .completed else { throw HookError.storage }
+
+          downloadSlice(tex: dstTex, yOffset: 0, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
         }
-
-        var uniforms = UniformsGPU(
-          tileWidth: UInt32(frame.w),
-          tileHeight: UInt32(curH),
-          fullWidth: UInt32(frame.w),
-          fullHeight: UInt32(frame.h),
-          tileTop: Int32(tileTop),
-          srcTop: Int32(srcTop),
-          srcHeight: UInt32(srcH),
-          slimCount: 0,
-          smooth: min(1, max(0, config.smooth)),
-          texture: min(1, max(0, config.texture)),
-          skinTone: min(1, max(-1, config.skinTone)),
-          darkCircles: min(1, max(0, config.darkCircles)),
-          smileLines: min(1, max(0, config.smileLines)),
-          eyeBrighten: min(1, max(0, config.eyeBrighten)),
-          teethWhiten: min(1, max(0, config.teethWhiten)),
-          filterRadiusPx: filterRadiusPx,
-          sigmaColor: 0.13
-        )
-
-        guard let cmd = state.queue.makeCommandBuffer(),
-              let enc = cmd.makeComputeCommandEncoder()
-        else { throw HookError.storage }
-        enc.setComputePipelineState(state.retouchPipeline)
-        enc.setTexture(retouchInputTex, index: 0)
-        enc.setTexture(maskATex, index: 1)
-        enc.setTexture(maskBTex, index: 2)
-        enc.setTexture(dstTex, index: 3)
-        enc.setBytes(&uniforms, length: MemoryLayout<UniformsGPU>.stride, index: 0)
-        let tw = state.retouchPipeline.threadExecutionWidth
-        let th = max(1, state.retouchPipeline.maxTotalThreadsPerThreadgroup / tw)
-        enc.dispatchThreads(MTLSize(width: frame.w, height: curH, depth: 1),
-                            threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
-        enc.endEncoding()
-        cmd.commit()
-        cmd.waitUntilCompleted()
-        guard cmd.status == .completed else { throw HookError.storage }
-        _ = warpedTex
-
-        rowDownload.withUnsafeMutableBytes { raw in
-          dstTex.getBytes(
-            raw.baseAddress!,
-            bytesPerRow: frame.w * 16,
-            from: MTLRegionMake2D(0, 0, frame.w, curH),
-            mipmapLevel: 0
-          )
-        }
-
-        for y in 0..<curH {
-          let srcRow = y * frame.w * 4
-          let dstRow = (tileTop + y) * frame.w * 3
-          for x in 0..<frame.w {
-            dst.data[dstRow + x * 3] = rowDownload[srcRow + x * 4]
-            dst.data[dstRow + x * 3 + 1] = rowDownload[srcRow + x * 4 + 1]
-            dst.data[dstRow + x * 3 + 2] = rowDownload[srcRow + x * 4 + 2]
-          }
-        }
+        tileIdx += 1
       }
-      tileIdx += 1
+      working = dst
     }
 
     try progress(1.0)
-    return dst
+    return working
   }
 
-  // MARK: - Facial Mask Rasterization (CoreGraphics + Separable Feathering)
+  // MARK: - Reference Cheek Skin Sampling (for Skin Even)
 
-  /// Builds two RGBA8 mask buffers at compact resolution:
-  /// - maskA: R = skin (with strict eye/brow/lip/nostril exclusion), G = under-eye dark circles, B = smile lines, A = eye iris
-  /// - maskB: R = teeth, G = eye sclera, B = interior cheek slim guard, A = 0
-  private static func buildMasks(faces: [PortraitFaceGeometry], width w: Int, height h: Int) -> ([UInt8], [UInt8]) {
+  private static func sampleReferenceCheekSkin(frame: LinearFrame, faces: [PortraitFaceGeometry]) -> SIMD4<Float> {
+    var acc = SIMD3<Float>(repeating: 0)
+    var count: Float = 0
+    for face in faces.prefix(4) {
+      let cx = Float(face.bounds.midX)
+      let cy = Float(face.bounds.midY)
+      let fw = Float(face.bounds.width)
+      let fh = Float(face.bounds.height)
+      let samplePoints = [
+        SIMD2<Float>(cx - fw * 0.24, cy + fh * 0.06),
+        SIMD2<Float>(cx + fw * 0.24, cy + fh * 0.06),
+        SIMD2<Float>(cx, cy - fh * 0.28)
+      ]
+      for pt in samplePoints {
+        let px = min(frame.w - 1, max(0, Int(pt.x * Float(frame.w))))
+        let py = min(frame.h - 1, max(0, Int(pt.y * Float(frame.h))))
+        for dy in -2...2 {
+          let sy = min(frame.h - 1, max(0, py + dy * 2))
+          for dx in -2...2 {
+            let sx = min(frame.w - 1, max(0, px + dx * 2))
+            let c = frame[sy * frame.w + sx]
+            let y = 0.299 * c.x + 0.587 * c.y + 0.114 * c.z
+            if y > 0.18 && y < 0.88 && c.x > c.z {
+              acc += c
+              count += 1
+            }
+          }
+        }
+      }
+    }
+    guard count >= 4 else { return SIMD4<Float>(0, 0, 0, 0) }
+    let avg = acc / count
+    return SIMD4<Float>(avg.x, avg.y, avg.z, 1.0)
+  }
+
+  // MARK: - Facial & Body Mask Rasterization
+
+  /// Builds three RGBA8 mask buffers at compact resolution:
+  /// - maskA: R = skin (BiSeNet or Vision polygon + soft neck extension), G = darkCircles, B = smileLines, A = eyeIris
+  /// - maskB: R = teeth, G = sclera, B = face slimGuard, A = lips
+  /// - maskC: R = wrinkles (forehead + crow's feet), G = personMask, B = 0, A = 0
+  private static func buildMasks(
+    faces: [PortraitFaceGeometry],
+    personMask: PortraitMaskPlane?,
+    biSeNetSkin: PortraitMaskPlane?,
+    biSeNetLips: PortraitMaskPlane?,
+    width w: Int,
+    height h: Int
+  ) -> ([UInt8], [UInt8], [UInt8]) {
     let count = w * h
     var skin = [UInt8](repeating: 0, count: count)
     var darkCircles = [UInt8](repeating: 0, count: count)
@@ -409,6 +1046,9 @@ enum PortraitRetouch {
     var teeth = [UInt8](repeating: 0, count: count)
     var sclera = [UInt8](repeating: 0, count: count)
     var slimGuard = [UInt8](repeating: 0, count: count)
+    var lips = [UInt8](repeating: 0, count: count)
+    var wrinkles = [UInt8](repeating: 0, count: count)
+    var person = [UInt8](repeating: 0, count: count)
 
     func renderGray(_ draw: (CGContext) -> Void) -> [UInt8] {
       var plane = [UInt8](repeating: 0, count: count)
@@ -420,7 +1060,6 @@ enum PortraitRetouch {
           bitsPerComponent: 8, bytesPerRow: w,
           space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return }
-        // Flip to top-left origin so normalized top-left coordinates map directly.
         ctx.translateBy(x: 0, y: CGFloat(h))
         ctx.scaleBy(x: 1, y: -1)
         ctx.setAllowsAntialiasing(true)
@@ -442,83 +1081,12 @@ enum PortraitRetouch {
       if close { ctx.closePath() }
     }
 
-    // 1. Skin mask with extended forehead and strict cutouts for eyes/lashes, eyebrows, lips, nostrils.
-    let rawSkin = renderGray { ctx in
-      for face in faces {
-        let fw = CGFloat(face.bounds.width) * CGFloat(w)
-        let fh = CGFloat(face.bounds.height) * CGFloat(h)
-        ctx.setFillColor(gray: 1, alpha: 1)
-
-        if face.faceContour.count >= 5 {
-          var contour = toCG(face.faceContour)
-          // Close forehead smoothly above the eyebrows using the face bounding box top.
-          if let first = contour.first, let last = contour.last {
-            let foreheadY = max(0, CGFloat(face.bounds.minY) * CGFloat(h) - fh * 0.14)
-            let midX = (first.x + last.x) * 0.5
-            let leftTop = CGPoint(x: last.x + (first.x - last.x) * 0.18, y: foreheadY + fh * 0.04)
-            let topMid = CGPoint(x: midX, y: foreheadY)
-            let rightTop = CGPoint(x: last.x + (first.x - last.x) * 0.82, y: foreheadY + fh * 0.04)
-            contour.append(contentsOf: [leftTop, topMid, rightTop])
-          }
-          addPolygon(ctx, contour)
-          ctx.fillPath()
-        } else {
-          let rect = CGRect(
-            x: CGFloat(face.bounds.minX) * CGFloat(w),
-            y: CGFloat(face.bounds.minY) * CGFloat(h) - fh * 0.10,
-            width: fw,
-            height: fh * 1.08
-          )
-          ctx.fillEllipse(in: rect)
-        }
-
-        // Strict exclusion: eyes (expanded for eyelashes), eyebrows, lips, nostrils.
-        ctx.setFillColor(gray: 0, alpha: 1)
-        ctx.setStrokeColor(gray: 0, alpha: 1)
-        ctx.setLineJoin(.round)
-        ctx.setLineCap(.round)
-
-        let eyeStroke = max(2.0, fw * 0.048)
-        for eye in [face.leftEye, face.rightEye] where eye.count >= 3 {
-          let pts = toCG(eye)
-          addPolygon(ctx, pts)
-          ctx.fillPath()
-          addPolygon(ctx, pts)
-          ctx.setLineWidth(eyeStroke)
-          ctx.strokePath()
-        }
-
-        let browStroke = max(2.0, fw * 0.055)
-        for brow in [face.leftEyebrow, face.rightEyebrow] where brow.count >= 2 {
-          let pts = toCG(brow)
-          addPolygon(ctx, pts, close: false)
-          ctx.setLineWidth(browStroke)
-          ctx.strokePath()
-        }
-
-        if face.outerLips.count >= 3 {
-          let pts = toCG(face.outerLips)
-          addPolygon(ctx, pts)
-          ctx.fillPath()
-          addPolygon(ctx, pts)
-          ctx.setLineWidth(max(1.5, fw * 0.028))
-          ctx.strokePath()
-        }
-
-        if face.nose.count >= 3 {
-          // Protect nostril rim & nose base edge so nose contour stays crisp.
-          let pts = toCG(face.nose)
-          addPolygon(ctx, pts, close: false)
-          ctx.setLineWidth(max(1.5, fw * 0.03))
-          ctx.strokePath()
-        }
-      }
-    }
-    let avgFaceW = faces.map { CGFloat($0.bounds.width) * CGFloat(w) }.reduce(0, +) / CGFloat(max(1, faces.count))
+    let avgFaceW = faces.isEmpty
+      ? CGFloat(w) * 0.2
+      : faces.map { CGFloat($0.bounds.width) * CGFloat(w) }.reduce(0, +) / CGFloat(faces.count)
     let skinBlur = max(2, min(14, Int((avgFaceW * 0.045).rounded())))
-    skin = boxBlur(rawSkin, width: w, height: h, radius: skinBlur)
 
-    // Hard secondary protection cut on eyes/lips so feathering never bleeds blur onto eyelashes or lip borders.
+    // Hard protection cut on eyes/lips so feathering never bleeds blur onto eyelashes or lip borders.
     let featureProtect = renderGray { ctx in
       ctx.setFillColor(gray: 1, alpha: 1)
       ctx.setStrokeColor(gray: 1, alpha: 1)
@@ -538,161 +1106,304 @@ enum PortraitRetouch {
       }
     }
     let protectBlur = boxBlur(featureProtect, width: w, height: h, radius: max(1, skinBlur / 3))
+
+    // 1. Skin mask: prefer BiSeNet 19-class semantic parsing when available; otherwise Vision polygon + soft neck extension.
+    if let biSkin = biSeNetSkin {
+      skin = resamplePlane(biSkin, toWidth: w, toHeight: h)
+    } else if !faces.isEmpty {
+      let rawSkin = renderGray { ctx in
+        for face in faces {
+          let fw = CGFloat(face.bounds.width) * CGFloat(w)
+          let fh = CGFloat(face.bounds.height) * CGFloat(h)
+          ctx.setFillColor(gray: 1, alpha: 1)
+
+          if face.faceContour.count >= 5 {
+            var contour = toCG(face.faceContour)
+            if let first = contour.first, let last = contour.last {
+              let foreheadY = max(0, CGFloat(face.bounds.minY) * CGFloat(h) - fh * 0.14)
+              let midX = (first.x + last.x) * 0.5
+              let leftTop = CGPoint(x: last.x + (first.x - last.x) * 0.18, y: foreheadY + fh * 0.04)
+              let topMid = CGPoint(x: midX, y: foreheadY)
+              let rightTop = CGPoint(x: last.x + (first.x - last.x) * 0.82, y: foreheadY + fh * 0.04)
+              contour.append(contentsOf: [leftTop, topMid, rightTop])
+            }
+            addPolygon(ctx, contour)
+            ctx.fillPath()
+          } else {
+            let rect = CGRect(
+              x: CGFloat(face.bounds.minX) * CGFloat(w),
+              y: CGFloat(face.bounds.minY) * CGFloat(h) - fh * 0.10,
+              width: fw,
+              height: fh * 1.08
+            )
+            ctx.fillEllipse(in: rect)
+          }
+
+          // Soft downward neck extension below chin so face-to-neck retouching transitions naturally.
+          let neckRect = CGRect(
+            x: CGFloat(face.bounds.midX) * CGFloat(w) - fw * 0.28,
+            y: CGFloat(face.bounds.maxY) * CGFloat(h) - fh * 0.08,
+            width: fw * 0.56,
+            height: fh * 0.42
+          )
+          ctx.setFillColor(gray: 0.72, alpha: 1)
+          ctx.fillEllipse(in: neckRect)
+
+          // Strict exclusion: eyes (expanded for eyelashes), eyebrows, lips, nostrils.
+          ctx.setFillColor(gray: 0, alpha: 1)
+          ctx.setStrokeColor(gray: 0, alpha: 1)
+          ctx.setLineJoin(.round)
+          ctx.setLineCap(.round)
+
+          let eyeStroke = max(2.0, fw * 0.048)
+          for eye in [face.leftEye, face.rightEye] where eye.count >= 3 {
+            let pts = toCG(eye)
+            addPolygon(ctx, pts); ctx.fillPath()
+            addPolygon(ctx, pts); ctx.setLineWidth(eyeStroke); ctx.strokePath()
+          }
+
+          let browStroke = max(2.0, fw * 0.055)
+          for brow in [face.leftEyebrow, face.rightEyebrow] where brow.count >= 2 {
+            let pts = toCG(brow)
+            addPolygon(ctx, pts, close: false)
+            ctx.setLineWidth(browStroke)
+            ctx.strokePath()
+          }
+
+          if face.outerLips.count >= 3 {
+            let pts = toCG(face.outerLips)
+            addPolygon(ctx, pts); ctx.fillPath()
+            addPolygon(ctx, pts); ctx.setLineWidth(max(1.5, fw * 0.028)); ctx.strokePath()
+          }
+
+          if face.nose.count >= 3 {
+            let pts = toCG(face.nose)
+            addPolygon(ctx, pts, close: false)
+            ctx.setLineWidth(max(1.5, fw * 0.03))
+            ctx.strokePath()
+          }
+        }
+      }
+      skin = boxBlur(rawSkin, width: w, height: h, radius: skinBlur)
+    }
+
     for i in 0..<count {
       let keep = 255 - Int(protectBlur[i])
       skin[i] = UInt8((Int(skin[i]) * keep) / 255)
     }
 
-    // 2. Under-eye dark circle tear-trough feathered bands (leaves immediate under-lash 卧蚕 strip intact).
-    let rawDark = renderGray { ctx in
-      ctx.setStrokeColor(gray: 1, alpha: 1)
-      ctx.setLineCap(.round)
-      for face in faces {
-        for eye in [face.leftEye, face.rightEye] where eye.count >= 4 {
-          let pts = toCG(eye)
-          let minX = pts.map(\.x).min() ?? 0
-          let maxX = pts.map(\.x).max() ?? 0
-          let minY = pts.map(\.y).min() ?? 0
-          let maxY = pts.map(\.y).max() ?? 0
-          let ew = max(4, maxX - minX)
-          let eh = max(3, maxY - minY)
-          // Position curved arc below the lower eyelid + aegyo-sal ridge.
-          let drop = eh * 0.72 + ew * 0.14
-          let p0 = CGPoint(x: minX + ew * 0.08, y: maxY + drop * 0.62)
-          let p1 = CGPoint(x: (minX + maxX) * 0.5, y: maxY + drop)
-          let p2 = CGPoint(x: maxX - ew * 0.08, y: maxY + drop * 0.58)
+    if !faces.isEmpty {
+      // 2. Under-eye dark circle tear-trough feathered bands (leaves immediate under-lash 卧蚕 strip intact).
+      let rawDark = renderGray { ctx in
+        ctx.setStrokeColor(gray: 1, alpha: 1)
+        ctx.setLineCap(.round)
+        for face in faces {
+          for eye in [face.leftEye, face.rightEye] where eye.count >= 4 {
+            let pts = toCG(eye)
+            let minX = pts.map(\.x).min() ?? 0
+            let maxX = pts.map(\.x).max() ?? 0
+            let minY = pts.map(\.y).min() ?? 0
+            let maxY = pts.map(\.y).max() ?? 0
+            let ew = max(4, maxX - minX)
+            let eh = max(3, maxY - minY)
+            let drop = eh * 0.72 + ew * 0.14
+            let p0 = CGPoint(x: minX + ew * 0.08, y: maxY + drop * 0.62)
+            let p1 = CGPoint(x: (minX + maxX) * 0.5, y: maxY + drop)
+            let p2 = CGPoint(x: maxX - ew * 0.08, y: maxY + drop * 0.58)
+            ctx.beginPath()
+            ctx.move(to: p0)
+            ctx.addQuadCurve(to: p2, control: p1)
+            ctx.setLineWidth(max(2.0, ew * 0.24))
+            ctx.strokePath()
+          }
+        }
+      }
+      darkCircles = boxBlur(rawDark, width: w, height: h, radius: max(2, min(12, Int((avgFaceW * 0.042).rounded()))))
+      for i in 0..<count {
+        darkCircles[i] = UInt8((Int(darkCircles[i]) * (255 - Int(protectBlur[i]))) / 255)
+      }
+
+      // 3. Nasolabial smile line capsules.
+      let rawSmile = renderGray { ctx in
+        ctx.setStrokeColor(gray: 1, alpha: 1)
+        ctx.setLineCap(.round)
+        for face in faces {
+          guard !face.nose.isEmpty, face.outerLips.count >= 4 else { continue }
+          let fw = CGFloat(face.bounds.width) * CGFloat(w)
+          let nosePts = toCG(face.nose)
+          let lipPts = toCG(face.outerLips)
+          guard let noseL = nosePts.min(by: { $0.x < $1.x }),
+                let noseR = nosePts.max(by: { $0.x < $1.x }),
+                let lipL = lipPts.min(by: { $0.x < $1.x }),
+                let lipR = lipPts.max(by: { $0.x < $1.x })
+          else { continue }
+          ctx.setLineWidth(max(2.0, fw * 0.055))
           ctx.beginPath()
-          ctx.move(to: p0)
-          ctx.addQuadCurve(to: p2, control: p1)
-          ctx.setLineWidth(max(2.0, ew * 0.24))
+          ctx.move(to: CGPoint(x: noseL.x - fw * 0.025, y: noseL.y + fw * 0.01))
+          ctx.addLine(to: CGPoint(x: lipL.x - fw * 0.035, y: lipL.y + fw * 0.02))
+          ctx.strokePath()
+          ctx.beginPath()
+          ctx.move(to: CGPoint(x: noseR.x + fw * 0.025, y: noseR.y + fw * 0.01))
+          ctx.addLine(to: CGPoint(x: lipR.x + fw * 0.035, y: lipR.y + fw * 0.02))
           ctx.strokePath()
         }
       }
-    }
-    darkCircles = boxBlur(rawDark, width: w, height: h, radius: max(2, min(12, Int((avgFaceW * 0.042).rounded()))))
-    for i in 0..<count {
-      darkCircles[i] = UInt8((Int(darkCircles[i]) * (255 - Int(protectBlur[i]))) / 255)
-    }
-
-    // 3. Nasolabial smile line capsules (nose wings down to outer mouth corners).
-    let rawSmile = renderGray { ctx in
-      ctx.setStrokeColor(gray: 1, alpha: 1)
-      ctx.setLineCap(.round)
-      for face in faces {
-        guard !face.nose.isEmpty, face.outerLips.count >= 4 else { continue }
-        let fw = CGFloat(face.bounds.width) * CGFloat(w)
-        let nosePts = toCG(face.nose)
-        let lipPts = toCG(face.outerLips)
-        guard let noseL = nosePts.min(by: { $0.x < $1.x }),
-              let noseR = nosePts.max(by: { $0.x < $1.x }),
-              let lipL = lipPts.min(by: { $0.x < $1.x }),
-              let lipR = lipPts.max(by: { $0.x < $1.x })
-        else { continue }
-        let lw = max(2.0, fw * 0.055)
-        ctx.setLineWidth(lw)
-        // Left nasolabial fold (slightly outboard of nose wing toward mouth corner).
-        ctx.beginPath()
-        ctx.move(to: CGPoint(x: noseL.x - fw * 0.025, y: noseL.y + fw * 0.01))
-        ctx.addLine(to: CGPoint(x: lipL.x - fw * 0.035, y: lipL.y + fw * 0.02))
-        ctx.strokePath()
-        // Right nasolabial fold.
-        ctx.beginPath()
-        ctx.move(to: CGPoint(x: noseR.x + fw * 0.025, y: noseR.y + fw * 0.01))
-        ctx.addLine(to: CGPoint(x: lipR.x + fw * 0.035, y: lipR.y + fw * 0.02))
-        ctx.strokePath()
+      smileLines = boxBlur(rawSmile, width: w, height: h, radius: max(2, min(10, Int((avgFaceW * 0.035).rounded()))))
+      for i in 0..<count {
+        smileLines[i] = UInt8((Int(smileLines[i]) * (255 - Int(protectBlur[i]))) / 255)
       }
-    }
-    smileLines = boxBlur(rawSmile, width: w, height: h, radius: max(2, min(10, Int((avgFaceW * 0.035).rounded()))))
-    for i in 0..<count {
-      smileLines[i] = UInt8((Int(smileLines[i]) * (255 - Int(protectBlur[i]))) / 255)
-    }
 
-    // 4. Eye iris & sclera masks.
-    let rawIris = renderGray { ctx in
-      ctx.setFillColor(gray: 1, alpha: 1)
-      for face in faces {
-        let pairs: [([SIMD2<Float>], SIMD2<Float>?)] = [
-          (face.leftEye, face.leftPupil),
-          (face.rightEye, face.rightPupil)
-        ]
-        for (eye, pupil) in pairs where eye.count >= 3 {
-          let pts = toCG(eye)
-          let minX = pts.map(\.x).min() ?? 0
-          let maxX = pts.map(\.x).max() ?? 0
-          let ew = max(3, maxX - minX)
-          let center: CGPoint
-          if let pupil {
-            center = CGPoint(x: CGFloat(pupil.x) * CGFloat(w), y: CGFloat(pupil.y) * CGFloat(h))
-          } else {
-            let cx = pts.map(\.x).reduce(0, +) / CGFloat(pts.count)
-            let cy = pts.map(\.y).reduce(0, +) / CGFloat(pts.count)
-            center = CGPoint(x: cx, y: cy)
+      // 4. Eye iris & sclera masks.
+      let rawIris = renderGray { ctx in
+        ctx.setFillColor(gray: 1, alpha: 1)
+        for face in faces {
+          let pairs: [([SIMD2<Float>], SIMD2<Float>?)] = [
+            (face.leftEye, face.leftPupil),
+            (face.rightEye, face.rightPupil)
+          ]
+          for (eye, pupil) in pairs where eye.count >= 3 {
+            let pts = toCG(eye)
+            let minX = pts.map(\.x).min() ?? 0
+            let maxX = pts.map(\.x).max() ?? 0
+            let ew = max(3, maxX - minX)
+            let center: CGPoint
+            if let pupil {
+              center = CGPoint(x: CGFloat(pupil.x) * CGFloat(w), y: CGFloat(pupil.y) * CGFloat(h))
+            } else {
+              center = CGPoint(
+                x: pts.map(\.x).reduce(0, +) / CGFloat(pts.count),
+                y: pts.map(\.y).reduce(0, +) / CGFloat(pts.count)
+              )
+            }
+            ctx.saveGState()
+            addPolygon(ctx, pts)
+            ctx.clip()
+            let r = ew * 0.27
+            ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            ctx.restoreGState()
           }
-          ctx.saveGState()
-          addPolygon(ctx, pts)
-          ctx.clip()
-          let r = ew * 0.27
-          ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-          ctx.restoreGState()
         }
       }
-    }
-    iris = boxBlur(rawIris, width: w, height: h, radius: 1)
+      iris = boxBlur(rawIris, width: w, height: h, radius: 1)
 
-    let rawEyeFill = renderGray { ctx in
-      ctx.setFillColor(gray: 1, alpha: 1)
-      for face in faces {
-        for eye in [face.leftEye, face.rightEye] where eye.count >= 3 {
-          addPolygon(ctx, toCG(eye))
-          ctx.fillPath()
+      let rawEyeFill = renderGray { ctx in
+        ctx.setFillColor(gray: 1, alpha: 1)
+        for face in faces {
+          for eye in [face.leftEye, face.rightEye] where eye.count >= 3 {
+            addPolygon(ctx, toCG(eye))
+            ctx.fillPath()
+          }
         }
       }
-    }
-    let eyeFillSoft = boxBlur(rawEyeFill, width: w, height: h, radius: 1)
-    for i in 0..<count {
-      sclera[i] = UInt8(max(0, Int(eyeFillSoft[i]) - Int(iris[i])))
+      let eyeFillSoft = boxBlur(rawEyeFill, width: w, height: h, radius: 1)
+      for i in 0..<count {
+        sclera[i] = UInt8(max(0, Int(eyeFillSoft[i]) - Int(iris[i])))
+      }
+
+      // 5. Open-mouth teeth region & lip tint region.
+      let rawTeeth = renderGray { ctx in
+        ctx.setFillColor(gray: 1, alpha: 1)
+        for face in faces where face.innerLips.count >= 4 {
+          let pts = toCG(face.innerLips)
+          let minY = pts.map(\.y).min() ?? 0
+          let maxY = pts.map(\.y).max() ?? 0
+          let fh = CGFloat(face.bounds.height) * CGFloat(h)
+          if (maxY - minY) > max(2.0, fh * 0.03) {
+            addPolygon(ctx, pts)
+            ctx.fillPath()
+          }
+        }
+      }
+      teeth = boxBlur(rawTeeth, width: w, height: h, radius: 1)
+
+      if let biLips = biSeNetLips {
+        lips = resamplePlane(biLips, toWidth: w, toHeight: h)
+      } else {
+        let rawLips = renderGray { ctx in
+          for face in faces where face.outerLips.count >= 3 {
+            ctx.setFillColor(gray: 1, alpha: 1)
+            addPolygon(ctx, toCG(face.outerLips))
+            ctx.fillPath()
+            if face.innerLips.count >= 3 {
+              ctx.setFillColor(gray: 0, alpha: 1)
+              addPolygon(ctx, toCG(face.innerLips))
+              ctx.fillPath()
+            }
+          }
+        }
+        lips = boxBlur(rawLips, width: w, height: h, radius: 1)
+      }
+
+      // 6. Forehead + crow's feet wrinkle mask.
+      let rawWrinkles = renderGray { ctx in
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.setStrokeColor(gray: 1, alpha: 1)
+        ctx.setLineCap(.round)
+        for face in faces {
+          let fw = CGFloat(face.bounds.width) * CGFloat(w)
+          let fh = CGFloat(face.bounds.height) * CGFloat(h)
+          // Forehead horizontal band above eyebrows.
+          let brows = toCG(face.leftEyebrow + face.rightEyebrow)
+          let browTop = brows.map(\.y).min() ?? (CGFloat(face.bounds.minY) * CGFloat(h) + fh * 0.18)
+          let foreheadBand = CGRect(
+            x: CGFloat(face.bounds.minX) * CGFloat(w) + fw * 0.14,
+            y: max(0, browTop - fh * 0.24),
+            width: fw * 0.72,
+            height: fh * 0.20
+          )
+          ctx.fillEllipse(in: foreheadBand)
+
+          // Crow's feet outer eye corner fans.
+          if face.leftEye.count >= 3 {
+            let pts = toCG(face.leftEye)
+            if let outer = pts.min(by: { $0.x < $1.x }) {
+              let r = max(3.0, fw * 0.085)
+              ctx.fillEllipse(in: CGRect(x: outer.x - r * 1.4, y: outer.y - r * 0.75, width: r * 1.4, height: r * 1.5))
+            }
+          }
+          if face.rightEye.count >= 3 {
+            let pts = toCG(face.rightEye)
+            if let outer = pts.max(by: { $0.x < $1.x }) {
+              let r = max(3.0, fw * 0.085)
+              ctx.fillEllipse(in: CGRect(x: outer.x, y: outer.y - r * 0.75, width: r * 1.4, height: r * 1.5))
+            }
+          }
+        }
+      }
+      wrinkles = boxBlur(rawWrinkles, width: w, height: h, radius: max(2, min(10, Int((avgFaceW * 0.035).rounded()))))
+      for i in 0..<count {
+        wrinkles[i] = UInt8((Int(wrinkles[i]) * Int(skin[i])) / 255)
+      }
+
+      // 7. Cheek/jaw interior slim guard (prevents background straight lines outside the face from bending).
+      let rawSlim = renderGray { ctx in
+        ctx.setFillColor(gray: 1, alpha: 1)
+        for face in faces {
+          let fw = CGFloat(face.bounds.width) * CGFloat(w)
+          let fh = CGFloat(face.bounds.height) * CGFloat(h)
+          if face.faceContour.count >= 5 {
+            addPolygon(ctx, toCG(face.faceContour))
+            ctx.fillPath()
+          } else {
+            ctx.fillEllipse(in: CGRect(
+              x: CGFloat(face.bounds.minX) * CGFloat(w),
+              y: CGFloat(face.bounds.minY) * CGFloat(h),
+              width: fw, height: fh
+            ))
+          }
+        }
+      }
+      slimGuard = boxBlur(rawSlim, width: w, height: h, radius: max(3, min(14, Int((avgFaceW * 0.05).rounded()))))
     }
 
-    // 5. Open-mouth teeth region.
-    let rawTeeth = renderGray { ctx in
-      ctx.setFillColor(gray: 1, alpha: 1)
-      for face in faces where face.innerLips.count >= 4 {
-        let pts = toCG(face.innerLips)
-        let minY = pts.map(\.y).min() ?? 0
-        let maxY = pts.map(\.y).max() ?? 0
-        let fh = CGFloat(face.bounds.height) * CGFloat(h)
-        // Only activate when mouth is noticeably open.
-        if (maxY - minY) > max(2.0, fh * 0.03) {
-          addPolygon(ctx, pts)
-          ctx.fillPath()
-        }
-      }
+    // 8. Person segmentation mask (for Pass 4 body slimming background anti-warp protection).
+    if let pm = personMask {
+      person = resamplePlane(pm, toWidth: w, toHeight: h)
     }
-    teeth = boxBlur(rawTeeth, width: w, height: h, radius: 1)
-
-    // 6. Cheek/jaw interior slim guard (prevents background straight lines outside the face from bending).
-    let rawSlim = renderGray { ctx in
-      ctx.setFillColor(gray: 1, alpha: 1)
-      for face in faces {
-        let fw = CGFloat(face.bounds.width) * CGFloat(w)
-        let fh = CGFloat(face.bounds.height) * CGFloat(h)
-        if face.faceContour.count >= 5 {
-          let pts = toCG(face.faceContour)
-          addPolygon(ctx, pts)
-          ctx.fillPath()
-        } else {
-          ctx.fillEllipse(in: CGRect(
-            x: CGFloat(face.bounds.minX) * CGFloat(w),
-            y: CGFloat(face.bounds.minY) * CGFloat(h),
-            width: fw, height: fh
-          ))
-        }
-      }
-    }
-    slimGuard = boxBlur(rawSlim, width: w, height: h, radius: max(3, min(14, Int((avgFaceW * 0.05).rounded()))))
 
     var maskA = [UInt8](repeating: 0, count: count * 4)
     var maskB = [UInt8](repeating: 0, count: count * 4)
+    var maskC = [UInt8](repeating: 0, count: count * 4)
     for i in 0..<count {
       let o = i * 4
       maskA[o] = skin[i]
@@ -703,9 +1414,41 @@ enum PortraitRetouch {
       maskB[o] = teeth[i]
       maskB[o + 1] = sclera[i]
       maskB[o + 2] = slimGuard[i]
-      maskB[o + 3] = 0
+      maskB[o + 3] = lips[i]
+
+      maskC[o] = wrinkles[i]
+      maskC[o + 1] = person[i]
+      maskC[o + 2] = 0
+      maskC[o + 3] = 0
     }
-    return (maskA, maskB)
+    return (maskA, maskB, maskC)
+  }
+
+  private static func resamplePlane(_ src: PortraitMaskPlane, toWidth w: Int, toHeight h: Int) -> [UInt8] {
+    if src.width == w && src.height == h { return src.bytes }
+    var dst = [UInt8](repeating: 0, count: w * h)
+    let sxScale = Float(src.width - 1) / Float(max(1, w - 1))
+    let syScale = Float(src.height - 1) / Float(max(1, h - 1))
+    for y in 0..<h {
+      let fy = Float(y) * syScale
+      let y0 = Int(fy)
+      let y1 = min(src.height - 1, y0 + 1)
+      let wy = fy - Float(y0)
+      for x in 0..<w {
+        let fx = Float(x) * sxScale
+        let x0 = Int(fx)
+        let x1 = min(src.width - 1, x0 + 1)
+        let wx = fx - Float(x0)
+        let c00 = Float(src.bytes[y0 * src.width + x0])
+        let c10 = Float(src.bytes[y0 * src.width + x1])
+        let c01 = Float(src.bytes[y1 * src.width + x0])
+        let c11 = Float(src.bytes[y1 * src.width + x1])
+        let top = c00 + (c10 - c00) * wx
+        let bot = c01 + (c11 - c01) * wx
+        dst[y * w + x] = UInt8(min(255, max(0, Int((top + (bot - top) * wy).rounded()))))
+      }
+    }
+    return dst
   }
 
   /// Fast 2-pass separable box blur on a single-channel UInt8 plane.
@@ -715,7 +1458,6 @@ enum PortraitRetouch {
     var dst = [UInt8](repeating: 0, count: w * h)
     let win = 2 * r + 1
 
-    // Horizontal pass
     for y in 0..<h {
       let row = y * w
       var sum = Int(src[row]) * (r + 1)
@@ -728,7 +1470,6 @@ enum PortraitRetouch {
       }
     }
 
-    // Vertical pass
     for x in 0..<w {
       var sum = Int(temp[x]) * (r + 1)
       for y in 1...r { sum += Int(temp[min(h - 1, y) * w + x]) }
@@ -742,46 +1483,391 @@ enum PortraitRetouch {
     return dst
   }
 
-  /// Builds subtle inward jawline slim control vectors per detected face (capped at faceSlim <= 0.35).
-  private static func buildSlimPoints(
+  // MARK: - Pass 3 Control Points: Multi-Point Face Contour Reshape + Eye Enlarge
+
+  private static func buildFaceWarpPoints(
     faces: [PortraitFaceGeometry],
     config: PortraitConfig,
     width: Int,
     height: Int
-  ) -> [SlimPointGPU] {
-    let strength = min(0.35, max(0, config.faceSlim))
-    guard strength > 0.001 else { return [] }
-    let aspect = Float(width) / max(1, Float(height))
-    var out: [SlimPointGPU] = []
+  ) -> [WarpPointGPU] {
+    let slimS = min(1, max(0, config.faceSlim))
+    let vFaceS = min(1, max(0, config.vFace))
+    let cheekS = min(1, max(0, config.cheekboneSlim))
+    let eyeS = min(1, max(0, config.eyeEnlarge))
+    guard slimS > 0.001 || vFaceS > 0.001 || cheekS > 0.001 || eyeS > 0.001 else { return [] }
 
-    for face in faces.prefix(8) {
+    let aspect = Float(width) / max(1, Float(height))
+    var out: [WarpPointGPU] = []
+
+    for face in faces.prefix(6) {
       let fw = Float(face.bounds.width)
       let fh = Float(face.bounds.height)
       let cx = Float(face.bounds.midX)
       let cy = Float(face.bounds.midY)
-      let maxPush = fw * 0.055 * (strength / 0.35)
-      let rad = max(fw * aspect, fh) * 0.34
+      let contour = face.faceContour
 
-      // Pick lower-left & lower-right jawline anchors from faceContour when available.
-      let leftAnchor: SIMD2<Float>
-      let rightAnchor: SIMD2<Float>
-      if face.faceContour.count >= 9 {
-        let n = face.faceContour.count
-        leftAnchor = face.faceContour[max(0, min(n - 1, Int(Double(n) * 0.22)))]
-        rightAnchor = face.faceContour[max(0, min(n - 1, Int(Double(n) * 0.78)))]
-      } else {
-        leftAnchor = SIMD2<Float>(cx - fw * 0.42, cy + fh * 0.18)
-        rightAnchor = SIMD2<Float>(cx + fw * 0.42, cy + fh * 0.18)
+      func contourPt(_ frac: Double, fallback: SIMD2<Float>) -> SIMD2<Float> {
+        guard contour.count >= 7 else { return fallback }
+        let idx = max(0, min(contour.count - 1, Int((Double(contour.count - 1) * frac).rounded())))
+        return contour[idx]
       }
 
-      let centerLower = SIMD2<Float>(cx, cy + fh * 0.14)
-      let dirL = simd_length(centerLower - leftAnchor) > 1e-4 ? simd_normalize(centerLower - leftAnchor) : SIMD2<Float>(1, 0)
-      let dirR = simd_length(centerLower - rightAnchor) > 1e-4 ? simd_normalize(centerLower - rightAnchor) : SIMD2<Float>(-1, 0)
+      func appendPair(left: SIMD2<Float>, right: SIMD2<Float>, target: SIMD2<Float>, push: Float, rad: Float) {
+        guard push > 1e-5 else { return }
+        let vL = target - left
+        let vR = target - right
+        let dirL = simd_length(vL) > 1e-4 ? simd_normalize(vL) : SIMD2<Float>(1, 0)
+        let dirR = simd_length(vR) > 1e-4 ? simd_normalize(vR) : SIMD2<Float>(-1, 0)
+        out.append(WarpPointGPU(anchor: left, delta: dirL * push, radius: rad, aspect: aspect, kind: 0))
+        out.append(WarpPointGPU(anchor: right, delta: dirR * push, radius: rad, aspect: aspect, kind: 0))
+      }
 
-      out.append(SlimPointGPU(anchor: leftAnchor, delta: dirL * maxPush, radius: rad, aspect: aspect))
-      out.append(SlimPointGPU(anchor: rightAnchor, delta: dirR * maxPush, radius: rad, aspect: aspect))
+      // 1. Cheekbone contour (upper outer face)
+      if cheekS > 0.001 {
+        let pL = contourPt(0.10, fallback: SIMD2<Float>(cx - fw * 0.48, cy - fh * 0.04))
+        let pR = contourPt(0.90, fallback: SIMD2<Float>(cx + fw * 0.48, cy - fh * 0.04))
+        appendPair(
+          left: pL, right: pR,
+          target: SIMD2<Float>(cx, cy - fh * 0.02),
+          push: fw * 0.042 * cheekS,
+          rad: max(fw * aspect, fh) * 0.28
+        )
+      }
+
+      // 2. Smooth multi-point face slimming (mid cheek + mid-lower jawline)
+      if slimS > 0.001 {
+        let pL1 = contourPt(0.19, fallback: SIMD2<Float>(cx - fw * 0.44, cy + fh * 0.12))
+        let pR1 = contourPt(0.81, fallback: SIMD2<Float>(cx + fw * 0.44, cy + fh * 0.12))
+        appendPair(
+          left: pL1, right: pR1,
+          target: SIMD2<Float>(cx, cy + fh * 0.10),
+          push: fw * 0.052 * slimS,
+          rad: max(fw * aspect, fh) * 0.30
+        )
+
+        let pL2 = contourPt(0.29, fallback: SIMD2<Float>(cx - fw * 0.36, cy + fh * 0.26))
+        let pR2 = contourPt(0.71, fallback: SIMD2<Float>(cx + fw * 0.36, cy + fh * 0.26))
+        appendPair(
+          left: pL2, right: pR2,
+          target: SIMD2<Float>(cx, cy + fh * 0.22),
+          push: fw * 0.046 * slimS,
+          rad: max(fw * aspect, fh) * 0.28
+        )
+      }
+
+      // 3. Lower jaw angle / V-face taper toward chin
+      if vFaceS > 0.001 {
+        let pL = contourPt(0.36, fallback: SIMD2<Float>(cx - fw * 0.26, cy + fh * 0.36))
+        let pR = contourPt(0.64, fallback: SIMD2<Float>(cx + fw * 0.26, cy + fh * 0.36))
+        appendPair(
+          left: pL, right: pR,
+          target: SIMD2<Float>(cx, cy + fh * 0.34),
+          push: fw * 0.048 * vFaceS,
+          rad: max(fw * aspect, fh) * 0.26
+        )
+      }
+
+      // 4. Natural eye enlargement (capped <= 12% to prevent uncanny distortion)
+      if eyeS > 0.001 {
+        let strength = min(0.12, eyeS * 0.12)
+        let pairs: [([SIMD2<Float>], SIMD2<Float>?)] = [
+          (face.leftEye, face.leftPupil),
+          (face.rightEye, face.rightPupil)
+        ]
+        for (eye, pupil) in pairs where eye.count >= 3 {
+          let minX = eye.map(\.x).min() ?? cx
+          let maxX = eye.map(\.x).max() ?? cx
+          let ew = max(fw * 0.14, maxX - minX)
+          let center: SIMD2<Float>
+          if let pupil {
+            center = pupil
+          } else {
+            let sx = eye.map(\.x).reduce(0, +) / Float(eye.count)
+            let sy = eye.map(\.y).reduce(0, +) / Float(eye.count)
+            center = SIMD2<Float>(sx, sy)
+          }
+          let rad = ew * aspect * 1.15
+          out.append(WarpPointGPU(
+            anchor: center,
+            delta: SIMD2<Float>(strength, 0),
+            radius: rad,
+            aspect: aspect,
+            kind: 1
+          ))
+        }
+      }
     }
     return out
+  }
+
+  // MARK: - Pass 4 Control Fields: Skeleton-Driven Body Slimming, Head Shrink & Leg Lengthen
+
+  private static func buildBodyBones(
+    bodies: [PortraitBodyGeometry],
+    faces: [PortraitFaceGeometry],
+    config: PortraitConfig,
+    width: Int,
+    height: Int
+  ) -> [BodyBoneGPU] {
+    let bodyS = min(1, max(0, config.bodySlim))
+    let effWaist = min(1, max(0, config.waistSlim + bodyS * 0.85))
+    let effLimb = min(1, max(0, config.limbSlim + bodyS * 0.70))
+    let effHead = min(1, max(0, config.headShrink))
+    guard effWaist > 0.001 || effLimb > 0.001 || effHead > 0.001 else { return [] }
+
+    let aspect = Float(width) / max(1, Float(height))
+    var out: [BodyBoneGPU] = []
+
+    for body in bodies.prefix(4) {
+      let shoulderMid: SIMD2<Float>? = {
+        if let l = body.leftShoulder, let r = body.rightShoulder { return (l + r) * 0.5 }
+        return body.neck ?? body.leftShoulder ?? body.rightShoulder
+      }()
+      let hipMid: SIMD2<Float>? = {
+        if let l = body.leftHip, let r = body.rightHip { return (l + r) * 0.5 }
+        return body.root ?? body.leftHip ?? body.rightHip
+      }()
+
+      let shoulderSpan: Float = {
+        if let l = body.leftShoulder, let r = body.rightShoulder {
+          let d = l - r
+          return max(0.06, simd_length(SIMD2<Float>(d.x * aspect, d.y)))
+        }
+        if let s = shoulderMid, let h = hipMid {
+          let d = h - s
+          return max(0.06, simd_length(SIMD2<Float>(d.x * aspect, d.y)) * 0.65)
+        }
+        return 0.14
+      }()
+
+      // 1. Waist Slimming: 40% - 75% segment along shoulderMid -> hipMid
+      if effWaist > 0.001, let sMid = shoulderMid, let hMid = hipMid {
+        let p0 = sMid + (hMid - sMid) * 0.40
+        let p1 = sMid + (hMid - sMid) * 0.78
+        out.append(BodyBoneGPU(
+          p0: p0,
+          p1: p1,
+          radius: shoulderSpan * 0.72,
+          strength: effWaist * 0.16,
+          aspect: aspect,
+          kind: 0
+        ))
+      }
+
+      // 2. Limb Slimming: upper arms, forearms, thighs, calves
+      if effLimb > 0.001 {
+        let armRadius = shoulderSpan * 0.30
+        let thighRadius = shoulderSpan * 0.38
+        let calfRadius = shoulderSpan * 0.30
+        let armStr = effLimb * 0.13
+        let legStr = effLimb * 0.14
+
+        if let a = body.leftShoulder, let b = body.leftElbow {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: armRadius, strength: armStr, aspect: aspect, kind: 0))
+        }
+        if let a = body.rightShoulder, let b = body.rightElbow {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: armRadius, strength: armStr, aspect: aspect, kind: 0))
+        }
+        if let a = body.leftElbow, let b = body.leftWrist {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: armRadius * 0.82, strength: armStr * 0.85, aspect: aspect, kind: 0))
+        }
+        if let a = body.rightElbow, let b = body.rightWrist {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: armRadius * 0.82, strength: armStr * 0.85, aspect: aspect, kind: 0))
+        }
+        if let a = body.leftHip, let b = body.leftKnee {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: thighRadius, strength: legStr, aspect: aspect, kind: 0))
+        }
+        if let a = body.rightHip, let b = body.rightKnee {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: thighRadius, strength: legStr, aspect: aspect, kind: 0))
+        }
+        if let a = body.leftKnee, let b = body.leftAnkle {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: calfRadius, strength: legStr * 0.90, aspect: aspect, kind: 0))
+        }
+        if let a = body.rightKnee, let b = body.rightAnkle {
+          out.append(BodyBoneGPU(p0: a, p1: b, radius: calfRadius, strength: legStr * 0.90, aspect: aspect, kind: 0))
+        }
+      }
+
+      // 3. Natural Head Shrink anchored at neck (capped <= 8%)
+      if effHead > 0.001, let neck = body.neck {
+        let headCenter: SIMD2<Float>
+        let headRadius: Float
+        if let matchingFace = faces.min(by: {
+          simd_distance(SIMD2<Float>(Float($0.bounds.midX), Float($0.bounds.midY)), neck) <
+          simd_distance(SIMD2<Float>(Float($1.bounds.midX), Float($1.bounds.midY)), neck)
+        }) {
+          headCenter = SIMD2<Float>(Float(matchingFace.bounds.midX), Float(matchingFace.bounds.midY))
+          headRadius = max(Float(matchingFace.bounds.width) * aspect, Float(matchingFace.bounds.height)) * 0.95
+        } else if let nose = body.nose {
+          headCenter = nose
+          headRadius = shoulderSpan * 0.65
+        } else {
+          headCenter = SIMD2<Float>(neck.x, max(0, neck.y - shoulderSpan * 0.42))
+          headRadius = shoulderSpan * 0.62
+        }
+        out.append(BodyBoneGPU(
+          p0: headCenter,
+          p1: neck,
+          radius: headRadius,
+          strength: min(0.08, effHead * 0.08),
+          aspect: aspect,
+          kind: 1
+        ))
+      }
+    }
+    return out
+  }
+
+  private static func buildLegBands(
+    bodies: [PortraitBodyGeometry],
+    config: PortraitConfig
+  ) -> [LegBandGPU] {
+    let legS = min(1, max(0, config.legLengthen))
+    guard legS > 0.001 else { return [] }
+
+    // Find primary subject with hip + knee/ankle joints.
+    for body in bodies {
+      let hipY: Float? = {
+        if let l = body.leftHip, let r = body.rightHip { return (l.y + r.y) * 0.5 }
+        return body.root?.y ?? body.leftHip?.y ?? body.rightHip?.y
+      }()
+      let ankleY: Float? = {
+        if let l = body.leftAnkle, let r = body.rightAnkle { return max(l.y, r.y) }
+        if let a = body.leftAnkle ?? body.rightAnkle { return a.y }
+        // If ankles are cropped off, extend to bottom edge when knees are visible.
+        if body.leftKnee != nil || body.rightKnee != nil { return 0.98 }
+        return nil
+      }()
+      if let hY = hipY, let aY = ankleY, aY - hY > 0.08 {
+        return [LegBandGPU(hipY: min(0.92, max(0.05, hY)), ankleY: min(0.99, aY), strength: legS)]
+      }
+    }
+    return []
+  }
+
+  // MARK: - GPU Helpers
+
+  private static func makeUniforms(
+    tileWidth: Int,
+    tileHeight: Int,
+    fullWidth: Int,
+    fullHeight: Int,
+    tileTop: Int,
+    srcTop: Int,
+    srcHeight: Int,
+    config: PortraitConfig,
+    filterRadiusPx: Float,
+    refSkinChroma: SIMD4<Float>,
+    blemishSpotCount: Int,
+    faceWarpCount: Int,
+    bodyBoneCount: Int,
+    legBandCount: Int
+  ) -> UniformsGPU {
+    UniformsGPU(
+      tileWidth: UInt32(tileWidth),
+      tileHeight: UInt32(tileHeight),
+      fullWidth: UInt32(fullWidth),
+      fullHeight: UInt32(fullHeight),
+      tileTop: Int32(tileTop),
+      srcTop: Int32(srcTop),
+      srcHeight: UInt32(srcHeight),
+      smoothMode: config.smoothMode == .neutralGray ? 0 : 1,
+      blemishSpotCount: UInt32(blemishSpotCount),
+      faceWarpCount: UInt32(faceWarpCount),
+      bodyBoneCount: UInt32(bodyBoneCount),
+      legBandCount: UInt32(legBandCount),
+      acne: min(1, max(0, config.acne)),
+      freckles: min(1, max(0, config.freckles)),
+      deShine: min(1, max(0, config.deShine)),
+      wrinkles: min(1, max(0, config.wrinkles)),
+      darkCircles: min(1, max(0, config.darkCircles)),
+      smileLines: min(1, max(0, config.smileLines)),
+      smooth: min(1, max(0, config.smooth)),
+      texture: min(1, max(0, config.texture)),
+      skinTone: min(1, max(-1, config.skinTone)),
+      skinEven: min(1, max(0, config.skinEven)),
+      skinRosy: min(1, max(0, config.skinRosy)),
+      eyeBrighten: min(1, max(0, config.eyeBrighten)),
+      teethWhiten: min(1, max(0, config.teethWhiten)),
+      lipTint: min(1, max(0, config.lipTint)),
+      filterRadiusPx: filterRadiusPx,
+      sigmaColor: 0.13,
+      refSkinChroma: refSkinChroma
+    )
+  }
+
+  private static func makeBuffer<T>(device: MTLDevice, array: [T]) -> MTLBuffer? {
+    guard !array.isEmpty else { return nil }
+    return array.withUnsafeBytes { raw in
+      device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+    }
+  }
+
+  private static func dispatch2D(
+    _ enc: MTLComputeCommandEncoder,
+    pipeline: MTLComputePipelineState,
+    width: Int,
+    height: Int
+  ) {
+    let tw = pipeline.threadExecutionWidth
+    let th = max(1, pipeline.maxTotalThreadsPerThreadgroup / tw)
+    enc.dispatchThreads(
+      MTLSize(width: width, height: height, depth: 1),
+      threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1)
+    )
+  }
+
+  private static func uploadSlice(frame: LinearFrame, srcTop: Int, srcH: Int, scratch: inout [Float]) {
+    for y in 0..<srcH {
+      let srcRow = (srcTop + y) * frame.w * 3
+      let dstRow = y * frame.w * 4
+      for x in 0..<frame.w {
+        scratch[dstRow + x * 4] = frame.data[srcRow + x * 3]
+        scratch[dstRow + x * 4 + 1] = frame.data[srcRow + x * 3 + 1]
+        scratch[dstRow + x * 4 + 2] = frame.data[srcRow + x * 3 + 2]
+        scratch[dstRow + x * 4 + 3] = 1
+      }
+    }
+  }
+
+  private static func replaceRGBA32F(_ tex: MTLTexture, width: Int, height: Int, bytes: [Float]) {
+    bytes.withUnsafeBytes { raw in
+      tex.replace(
+        region: MTLRegionMake2D(0, 0, width, height),
+        mipmapLevel: 0,
+        withBytes: raw.baseAddress!,
+        bytesPerRow: width * 16
+      )
+    }
+  }
+
+  private static func downloadSlice(
+    tex: MTLTexture,
+    yOffset: Int,
+    width: Int,
+    curH: Int,
+    tileTop: Int,
+    scratch: inout [Float],
+    into dst: LinearFrame
+  ) {
+    scratch.withUnsafeMutableBytes { raw in
+      tex.getBytes(
+        raw.baseAddress!,
+        bytesPerRow: width * 16,
+        from: MTLRegionMake2D(0, yOffset, width, curH),
+        mipmapLevel: 0
+      )
+    }
+    for y in 0..<curH {
+      let srcRow = y * width * 4
+      let dstRow = (tileTop + y) * width * 3
+      for x in 0..<width {
+        dst.data[dstRow + x * 3] = scratch[srcRow + x * 4]
+        dst.data[dstRow + x * 3 + 1] = scratch[srcRow + x * 4 + 1]
+        dst.data[dstRow + x * 3 + 2] = scratch[srcRow + x * 4 + 2]
+      }
+    }
   }
 
   private static func makeRGBA8Texture(device: MTLDevice, width: Int, height: Int, bytes: [UInt8]) -> MTLTexture? {

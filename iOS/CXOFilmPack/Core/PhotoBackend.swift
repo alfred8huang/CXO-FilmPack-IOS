@@ -290,19 +290,26 @@ enum PhotoBackend {
       warp = nil
     }
 
-    // Stage 4: Portrait High/Low-Frequency Retouch & Facial Refinement (AFTER film dev/geometry, BEFORE grain).
+    // Stage 4: Portrait Retouch & Skeleton Body Slimming (AFTER film dev/geometry, BEFORE grain).
     if portraitActive {
       let geoKey = PortraitGeometryKey(width: f.w, height: f.h, perspective: o.perspective)
-      let analysis: PortraitFaceAnalysis
+      var analysis: PortraitFaceAnalysis
       if let cached = o.cachedPortraitAnalysis, cached.geometryKey == geoKey {
-        analysis = cached
+        analysis = PortraitRetouch.upgradePersonMaskIfNeeded(
+          cached, frame: f, config: o.portrait, interactive: o.interactiveQuality
+        )
+        if analysis.personMask?.isAccurate != cached.personMask?.isAccurate {
+          o.onPortraitAnalyzed?(analysis)
+        }
       } else {
         try report("portrait_detect", 0)
-        analysis = PortraitRetouch.detectFaces(in: f, geometryKey: geoKey)
+        analysis = PortraitRetouch.detectFaces(
+          in: f, geometryKey: geoKey, interactive: o.interactiveQuality
+        )
         o.onPortraitAnalyzed?(analysis)
         try report("portrait_detect", 1)
       }
-      if !analysis.faces.isEmpty {
+      if !analysis.faces.isEmpty || (!analysis.bodies.isEmpty && o.portrait.hasBodyWork) || !o.portrait.blemishSpots.isEmpty {
         f = try PortraitRetouch.apply(
           f,
           config: o.portrait,

@@ -97,6 +97,7 @@ struct PadLayout: View {
         .onChange(of: tab) { _, newTab in
             if newTab != .photos && !model.isPhotoGridMode && model.sheet != .export { model.clearSelection() }
             model.isBokehFocusTapActive = (newTab == .customize && model.look.bokeh.enabled)
+            if newTab != .customize { model.isBlemishSpotTapActive = false }
         }
         .onChange(of: model.look.bokeh.enabled) { _, enabled in
             model.isBokehFocusTapActive = (tab == .customize && enabled)
@@ -106,6 +107,7 @@ struct PadLayout: View {
         }
         .onDisappear {
             model.isBokehFocusTapActive = false
+            model.isBlemishSpotTapActive = false
         }
         .animation(.smooth(duration: 0.25), value: showPanel)
         .animation(.smooth(duration: 0.25), value: showStrip)

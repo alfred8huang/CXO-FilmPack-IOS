@@ -106,7 +106,12 @@ struct ModelSpec: Decodable, Equatable, Sendable {
     return id.lowercased().contains("depth")
   }
 
-  var isDenoiseModel: Bool { !isDepthModel }
+  var isFaceParsingModel: Bool {
+    if let kind { return kind.lowercased() == "face_parsing" || kind.lowercased() == "portrait" }
+    return id.lowercased().contains("face_parsing")
+  }
+
+  var isDenoiseModel: Bool { !isDepthModel && !isFaceParsingModel }
 
   /// User-accessible `Documents/Models/` directory exposed in Files app.
   static var externalModelsDirectory: URL {

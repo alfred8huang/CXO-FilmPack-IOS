@@ -903,11 +903,35 @@ struct PhotoCanvas: View {
             token: model.photoToken,
             onHold: { model.showOriginal = $0 },
             onSwipe: model.photos.count > 1 ? { model.selectAdjacentPhoto(delta: $0) } : nil,
-            onSingleTapNormalized: model.isBokehFocusTapActive ? { pt in
+            onSingleTapNormalized: model.isBlemishSpotTapActive ? { pt in
+                model.addBlemishSpot(normalizedPoint: pt)
+            } : (model.isBokehFocusTapActive ? { pt in
                 model.setBokehFocus(normalizedPoint: pt)
-            } : nil
+            } : nil)
         )
         .ignoresSafeArea()
+        .overlay {
+            if let tapPt = model.blemishTapIndicatorPoint, let imgSize = shownImage?.size {
+                GeometryReader { geo in
+                    let fitted = ZoomScrollView.aspectFitRect(imageSize: imgSize, in: CGRect(origin: .zero, size: geo.size))
+                    if fitted.width > 0 && fitted.height > 0 {
+                        let px = fitted.minX + tapPt.x * fitted.width
+                        let py = fitted.minY + tapPt.y * fitted.height
+                        let d = max(24, CGFloat(model.blemishSpotSize.normalizedRadius) * fitted.width * 2.0)
+                        Circle()
+                            .stroke(Color.accentColor, lineWidth: 2)
+                            .fill(Color.accentColor.opacity(0.18))
+                            .frame(width: d, height: d)
+                            .position(x: px, y: py)
+                            .allowsHitTesting(false)
+                            .transition(.scale(scale: 1.35).combined(with: .opacity))
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .animation(.easeOut(duration: 0.2), value: model.blemishTapIndicatorPoint)
+            }
+        }
         .overlay {
             if let focus = model.focusIndicatorPoint, let imgSize = shownImage?.size {
                 GeometryReader { geo in

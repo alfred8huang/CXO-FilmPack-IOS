@@ -142,6 +142,7 @@ struct PhoneWorkbench: View {
     @Environment(EditorModel.self) private var model
     @Binding var activeModule: PhoneModule?
     @State private var activeAdjustTab: AdjustSubTab? = .light
+    @State private var portraitTab: PortraitSectionTab = .blemish
     @State private var filmGroupMode: FilmGroupMode = .brand
     @State private var filmFilter = "全部"
     @State private var confirmResetAll = false
@@ -160,12 +161,17 @@ struct PhoneWorkbench: View {
         .animation(.smooth(duration: 0.2), value: activeAdjustTab)
         .onChange(of: activeModule) { _, newValue in
             model.isBokehFocusTapActive = (newValue == .bokeh)
+            if newValue != .portrait { model.isBlemishSpotTapActive = false }
+        }
+        .onChange(of: portraitTab) { _, newTab in
+            if newTab != .blemish { model.isBlemishSpotTapActive = false }
         }
         .onAppear {
             model.isBokehFocusTapActive = (activeModule == .bokeh)
         }
         .onDisappear {
             model.isBokehFocusTapActive = false
+            model.isBlemishSpotTapActive = false
         }
         .fileImporter(
             isPresented: $showModelImporter,
@@ -323,7 +329,31 @@ struct PhoneWorkbench: View {
         }
     }
 
-    // MARK: Portrait Inline Panel
+    // MARK: Portrait Inline Panel (4-Section PixelCake-Grade Workbench)
+
+    private var portraitCurrentGroupHasChanges: Bool {
+        switch portraitTab {
+        case .blemish: model.look.portrait.hasBlemishChanges
+        case .skin: model.look.portrait.hasSkinChanges
+        case .face: model.look.portrait.hasFaceChanges
+        case .body: model.look.portrait.hasBodyChanges
+        }
+    }
+
+    private func resetCurrentPortraitGroup() {
+        switch portraitTab {
+        case .blemish:
+            model.look.portrait.resetBlemish()
+            model.isBlemishSpotTapActive = false
+        case .skin:
+            model.look.portrait.resetSkin()
+        case .face:
+            model.look.portrait.resetFace()
+        case .body:
+            model.look.portrait.resetBody()
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
 
     private var portraitInlinePanel: some View {
         @Bindable var m = model
@@ -333,6 +363,7 @@ struct PhoneWorkbench: View {
         return VStack(spacing: 8) {
             collapseHandle
 
+            // Header: Master toggle + Long-press compare + Reset current group
             HStack(spacing: 8) {
                 Toggle(isOn: $m.look.portrait.enabled) {
                     Text("人像精修").font(.subheadline.weight(.semibold))
@@ -349,8 +380,8 @@ struct PhoneWorkbench: View {
                         .font(.caption2.weight(.medium))
                 }
                 .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44)
                 .background(
                     model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
                     in: Capsule()
@@ -360,17 +391,63 @@ struct PhoneWorkbench: View {
                     model.showOriginal = $0
                 })
 
-                resetGroupCapsule(disabled: !model.look.hasPortraitChanges) {
-                    model.look.resetPortrait()
+                Button {
+                    resetCurrentPortraitGroup()
+                } label: {
+                    Text("重置本组")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(portraitCurrentGroupHasChanges ? Color.primary : Color.secondary)
+                .glass(in: Capsule(), interactive: true)
+                .disabled(!portraitCurrentGroupHasChanges)
+            }
+
+            // 4-Section 44pt Liquid Glass Segmented Pills: 祛瑕 / 磨皮肤色 / 面部 / 瘦身
+            GlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(PortraitSectionTab.allCases) { tab in
+                        let selected = (portraitTab == tab)
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) { portraitTab = tab }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Text(tab.title)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.black : Color.primary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                    }
                 }
             }
 
-            if model.look.portrait.enabled && model.currentPortraitFaceCount == 0 {
+            // Contextual detection notices
+            if model.look.portrait.enabled && portraitTab != .body && model.currentPortraitFaceCount == 0 {
                 HStack(spacing: 6) {
                     Image(systemName: "person.slash")
                         .font(.caption2)
                         .foregroundStyle(.orange)
-                    Text("未检测到人脸，人像修容已旁路")
+                    Text("未检测到人脸，面部修容已安全旁路")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if model.look.portrait.enabled && portraitTab == .body && model.currentPortraitBodyCount == 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "figure.stand")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("未检测到身体骨骼，身材瘦身已安全旁路")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -382,66 +459,259 @@ struct PhoneWorkbench: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 6) {
-                    CompactParamSlider(
-                        title: "高低频磨皮",
-                        value: model.floatBinding(\.portrait.smooth),
-                        range: 0...1, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "肤质毛孔保留",
-                        value: model.floatBinding(\.portrait.texture),
-                        range: 0...1, step: 0.01, defaultValue: 0.65,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "肤色提亮",
-                        value: model.floatBinding(\.portrait.skinTone),
-                        range: -1...1, step: 0.02, defaultValue: 0,
-                        format: { String(format: "%+d", Int(($0 * 100).rounded())) },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "淡化黑眼圈",
-                        value: model.floatBinding(\.portrait.darkCircles),
-                        range: 0...1, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "淡化法令纹",
-                        value: model.floatBinding(\.portrait.smileLines),
-                        range: 0...1, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "亮眼 / 眼神光",
-                        value: model.floatBinding(\.portrait.eyeBrighten),
-                        range: 0...1, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "自然洁牙",
-                        value: model.floatBinding(\.portrait.teethWhiten),
-                        range: 0...1, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
-                    CompactParamSlider(
-                        title: "轻度瘦脸",
-                        value: model.floatBinding(\.portrait.faceSlim),
-                        range: 0...0.35, step: 0.01, defaultValue: 0,
-                        format: { "\(Int(($0 * 100).rounded()))%" },
-                        onModify: enablePortrait
-                    )
+                    switch portraitTab {
+                    case .blemish:
+                        CompactParamSlider(
+                            title: "自动祛痘",
+                            value: model.floatBinding(\.portrait.acne),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自动祛斑",
+                            value: model.floatBinding(\.portrait.freckles),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "祛油光",
+                            value: model.floatBinding(\.portrait.deShine),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "黑眼圈 / 泪沟",
+                            value: model.floatBinding(\.portrait.darkCircles),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "法令纹",
+                            value: model.floatBinding(\.portrait.smileLines),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "抬头 / 眼尾纹",
+                            value: model.floatBinding(\.portrait.wrinkles),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+
+                        // Compact 44pt Tap-to-Remove Blemish Pen bar
+                        HStack(spacing: 6) {
+                            Button {
+                                model.isBlemishSpotTapActive.toggle()
+                                if model.isBlemishSpotTapActive { enablePortrait() }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "wand.and.stars")
+                                        .font(.caption2)
+                                    Text(model.isBlemishSpotTapActive ? "点按祛痘中" : "点按祛痘笔")
+                                        .font(.caption2.weight(.semibold))
+                                    if !model.look.portrait.blemishSpots.isEmpty {
+                                        Text("(\(model.look.portrait.blemishSpots.count))")
+                                            .font(.caption2.monospacedDigit())
+                                    }
+                                }
+                                .foregroundStyle(model.isBlemishSpotTapActive ? Color.black : Color.primary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .glass(in: Capsule(), interactive: true, tint: model.isBlemishSpotTapActive ? Color.accentColor : nil)
+
+                            if model.isBlemishSpotTapActive {
+                                ForEach(BlemishSpotBrushSize.allCases) { sz in
+                                    let isSel = (model.blemishSpotSize == sz)
+                                    Button {
+                                        model.blemishSpotSize = sz
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    } label: {
+                                        Text(sz.title)
+                                            .font(.caption2.weight(isSel ? .semibold : .regular))
+                                            .foregroundStyle(isSel ? Color.black : Color.primary)
+                                            .frame(minWidth: 34, minHeight: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .glass(in: Capsule(), interactive: true, tint: isSel ? Color.accentColor : nil)
+                                }
+                            }
+
+                            Spacer(minLength: 0)
+
+                            Button {
+                                model.undoLastBlemishSpot()
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.caption)
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(model.look.portrait.blemishSpots.isEmpty ? Color.secondary : Color.primary)
+                            .glass(in: Circle(), interactive: true)
+                            .disabled(model.look.portrait.blemishSpots.isEmpty)
+                        }
+                        .padding(.top, 2)
+
+                    case .skin:
+                        // Neutral Gray vs Frequency Separation 44pt mode toggle
+                        GlassGroup(spacing: 6) {
+                            HStack(spacing: 6) {
+                                ForEach(PortraitSmoothMode.allCases) { mode in
+                                    let selected = (model.look.portrait.smoothMode == mode)
+                                    Button {
+                                        model.look.portrait.smoothMode = mode
+                                        enablePortrait()
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    } label: {
+                                        Text(mode == .neutralGray ? "中性灰磨皮" : "高低频磨皮")
+                                            .font(.caption.weight(selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? Color.black : Color.primary)
+                                            .frame(maxWidth: .infinity, minHeight: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                                }
+                            }
+                        }
+                        .padding(.bottom, 2)
+
+                        CompactParamSlider(
+                            title: "磨皮强度",
+                            value: model.floatBinding(\.portrait.smooth),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "质感保留",
+                            value: model.floatBinding(\.portrait.texture),
+                            range: 0...1, step: 0.01, defaultValue: 0.65,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "肤色透亮",
+                            value: model.floatBinding(\.portrait.skinTone),
+                            range: -1...1, step: 0.02, defaultValue: 0,
+                            format: { String(format: "%+d", Int(($0 * 100).rounded())) },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "肤色统一",
+                            value: model.floatBinding(\.portrait.skinEven),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "肤色红润",
+                            value: model.floatBinding(\.portrait.skinRosy),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+
+                    case .face:
+                        CompactParamSlider(
+                            title: "自动瘦脸",
+                            value: model.floatBinding(\.portrait.faceSlim),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "V 脸微收",
+                            value: model.floatBinding(\.portrait.vFace),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "颧骨微收",
+                            value: model.floatBinding(\.portrait.cheekboneSlim),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自然大眼",
+                            value: model.floatBinding(\.portrait.eyeEnlarge),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "亮眼 / 眼神光",
+                            value: model.floatBinding(\.portrait.eyeBrighten),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自然洁牙",
+                            value: model.floatBinding(\.portrait.teethWhiten),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自然唇色",
+                            value: model.floatBinding(\.portrait.lipTint),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+
+                    case .body:
+                        CompactParamSlider(
+                            title: "一键整体瘦身",
+                            value: model.floatBinding(\.portrait.bodySlim),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自动瘦腰",
+                            value: model.floatBinding(\.portrait.waistSlim),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "长腿 / 增高",
+                            value: model.floatBinding(\.portrait.legLengthen),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "自然小头",
+                            value: model.floatBinding(\.portrait.headShrink),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "瘦臂瘦腿",
+                            value: model.floatBinding(\.portrait.limbSlim),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                    }
                 }
                 .padding(.vertical, 2)
             }
-            .frame(maxHeight: 168)
+            .frame(maxHeight: 188)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
