@@ -1,3 +1,4 @@
+import Compression
 import CoreML
 import Foundation
 import Metal
@@ -64,40 +65,522 @@ final class LinearFrame {
   }
 }
 
-struct ModelSpec: Decodable {
-  let id: String, channels: Int, file: String
-  static func inventory(_ root: URL) throws -> [String: Bool] {
+enum ModelSource: String, Equatable, Sendable {
+  case external
+  case bundled
+  case missing
+
+  var isInstalled: Bool { self != .missing }
+
+  var displayLabel: String {
+    switch self {
+    case .external: "已外置"
+    case .bundled: "内置"
+    case .missing: "未安装"
+    }
+  }
+}
+
+struct ModelSpec: Decodable, Equatable, Sendable {
+  let id: String
+  let channels: Int
+  let file: String
+  let kind: String?
+
+  init(id: String, channels: Int, file: String, kind: String? = nil) {
+    self.id = id
+    self.channels = channels
+    self.file = file
+    self.kind = kind
+  }
+
+  var isDepthModel: Bool {
+    if let kind { return kind.lowercased() == "depth" }
+    return id.lowercased().contains("depth")
+  }
+
+  var isDenoiseModel: Bool { !isDepthModel }
+
+  /// User-accessible `Documents/Models/` directory exposed in Files app.
+  static var externalModelsDirectory: URL {
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+    return docs.appendingPathComponent("Models", isDirectory: true)
+  }
+
+  /// App bundle `Assets/` directory containing manifest and optional embedded models.
+  static var bundledModelsDirectory: URL {
+    Bundle.main.bundleURL.appendingPathComponent("Assets", isDirectory: true)
+  }
+
+  /// Ensures `Documents/Models/` exists so it is visible in Files -> On My iPhone/iPad -> CXO FilmPack -> Models.
+  @discardableResult
+  static func ensureExternalDirectoryExists() -> URL {
+    let dir = externalModelsDirectory
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  /// Candidate filenames for a manifest entry, accepting both `.mlpackage` and pre-compiled `.mlmodelc`.
+  static func candidateFilenames(for file: String) -> [String] {
+    let ns = file as NSString
+    let ext = ns.pathExtension.lowercased()
+    let stem = ext.isEmpty ? file : ns.deletingPathExtension
+    var result: [String] = []
+    func appendUnique(_ name: String) {
+      if !name.isEmpty && !result.contains(name) { result.append(name) }
+    }
+    appendUnique(file)
+    if ext == "mlpackage" {
+      appendUnique(stem + ".mlmodelc")
+    } else if ext == "mlmodelc" {
+      appendUnique(stem + ".mlpackage")
+    } else if !stem.isEmpty {
+      appendUnique(stem + ".mlpackage")
+      appendUnique(stem + ".mlmodelc")
+    }
+    return result
+  }
+
+  /// Priority lookup: `Documents/Models/<file>` > `Bundle.main/Assets/<file>` (compatible with `.mlpackage` and `.mlmodelc`).
+  static func resolve(
+    file: String,
+    externalRoot: URL = externalModelsDirectory,
+    bundledRoot: URL = bundledModelsDirectory
+  ) -> (url: URL, source: ModelSource)? {
+    let fm = FileManager.default
+    let candidates = candidateFilenames(for: file)
+    for name in candidates {
+      let extURL = externalRoot.appendingPathComponent(name)
+      if fm.fileExists(atPath: extURL.path) {
+        return (extURL, .external)
+      }
+    }
+    for name in candidates {
+      let bunURL = bundledRoot.appendingPathComponent(name)
+      if fm.fileExists(atPath: bunURL.path) {
+        return (bunURL, .bundled)
+      }
+    }
+    return nil
+  }
+
+  static func resolve(
+    id: String,
+    externalRoot: URL = externalModelsDirectory,
+    bundledRoot: URL = bundledModelsDirectory
+  ) throws -> (spec: ModelSpec, url: URL, source: ModelSource)? {
+    guard let spec = try manifest().first(where: { $0.id == id }) else { return nil }
+    guard let hit = resolve(file: spec.file, externalRoot: externalRoot, bundledRoot: bundledRoot) else {
+      return nil
+    }
+    return (spec, hit.url, hit.source)
+  }
+
+  static func inventoryStatuses(
+    externalRoot: URL = externalModelsDirectory,
+    bundledRoot: URL = bundledModelsDirectory
+  ) throws -> [String: ModelSource] {
     let list = try manifest()
     return Dictionary(
-      uniqueKeysWithValues: list.map {
-        ($0.id, FileManager.default.fileExists(atPath: root.appendingPathComponent($0.file).path))
-      })
+      uniqueKeysWithValues: list.map { spec in
+        let src = resolve(file: spec.file, externalRoot: externalRoot, bundledRoot: bundledRoot)?.source ?? .missing
+        return (spec.id, src)
+      }
+    )
   }
+
+  static func inventory(_ root: URL) throws -> [String: Bool] {
+    let statuses = try inventoryStatuses(externalRoot: externalModelsDirectory, bundledRoot: root)
+    return statuses.mapValues(\.isInstalled)
+  }
+
   static func manifest() throws -> [ModelSpec] {
     let url = Bundle.main.bundleURL.appendingPathComponent("Assets/models_manifest.json")
     return try JSONDecoder().decode([ModelSpec].self, from: Data(contentsOf: url))
   }
 }
+
+enum ModelStoreError: LocalizedError {
+  case accessDenied
+  case unsupportedFile(String)
+  case invalidArchive(String)
+  case noModelFoundInArchive
+
+  var errorDescription: String? {
+    switch self {
+    case .accessDenied:
+      return "无法读取所选文件，请重试或在「文件」App 中授权访问"
+    case .unsupportedFile(let name):
+      return "不支持的模型文件：\(name)（仅支持 .mlpackage、.mlmodelc 或包含它们的 .zip）"
+    case .invalidArchive(let detail):
+      return "压缩包解析失败：\(detail)"
+    case .noModelFoundInArchive:
+      return "压缩包内未找到有效的 .mlpackage 或 .mlmodelc 模型目录"
+    }
+  }
+}
+
+/// Manages user-imported external CoreML models in `Documents/Models/`.
+enum ModelStore {
+  static func importModel(from sourceURL: URL) throws -> [String] {
+    let scoped = sourceURL.startAccessingSecurityScopedResource()
+    defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+    let modelsDir = ModelSpec.ensureExternalDirectoryExists()
+    let ext = sourceURL.pathExtension.lowercased()
+    let fm = FileManager.default
+
+    if ext == "mlpackage" || ext == "mlmodelc" {
+      guard fm.fileExists(atPath: sourceURL.path) else { throw ModelStoreError.accessDenied }
+      let dest = modelsDir.appendingPathComponent(sourceURL.lastPathComponent)
+      try replaceItem(from: sourceURL, to: dest)
+      return [sourceURL.lastPathComponent]
+    }
+
+    if ext == "zip" {
+      return try importZipArchive(sourceURL, into: modelsDir)
+    }
+
+    // If user picked a folder containing one or more .mlpackage/.mlmodelc subdirectories.
+    var isDir: ObjCBool = false
+    if fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), isDir.boolValue {
+      let found = findModelBundles(in: sourceURL)
+      if !found.isEmpty {
+        var imported: [String] = []
+        for bundle in found {
+          let dest = modelsDir.appendingPathComponent(bundle.lastPathComponent)
+          try replaceItem(from: bundle, to: dest)
+          imported.append(bundle.lastPathComponent)
+        }
+        return imported
+      }
+    }
+
+    throw ModelStoreError.unsupportedFile(sourceURL.lastPathComponent)
+  }
+
+  static func deleteExternalModel(for spec: ModelSpec) throws {
+    let fm = FileManager.default
+    let dir = ModelSpec.externalModelsDirectory
+    for name in ModelSpec.candidateFilenames(for: spec.file) {
+      let target = dir.appendingPathComponent(name)
+      if fm.fileExists(atPath: target.path) {
+        try fm.removeItem(at: target)
+      }
+    }
+  }
+
+  static func externalModelSizeBytes(for spec: ModelSpec) -> Int64? {
+    let fm = FileManager.default
+    let dir = ModelSpec.externalModelsDirectory
+    for name in ModelSpec.candidateFilenames(for: spec.file) {
+      let target = dir.appendingPathComponent(name)
+      if fm.fileExists(atPath: target.path) {
+        return directorySizeBytes(target)
+      }
+    }
+    return nil
+  }
+
+  private static func replaceItem(from src: URL, to dst: URL) throws {
+    let fm = FileManager.default
+    let stage = dst.deletingLastPathComponent()
+      .appendingPathComponent(".import-\(UUID().uuidString)-\(dst.lastPathComponent)")
+    defer { try? fm.removeItem(at: stage) }
+    try fm.copyItem(at: src, to: stage)
+    if fm.fileExists(atPath: dst.path) {
+      try fm.removeItem(at: dst)
+    }
+    try fm.moveItem(at: stage, to: dst)
+  }
+
+  private static func directorySizeBytes(_ url: URL) -> Int64 {
+    let fm = FileManager.default
+    guard let enumerator = fm.enumerator(
+      at: url,
+      includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+      options: [.skipsHiddenFiles]
+    ) else { return 0 }
+    var total: Int64 = 0
+    for case let fileURL as URL in enumerator {
+      if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+         values.isRegularFile == true,
+         let size = values.fileSize {
+        total += Int64(size)
+      }
+    }
+    return total
+  }
+
+  private static func findModelBundles(in root: URL) -> [URL] {
+    let fm = FileManager.default
+    var found: [URL] = []
+    guard let enumerator = fm.enumerator(
+      at: root,
+      includingPropertiesForKeys: [.isDirectoryKey],
+      options: [.skipsHiddenFiles]
+    ) else { return [] }
+    for case let item as URL in enumerator {
+      let name = item.lastPathComponent
+      if name == "__MACOSX" || name.hasPrefix("._") {
+        enumerator.skipDescendants()
+        continue
+      }
+      let ext = item.pathExtension.lowercased()
+      if ext == "mlpackage" || ext == "mlmodelc" {
+        found.append(item)
+        enumerator.skipDescendants()
+      }
+    }
+    return found
+  }
+
+  // MARK: - Streaming ZIP Extractor (Zero third-party dependencies, Apple Compression framework)
+
+  private static func importZipArchive(_ zipURL: URL, into modelsDir: URL) throws -> [String] {
+    let fm = FileManager.default
+    let staging = fm.temporaryDirectory.appendingPathComponent("cxo-model-unzip-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: staging) }
+
+    try extractZip(at: zipURL, to: staging)
+    let bundles = findModelBundles(in: staging)
+    guard !bundles.isEmpty else { throw ModelStoreError.noModelFoundInArchive }
+
+    var imported: [String] = []
+    for bundle in bundles {
+      let dest = modelsDir.appendingPathComponent(bundle.lastPathComponent)
+      if fm.fileExists(atPath: dest.path) {
+        try fm.removeItem(at: dest)
+      }
+      try fm.moveItem(at: bundle, to: dest)
+      imported.append(bundle.lastPathComponent)
+    }
+    return imported
+  }
+
+  private static func readLE16(_ data: Data, _ offset: Int) -> UInt16 {
+    UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+  }
+
+  private static func readLE32(_ data: Data, _ offset: Int) -> UInt32 {
+    UInt32(data[offset])
+      | (UInt32(data[offset + 1]) << 8)
+      | (UInt32(data[offset + 2]) << 16)
+      | (UInt32(data[offset + 3]) << 24)
+  }
+
+  private static func extractZip(at zipURL: URL, to destinationDir: URL) throws {
+    let handle = try FileHandle(forReadingFrom: zipURL)
+    defer { try? handle.close() }
+
+    let fileSize = try handle.seekToEnd()
+    guard fileSize >= 22 else { throw ModelStoreError.invalidArchive("文件过小") }
+
+    // Locate End of Central Directory (EOCD: 0x06054b50) within trailing 64KB + 22 bytes.
+    let tailWindow = min(fileSize, UInt64(65557))
+    try handle.seek(toOffset: fileSize - tailWindow)
+    guard let tail = try handle.read(upToCount: Int(tailWindow)), tail.count >= 22 else {
+      throw ModelStoreError.invalidArchive("无法读取 ZIP 目录")
+    }
+
+    var eocdIndex: Int?
+    for i in stride(from: tail.count - 22, through: 0, by: -1) {
+      if readLE32(tail, i) == 0x06054b50 {
+        eocdIndex = i
+        break
+      }
+    }
+    guard let eocd = eocdIndex else {
+      throw ModelStoreError.invalidArchive("未找到 ZIP 结束目录标记")
+    }
+
+    let entryCount = Int(readLE16(tail, eocd + 10))
+    let cdSize = Int(readLE32(tail, eocd + 12))
+    let cdOffset = UInt64(readLE32(tail, eocd + 16))
+    guard cdOffset + UInt64(cdSize) <= fileSize else {
+      throw ModelStoreError.invalidArchive("中央目录越界")
+    }
+
+    try handle.seek(toOffset: cdOffset)
+    guard let cdData = try handle.read(upToCount: cdSize), cdData.count == cdSize else {
+      throw ModelStoreError.invalidArchive("无法读取中央目录")
+    }
+
+    let fm = FileManager.default
+    let rootCanonical = destinationDir.standardizedFileURL.path
+    var cursor = 0
+    for _ in 0..<entryCount {
+      guard cursor + 46 <= cdData.count, readLE32(cdData, cursor) == 0x02014b50 else {
+        throw ModelStoreError.invalidArchive("中央目录条目损坏")
+      }
+      let method = readLE16(cdData, cursor + 10)
+      let compSize = UInt64(readLE32(cdData, cursor + 20))
+      let nameLen = Int(readLE16(cdData, cursor + 28))
+      let extraLen = Int(readLE16(cdData, cursor + 30))
+      let commentLen = Int(readLE16(cdData, cursor + 32))
+      let localOffset = UInt64(readLE32(cdData, cursor + 42))
+      let nameStart = cursor + 46
+      guard nameStart + nameLen + extraLen + commentLen <= cdData.count else {
+        throw ModelStoreError.invalidArchive("文件名越界")
+      }
+      let nameBytes = cdData.subdata(in: nameStart..<(nameStart + nameLen))
+      cursor = nameStart + nameLen + extraLen + commentLen
+
+      guard let rawName = String(data: nameBytes, encoding: .utf8), !rawName.isEmpty else { continue }
+      if rawName.hasPrefix("__MACOSX/") || rawName.contains("/._") || rawName.hasPrefix("._") {
+        continue
+      }
+
+      let outURL = destinationDir.appendingPathComponent(rawName).standardizedFileURL
+      guard outURL.path == rootCanonical || outURL.path.hasPrefix(rootCanonical + "/") else {
+        throw ModelStoreError.invalidArchive("非法路径：\(rawName)")
+      }
+
+      if rawName.hasSuffix("/") {
+        try fm.createDirectory(at: outURL, withIntermediateDirectories: true)
+        continue
+      }
+
+      try fm.createDirectory(at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+      try handle.seek(toOffset: localOffset)
+      guard let localHeader = try handle.read(upToCount: 30),
+            localHeader.count == 30,
+            readLE32(localHeader, 0) == 0x04034b50 else {
+        throw ModelStoreError.invalidArchive("本地文件头损坏")
+      }
+      let localNameLen = UInt64(readLE16(localHeader, 26))
+      let localExtraLen = UInt64(readLE16(localHeader, 28))
+      let dataStart = localOffset + 30 + localNameLen + localExtraLen
+      try handle.seek(toOffset: dataStart)
+
+      fm.createFile(atPath: outURL.path, contents: nil)
+      let outHandle = try FileHandle(forWritingTo: outURL)
+      defer { try? outHandle.close() }
+
+      switch method {
+      case 0:
+        try copyStoredStream(from: handle, to: outHandle, byteCount: compSize)
+      case 8:
+        try inflateDeflateStream(from: handle, to: outHandle, compressedBytes: compSize)
+      default:
+        throw ModelStoreError.invalidArchive("不支持的压缩算法（method \(method)）")
+      }
+    }
+  }
+
+  private static func copyStoredStream(from input: FileHandle, to output: FileHandle, byteCount: UInt64) throws {
+    var remaining = byteCount
+    let chunkSize = 65536
+    while remaining > 0 {
+      let want = Int(min(remaining, UInt64(chunkSize)))
+      guard let chunk = try input.read(upToCount: want), !chunk.isEmpty else {
+        throw ModelStoreError.invalidArchive("存储数据提前结束")
+      }
+      try output.write(contentsOf: chunk)
+      remaining -= UInt64(chunk.count)
+    }
+  }
+
+  private static func inflateDeflateStream(from input: FileHandle, to output: FileHandle, compressedBytes: UInt64) throws {
+    let dummySrc = UnsafePointer<UInt8>(bitPattern: 1)!
+    let dummyDst = UnsafeMutablePointer<UInt8>(bitPattern: 1)!
+    var stream = compression_stream(
+      dst_ptr: dummyDst, dst_size: 0, src_ptr: dummySrc, src_size: 0, state: nil
+    )
+    guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+      throw ModelStoreError.invalidArchive("无法初始化解压流")
+    }
+    defer { compression_stream_destroy(&stream) }
+
+    let outCap = 65536
+    let outBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: outCap)
+    defer { outBuf.deallocate() }
+
+    var remaining = compressedBytes
+    var inChunk = Data()
+    var inOffset = 0
+    var finished = false
+    while !finished {
+      if inOffset >= inChunk.count && remaining > 0 {
+        let want = Int(min(remaining, 65536))
+        guard let read = try input.read(upToCount: want), !read.isEmpty else {
+          throw ModelStoreError.invalidArchive("压缩数据提前结束")
+        }
+        inChunk = read
+        inOffset = 0
+        remaining -= UInt64(read.count)
+      }
+      let availableIn = max(0, inChunk.count - inOffset)
+      let flags = (remaining == 0 && availableIn == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+      var status = COMPRESSION_STATUS_OK
+      inChunk.withUnsafeBytes { rawIn in
+        if availableIn > 0, let base = rawIn.bindMemory(to: UInt8.self).baseAddress {
+          stream.src_ptr = base.advanced(by: inOffset)
+          stream.src_size = availableIn
+        } else {
+          stream.src_ptr = dummySrc
+          stream.src_size = 0
+        }
+        stream.dst_ptr = outBuf
+        stream.dst_size = outCap
+        status = compression_stream_process(&stream, flags)
+      }
+      let consumed = availableIn - stream.src_size
+      inOffset += consumed
+      let produced = outCap - stream.dst_size
+      if produced > 0 {
+        try output.write(contentsOf: Data(bytesNoCopy: outBuf, count: produced, deallocator: .none))
+      }
+      switch status {
+      case COMPRESSION_STATUS_OK:
+        if remaining == 0 && inOffset >= inChunk.count && produced == 0 {
+          // One final finalize pass if needed.
+          if flags != 0 { finished = true }
+        }
+      case COMPRESSION_STATUS_END:
+        finished = true
+      default:
+        throw ModelStoreError.invalidArchive("Deflate 解压数据错误")
+      }
+    }
+  }
+}
+
 protocol TileModel {
   var channels: Int { get }
   func run(_ x: [Float]) throws -> [Float]
 }
 final class CoreTile: TileModel {
   let model: MLModel, channels: Int
-  private let compiledURL: URL
-  deinit { try? FileManager.default.removeItem(at: compiledURL) }
+  private let compiledURL: URL?
+  deinit {
+    if let compiledURL { try? FileManager.default.removeItem(at: compiledURL) }
+  }
   init(_ root: URL, _ id: String) throws {
     guard let s = try ModelSpec.manifest().first(where: { $0.id == id }),
-      [3, 4].contains(s.channels)
+      s.isDenoiseModel, [3, 4].contains(s.channels)
     else { throw HookError.invalid }
-    let url = root.appendingPathComponent(s.file)
-    guard FileManager.default.fileExists(atPath: url.path) else { throw HookError.missing(id) }
-    let compiled = try MLModel.compileModel(at: url)
-    compiledURL = compiled
+    guard let resolved = ModelSpec.resolve(file: s.file, externalRoot: ModelSpec.externalModelsDirectory, bundledRoot: root) else {
+      throw HookError.missing(id)
+    }
     let config = MLModelConfiguration()
     config.computeUnits = .all
-    do { model = try MLModel(contentsOf: compiled, configuration: config) } catch {
-      try? FileManager.default.removeItem(at: compiled)
+    let loadURL: URL
+    if resolved.url.pathExtension.lowercased() == "mlmodelc" {
+      loadURL = resolved.url
+      compiledURL = nil
+    } else {
+      let compiled = try MLModel.compileModel(at: resolved.url)
+      loadURL = compiled
+      compiledURL = compiled
+    }
+    do {
+      model = try MLModel(contentsOf: loadURL, configuration: config)
+    } catch {
+      if let compiledURL { try? FileManager.default.removeItem(at: compiledURL) }
       throw error
     }
     channels = s.channels

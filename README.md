@@ -17,7 +17,46 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
 
 在 iPhone 与 iPad 上给照片加入真实胶片色彩、颗粒、开源 AI 降噪与自动透视矫正。完整移植 CXO FilmPack 1.1.0 核心引擎（Kotlin Multiplatform + Metal 加速），支持 LibRaw（LLVM OpenMP 并行）相机 RAW 机身标定、Apple ProRAW 与 Project Indigo Linear DNG 显影，也可直接编辑 JPEG、PNG 与 HEIC。所有处理（含 Core ML 降噪与几何矫正）均在设备本地离线完成，无需上传。
 
-## 本次版本重点改进（v1.1.2）
+## 本次版本重点改进（模型外置瘦身 + 质感人像精修 + 物理光学镜头虚化）
+
+- **统一外置 AI 模型架构与 IPA 瘦身（解决 LiveContainer 安装 OOM）**：
+  - `build-ipa.command` 默认将大体积 `.mlpackage` / `.mlmodelc`（`drunet_rgb_512`、`nafnet_rgb_512`、`DepthAnythingV2SmallF16`）移出主 `.app` 包体至 `outputs/IPA/ExternalModels/`（主包仅保留 `models_manifest.json`），将主 IPA 体积压缩至 **~220 MB 以下**，彻底解决 LiveContainer 重签名与安装阶段爆内存重启问题；如需全量内置打包，可执行 `CXO_EMBED_AI_MODELS=1 ./build-ipa.command`。
+  - 应用启动自动创建 `Documents/Models/`，支持按 **`Documents/Models/` > `Bundle/Assets/`** 优先级自动检索（同时兼容 `.mlpackage` 与已编译 `.mlmodelc`）。
+  - App 内 **设置 → AI 模型** 以及降噪/虚化面板空状态均支持 **`fileImporter` 一键导入 `.mlpackage` / `.mlmodelc` / `.zip`**（内置 Apple `Compression` 流式解压，零第三方依赖），并支持查看占用空间与单模型删除释放空间。
+- **统一 5 阶段无损渲染管线（全格式打通）**：
+  - 严格按 **① 外置 AI 降噪（仅相机 RAW）→ ② 物理光学镜头虚化（16-bit 线性空间，全格式开放）→ ③ 胶片显影 & 几何透视 → ④ 质感人像高低频精修 → ⑤ 胶片颗粒 + 边缘漏光** 执行，确保焦外高光吃满 16-bit 线性宽容度、人像适配 Indigo 双色彩模式，且胶片颗粒永远自然覆盖在皮肤与焦外之上。
+- **质感人像精修（Apple Vision + Metal 高低频分离）**：
+  - 基于 `VNDetectFaceLandmarksRequest` 一次检测多人脸并缓存至照片对象；严格抠除双眼、睫毛、眉毛、嘴唇、鼻孔边缘并叠加 YCbCr 肤色色度权重，防止头发丝、眼镜框与衣领被磨糊；无人脸风景照自动安全旁路。
+  - Metal 保边双边高低频分离（默认保留 **65%** 毛孔与肤质防塑料脸），支持磨皮强度、肤质保留、肤色提亮均匀、淡化黑眼圈（保留卧蚕立体感）、淡化法令纹、亮眼/眼神光、自然洁牙与轻度瘦脸（上限 35% 脸颊内侧余弦衰减，不拉歪背景直线）。
+- **物理级光学镜头虚化（三路深度估计 + 6 款经典光学预设）**：
+  - **三路深度估计与缓存**：优先读取硬件视差/深度辅助数据（自动对齐 EXIF 方向）→ 次选外置/内置 `DepthAnythingV2SmallF16`（ANE 推理）→ 兜底 Vision 人像分割软过渡距离场（导入深度模型后自动升级）。
+  - 内置 **徕卡 Summilux、徕卡夜神（Noctilux）、蔡司旋焦（Biotar）、蔡司 Planar、泡泡焦外、标准多边形** 6 款光学预设，Metal 空间可变散景核完整模拟前景/背景防漏色（无边缘光晕 Halo）、口径蚀（边缘猫眼切角）、切向旋焦、球差奶油中心/泡泡亮环、7/9/11 叶片多边形 SDF、线性 HDR 点状高光保护与轴向色散（LoCA）。
+  - **分级渲染与点击对焦**：拖动滑块时走半分辨率 20-tap 快速核保证流畅预览，静止与全分辨率导出自动升级 56-tap 黄金螺旋高精度核；开启虚化时支持单指轻点主画布重设对焦点并弹出短时对焦框。
+- **双端 UI 接入与胶片品牌图标**：
+  - 遵循 Apple HIG `44pt` 最小触控热区与 Liquid Glass 封装（无 Glass-on-Glass 嵌套）：iPhone 底部模块栏新增「人像」「虚化」，iPad `CustomizeView` 接入 `PortraitSection` 与 `BokehSection`，均支持总开关、长按对比原图与重置本组。
+
+## IPA 安装与外置 AI 模型使用说明（LiveContainer / 侧载必读）
+
+自本版本起，官方打包脚本 `./build-ipa.command` 默认采用**「瘦身主包 + 外置模型」**结构，以避免 LiveContainer / 自签工具在重签名 450 MB+ 大包时因内存不足（OOM）闪退或重启：
+
+1. **安装主包（`CXOFilmPack.ipa`，约 ~220 MB 以下）**
+   - 直接通过 **LiveContainer**、TrollStore、AltStore、SideStore 或 Xcode 安装 `CXOFilmPack.ipa`。
+   - 不导入任何外置 AI 模型时，**所有 153 项胶片显影、RAW/ProRAW/Indigo DNG 解码、全屏构图透视、质感人像精修、硬件视差/人像分割光学虚化**均可直接使用，不会报错。
+2. **按需导入外置 AI 模型（解锁相机 RAW AI 降噪 & 全场景 AI 景深虚化）**
+   - 打包产物中的 `outputs/IPA/ExternalModels/` 包含外置模型包：
+     - `drunet_rgb_512.mlpackage`（DRUNet 相机 RAW AI 降噪，支持 Auto ISO / Sigma）
+     - `nafnet_rgb_512.mlpackage`（NAFNet 相机 RAW AI 降噪）
+     - `DepthAnythingV2SmallF16.mlpackage`（可选，Depth Anything V2 通用全场景深度估计，解锁风景/静物/RAW 完整物理虚化）
+   - **方式 A（推荐，App 内一键导入）**：打开 CXO FilmPack → **设置 → AI 模型 → 导入外置模型（`.mlpackage` / `.zip`）**（或在降噪/虚化面板的提示卡片中点击导入），选中对应模型包或压缩包即可自动解压/复制到 `Documents/Models/` 并立即生效。
+   - **方式 B（系统「文件」App 手动拷贝）**：打开 iOS/iPadOS「文件」App → **我的 iPhone / 我的 iPad → CXO FilmPack → Models**，将 `.mlpackage` 或已编译的 `.mlmodelc` 文件夹直接拖入，返回 App 即可自动识别（在设置页显示「已外置」并支持一键删除释放空间）。
+   - **LiveContainer 用户提示**：如在 LiveContainer 中运行，优先推荐使用 **方式 A（App 内一键导入）**，可直接导入至当前容器沙盒的 `Documents/Models/` 目录，无需手动寻找容器路径。
+3. **开发者全量内置打包选项**
+   - 如需将 `Assets/` 下的所有 AI 模型重新打进单一 IPA（适合 Xcode 真机直装或 TrollStore），运行：
+     ```sh
+     CXO_EMBED_AI_MODELS=1 ./build-ipa.command
+     ```
+
+## 历史版本重点改进（v1.1.2）
 
 - **iPad 导出性能、防崩溃与照片栏滚动修复**：
   - 引入 `SourceImageBufferPool` 内存池与导出后主动回收机制，收口全分辨率编码/导出内存峰值，彻底修复 8 GB iPad（如 iPad Pro 11" 第三代）导出变慢及「导完一次再点图片闪退」问题；禁止 2000px 预览回写常驻 `originalThumb`（常驻缩略图严格 `<= 360px`）。

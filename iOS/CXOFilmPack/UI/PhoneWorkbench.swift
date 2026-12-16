@@ -8,6 +8,8 @@ private let warmGoldDot = Color(red: 0.87, green: 0.74, blue: 0.52)
 
 enum PhoneModule: String, CaseIterable, Identifiable {
     case film = "胶片"
+    case portrait = "人像"
+    case bokeh = "虚化"
     case grain = "颗粒"
     case denoise = "降噪"
     case adjust = "后处理"
@@ -16,6 +18,8 @@ enum PhoneModule: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .film: "film.stack"
+        case .portrait: "face.smiling"
+        case .bokeh: "camera.aperture"
         case .grain: "circle.dotted"
         case .denoise: "sparkles"
         case .adjust: "slider.horizontal.3"
@@ -138,9 +142,11 @@ struct PhoneWorkbench: View {
     @Environment(EditorModel.self) private var model
     @Binding var activeModule: PhoneModule?
     @State private var activeAdjustTab: AdjustSubTab? = .light
-    @State private var filmCategory = "全部"
+    @State private var filmGroupMode: FilmGroupMode = .brand
+    @State private var filmFilter = "全部"
     @State private var confirmResetAll = false
     @State private var showDenoiseSigma = false
+    @State private var showModelImporter = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -152,8 +158,26 @@ struct PhoneWorkbench: View {
         }
         .animation(.smooth(duration: 0.22), value: activeModule)
         .animation(.smooth(duration: 0.2), value: activeAdjustTab)
+        .onChange(of: activeModule) { _, newValue in
+            model.isBokehFocusTapActive = (newValue == .bokeh)
+        }
+        .onAppear {
+            model.isBokehFocusTapActive = (activeModule == .bokeh)
+        }
+        .onDisappear {
+            model.isBokehFocusTapActive = false
+        }
+        .fileImporter(
+            isPresented: $showModelImporter,
+            allowedContentTypes: modelImportContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                model.importModelFile(from: url)
+            }
+        }
         .confirmationDialog("重置调色参数", isPresented: $confirmResetAll, titleVisibility: .visible) {
-            Button("重置后处理（光效、颜色、曲线、降噪、透视、边缘）", role: .destructive) {
+            Button("重置后处理（光效、颜色、曲线、人像、虚化、降噪、透视、边缘）", role: .destructive) {
                 model.look.resetAdjustments()
                 model.look.denoise.model = model.preferredDenoiseModelID
                 model.message = "已重置后处理参数"
@@ -168,11 +192,11 @@ struct PhoneWorkbench: View {
         }
     }
 
-    // MARK: - Bottom Fixed Module Bar (4 tabs + dedicated Composition entry)
+    // MARK: - Bottom Fixed Module Bar (6 modules + dedicated Composition entry, >=44pt HIG targets)
 
     private var mainModuleBar: some View {
-        GlassGroup(spacing: 6) {
-            HStack(spacing: 6) {
+        GlassGroup(spacing: 4) {
+            HStack(spacing: 4) {
                 ForEach(PhoneModule.allCases) { module in
                     let selected = activeModule == module
                     let modified = isModuleModified(module)
@@ -191,6 +215,8 @@ struct PhoneWorkbench: View {
                                 .font(.system(size: 13, weight: .semibold))
                             Text(module.rawValue)
                                 .font(.caption2.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                         }
                         .foregroundStyle(selected ? Color.white : Color.primary)
                         .frame(maxWidth: .infinity)
@@ -201,7 +227,7 @@ struct PhoneWorkbench: View {
                                     .fill(warmGoldDot)
                                     .frame(width: 5, height: 5)
                                     .padding(.top, 6)
-                                    .padding(.trailing, 8)
+                                    .padding(.trailing, 6)
                             }
                         }
                         .contentShape(Capsule())
@@ -224,6 +250,8 @@ struct PhoneWorkbench: View {
                             .font(.system(size: 13, weight: .semibold))
                         Text("构图")
                             .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .foregroundStyle(Color.primary)
                     .frame(maxWidth: .infinity)
@@ -234,7 +262,7 @@ struct PhoneWorkbench: View {
                                 .fill(warmGoldDot)
                                 .frame(width: 5, height: 5)
                                 .padding(.top, 6)
-                                .padding(.trailing, 8)
+                                .padding(.trailing, 6)
                         }
                     }
                     .contentShape(Capsule())
@@ -248,6 +276,8 @@ struct PhoneWorkbench: View {
     private func isModuleModified(_ module: PhoneModule) -> Bool {
         switch module {
         case .film: model.look.strength != 100
+        case .portrait: model.look.hasPortraitChanges
+        case .bokeh: model.look.hasBokehChanges
         case .grain: model.look.hasGrainChanges
         case .denoise: model.look.hasDenoiseChanges
         case .adjust: model.look.hasLightChanges || model.look.hasColorChanges || model.look.hasCurveChanges || model.look.hasEdgeChanges
@@ -280,6 +310,10 @@ struct PhoneWorkbench: View {
         switch module {
         case .film:
             filmInlinePanel
+        case .portrait:
+            portraitInlinePanel
+        case .bokeh:
+            bokehInlinePanel
         case .grain:
             grainInlinePanel
         case .denoise:
@@ -287,6 +321,294 @@ struct PhoneWorkbench: View {
         case .adjust:
             adjustDualTierPanel
         }
+    }
+
+    // MARK: Portrait Inline Panel
+
+    private var portraitInlinePanel: some View {
+        @Bindable var m = model
+        let enablePortrait = {
+            if !model.look.portrait.enabled { model.look.portrait.enabled = true }
+        }
+        return VStack(spacing: 8) {
+            collapseHandle
+
+            HStack(spacing: 8) {
+                Toggle(isOn: $m.look.portrait.enabled) {
+                    Text("人像精修").font(.subheadline.weight(.semibold))
+                }
+                .controlSize(.mini)
+                .fixedSize()
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                        .font(.caption2)
+                    Text("长按对比")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                    model.showOriginal = $0
+                })
+
+                resetGroupCapsule(disabled: !model.look.hasPortraitChanges) {
+                    model.look.resetPortrait()
+                }
+            }
+
+            if model.look.portrait.enabled && model.currentPortraitFaceCount == 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.slash")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                    Text("未检测到人脸，人像修容已旁路")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    CompactParamSlider(
+                        title: "高低频磨皮",
+                        value: model.floatBinding(\.portrait.smooth),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "肤质毛孔保留",
+                        value: model.floatBinding(\.portrait.texture),
+                        range: 0...1, step: 0.01, defaultValue: 0.65,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "肤色提亮",
+                        value: model.floatBinding(\.portrait.skinTone),
+                        range: -1...1, step: 0.02, defaultValue: 0,
+                        format: { String(format: "%+d", Int(($0 * 100).rounded())) },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "淡化黑眼圈",
+                        value: model.floatBinding(\.portrait.darkCircles),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "淡化法令纹",
+                        value: model.floatBinding(\.portrait.smileLines),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "亮眼 / 眼神光",
+                        value: model.floatBinding(\.portrait.eyeBrighten),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "自然洁牙",
+                        value: model.floatBinding(\.portrait.teethWhiten),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                    CompactParamSlider(
+                        title: "轻度瘦脸",
+                        value: model.floatBinding(\.portrait.faceSlim),
+                        range: 0...0.35, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enablePortrait
+                    )
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 168)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    // MARK: Optical Lens Bokeh Inline Panel
+
+    private var bokehInlinePanel: some View {
+        @Bindable var m = model
+        let enableBokeh = {
+            if !model.look.bokeh.enabled { model.look.bokeh.enabled = true }
+        }
+        return VStack(spacing: 8) {
+            collapseHandle
+
+            HStack(spacing: 8) {
+                Toggle(isOn: $m.look.bokeh.enabled) {
+                    Text("光学虚化").font(.subheadline.weight(.semibold))
+                }
+                .controlSize(.mini)
+                .fixedSize()
+
+                if let source = model.currentDepthSource {
+                    Text(source.displayLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(source == .personSegmentation ? Color.orange : Color.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.07), in: Capsule())
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                        .font(.caption2)
+                    Text("长按对比")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                    model.showOriginal = $0
+                })
+
+                resetGroupCapsule(disabled: !model.look.hasBokehChanges) {
+                    model.look.resetBokeh()
+                }
+            }
+
+            // Lens profile selector strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(LensBokehProfile.allCases) { profile in
+                        let selected = model.look.bokeh.lensProfile == profile
+                        Button {
+                            var next = model.look.bokeh
+                            next.applyProfileDefaults(profile)
+                            next.enabled = true
+                            model.look.bokeh = next
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Text(profile.shortTitle)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.black : Color.primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 34)
+                                .background(
+                                    selected ? Color.accentColor : Color.white.opacity(0.08),
+                                    in: Capsule()
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !model.isDepthModelAvailable && model.currentDepthSource != .hardwareDisparity {
+                HStack(spacing: 8) {
+                    Text("人像分割兜底 · 导入深度模型解锁完整景深")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        Text(model.isImportingModel ? "导入中…" : "导入深度模型")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 32)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingModel)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 6) {
+                    CompactParamSlider(
+                        title: "模拟光圈",
+                        value: model.floatBinding(\.bokeh.aperture),
+                        range: 0.95...8.0, step: 0.05, defaultValue: 1.4,
+                        format: { String(format: "f/%.2g", $0) },
+                        onModify: enableBokeh
+                    )
+                    CompactParamSlider(
+                        title: "焦平面景深",
+                        value: model.floatBinding(\.bokeh.dofWidth),
+                        range: 0.02...0.45, step: 0.01, defaultValue: 0.14,
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enableBokeh
+                    )
+                    CompactParamSlider(
+                        title: "口径蚀（猫眼）",
+                        value: model.floatBinding(\.bokeh.catEye),
+                        range: 0...1, step: 0.01, defaultValue: Double(model.look.bokeh.lensProfile.defaultCatEye),
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enableBokeh
+                    )
+                    CompactParamSlider(
+                        title: "旋焦",
+                        value: model.floatBinding(\.bokeh.swirl),
+                        range: 0...1, step: 0.01, defaultValue: Double(model.look.bokeh.lensProfile.defaultSwirl),
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enableBokeh
+                    )
+                    CompactParamSlider(
+                        title: "高光光斑保护",
+                        value: model.floatBinding(\.bokeh.highlightBoost),
+                        range: 0...1, step: 0.01, defaultValue: Double(model.look.bokeh.lensProfile.defaultHighlightBoost),
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enableBokeh
+                    )
+                    CompactParamSlider(
+                        title: "轴向色散 LoCA",
+                        value: model.floatBinding(\.bokeh.chromatic),
+                        range: 0...1, step: 0.01, defaultValue: Double(model.look.bokeh.lensProfile.defaultChromatic),
+                        format: { "\(Int(($0 * 100).rounded()))%" },
+                        onModify: enableBokeh
+                    )
+                    Text("单指轻点主画布可随时重设对焦点")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 158)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     // MARK: Denoise Inline Panel (Lightweight tab on main canvas for 100-200% pinch-zoom inspection)
@@ -333,13 +655,32 @@ struct PhoneWorkbench: View {
                 .padding(.vertical, 8)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if !model.hasAnyDenoiseModel {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 8) {
                     Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text("外挂 AI 降噪已暂停，不影响自动透视矫正与胶片显影。")
+                    Text("外挂 AI 降噪已暂停，不影响光学虚化、人像精修与胶片显影。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isImportingModel {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            Text(model.isImportingModel ? "正在导入模型…" : "导入降噪模型（.mlpackage / .zip）")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingModel)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)
@@ -371,7 +712,7 @@ struct PhoneWorkbench: View {
                     .fixedSize()
 
                     Menu {
-                        ForEach(model.modelSpecs, id: \.id) { spec in
+                        ForEach(model.denoiseModelSpecs, id: \.id) { spec in
                             let available = model.isDenoiseModelAvailable(spec.id)
                             Button {
                                 model.look.denoise.model = spec.id
@@ -495,15 +836,23 @@ struct PhoneWorkbench: View {
 
     // MARK: Film Inline Panel
 
-    private var filmCategories: [String] { ["全部", "收藏"] + (model.runtime?.categories ?? []) }
+    private var filmFilterOptions: [String] {
+        let base = ["全部", "收藏"]
+        switch filmGroupMode {
+        case .brand: return base + (model.runtime?.brands ?? [])
+        case .category: return base + (model.runtime?.categories ?? [])
+        }
+    }
 
     private var filteredFilms: [FilmEntry] {
         guard let runtime = model.runtime else { return [] }
         return runtime.films.filter { film in
-            switch filmCategory {
+            switch filmFilter {
             case "全部": return true
             case "收藏": return model.favorites.contains(film.id)
-            default: return film.category == filmCategory
+            default:
+                let key = (filmGroupMode == .brand) ? film.brand : film.category
+                return key == filmFilter
             }
         }
     }
@@ -511,10 +860,8 @@ struct PhoneWorkbench: View {
     private var filmInlinePanel: some View {
         let selectedFilm = model.selectedFilm
         let isFavorite = selectedFilm.map { model.favorites.contains($0.id) } ?? false
-        let filmLabel: String = {
-            guard let f = selectedFilm else { return "选择胶片" }
-            return f.category.isEmpty ? f.name : "\(f.name) · \(f.category)"
-        }()
+        let filmLabel = selectedFilm?.name ?? "选择胶片"
+        let hideBrandInCard = (filmGroupMode == .brand && filmFilter != "全部" && filmFilter != "收藏")
 
         return VStack(spacing: 8) {
             collapseHandle
@@ -525,38 +872,43 @@ struct PhoneWorkbench: View {
                         Text(filmLabel)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        if let cat = selectedFilm?.category, !cat.isEmpty {
+                            Text(cat)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(Color.white.opacity(0.1), in: Capsule())
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .glass(in: Capsule(), interactive: true)
 
                 Menu {
-                    ForEach(filmCategories, id: \.self) { category in
-                        Button {
-                            filmCategory = category
-                        } label: {
-                            if filmCategory == category {
-                                Label(category, systemImage: "checkmark")
-                            } else {
-                                Text(category)
-                            }
+                    Picker("分组方式", selection: $filmGroupMode) {
+                        ForEach(FilmGroupMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
                         }
                     }
                 } label: {
-                    Image(systemName: filmCategory == "全部" ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(filmCategory == "全部" ? Color.primary : Color.accentColor)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Circle())
+                    HStack(spacing: 4) {
+                        Text(filmGroupMode == .brand ? "品牌" : "类型")
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .glass(in: Circle(), interactive: true)
 
                 if let film = selectedFilm {
                     Button {
@@ -564,34 +916,66 @@ struct PhoneWorkbench: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     } label: {
                         Image(systemName: isFavorite ? "star.fill" : "star")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(isFavorite ? Color.accentColor : Color.primary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 40, height: 40)
+                            .background(Color.white.opacity(0.1), in: Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .glass(in: Circle(), interactive: true)
                 }
+            }
+            .onChange(of: filmGroupMode) { _, _ in
+                filmFilter = "全部"
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(filmFilterOptions, id: \.self) { option in
+                        let active = filmFilter == option
+                        Button { filmFilter = option } label: {
+                            Group {
+                                if filmGroupMode == .brand || option == "收藏" {
+                                    FilmBrandBadge(brand: option, style: .pill, isActive: active)
+                                } else {
+                                    Text(option)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(active ? Color.black : Color.primary)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(minWidth: 54, minHeight: 44)
+                            .background(active ? Color.accentColor : Color.white.opacity(0.09), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(active ? Color.clear : Color.white.opacity(0.12), lineWidth: 0.75)
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 2)
             }
 
             if filteredFilms.isEmpty {
-                Text(filmCategory == "收藏" ? "点右上角星标或长按卡片可收藏胶片" : "暂无胶片")
+                Text(filmFilter == "收藏" ? "点右上角星标或长按卡片可收藏胶片" : "暂无胶片")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(height: 82)
+                    .frame(height: 108)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 8) {
+                        LazyHStack(alignment: .top, spacing: 8) {
                             ForEach(filteredFilms) { film in
-                                FilmCard(film: film)
-                                    .frame(width: 76)
+                                FilmCard(film: film, showBrand: !hideBrandInCard)
+                                    .frame(width: 92)
                                     .id(film.id)
                             }
                         }
                         .padding(.horizontal, 2)
                     }
-                    .frame(height: 82)
+                    .frame(height: hideBrandInCard ? 100 : 112)
                     .onAppear {
                         if let id = model.selectedFilm?.id { proxy.scrollTo(id, anchor: .center) }
                     }
@@ -902,32 +1286,29 @@ struct PhoneWorkbench: View {
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
-            GlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach(0..<workbenchCurveTitles.count, id: \.self) { index in
-                        let selected = model.look.curve == index
-                        Button {
-                            model.look.curve = index
-                            if index != 0 && !model.look.lightOn {
-                                model.look.lightOn = true
-                            }
-                        } label: {
-                            Text(workbenchCurveTitles[index])
-                                .font(.caption.weight(selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Color.white : Color.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .contentShape(Capsule())
+            HStack(spacing: 8) {
+                ForEach(0..<workbenchCurveTitles.count, id: \.self) { index in
+                    let selected = model.look.curve == index
+                    let fill = selected
+                        ? (lightOn ? Color.accentColor : Color.accentColor.opacity(0.35))
+                        : Color.white.opacity(0.1)
+                    Button {
+                        model.look.curve = index
+                        if index != 0 && !model.look.lightOn {
+                            model.look.lightOn = true
                         }
-                        .buttonStyle(.plain)
-                        .glass(
-                            in: Capsule(),
-                            interactive: true,
-                            tint: selected ? (lightOn ? Color.accentColor : Color.accentColor.opacity(0.35)) : nil
-                        )
+                    } label: {
+                        Text(workbenchCurveTitles[index])
+                            .font(.caption.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? Color.black : Color.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(fill, in: Capsule())
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .opacity(lightOn ? 1 : 0.55)
@@ -1009,10 +1390,10 @@ struct PhoneWorkbench: View {
                 .foregroundStyle(disabled ? Color.secondary : Color.primary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
+                .background(Color.white.opacity(0.1), in: Capsule())
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .glass(in: Capsule(), interactive: !disabled)
         .opacity(disabled ? 0.45 : 1)
         .disabled(disabled)
     }

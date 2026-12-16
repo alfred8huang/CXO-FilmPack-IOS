@@ -26,6 +26,9 @@ struct RootView: View {
             } else if model.isCompositionMode {
                 CompositionModeView()
                     .transition(.opacity)
+            } else if model.isPhotoGridMode {
+                PhotoGridView()
+                    .transition(.opacity)
             } else if sizeClass == .regular {
                 PadLayout()
             } else {
@@ -33,6 +36,7 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: model.isCompositionMode)
+        .animation(.easeInOut(duration: 0.2), value: model.isPhotoGridMode)
         .overlay {
             PickerAnchor(presenter: documentPicker).frame(width: 0, height: 0)
         }
@@ -472,6 +476,7 @@ private final class ImportDirectory: Sendable {
 
 private struct DirectoryBrowser: View {
     @Environment(\.openDocumentPicker) private var openDocumentPicker
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let directory: ImportDirectory
     let close: () -> Void
     let start: ([DirectoryFile]) -> Void
@@ -481,53 +486,59 @@ private struct DirectoryBrowser: View {
     @State private var failure: String?
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Button("取消", action: close)
-                Spacer()
-                Text(directory.isAppFolder ? "CXO 文件夹" : directory.url.lastPathComponent).font(.headline).lineLimit(1)
-                Spacer()
-                Button("其他文件夹") { openDocumentPicker(.folder) }
-            }
-            HStack {
-                let all = selected.count == files.count && !files.isEmpty
-                Button(all ? "取消全选" : "全选") {
-                    selected = all ? [] : Set(files.map(\.url))
+        GeometryReader { geo in
+            let topPad = LayoutSafeClearance.top(safeAreaTop: geo.safeAreaInsets.top, isPad: sizeClass == .regular, breathingRoom: 8)
+            VStack(spacing: 12) {
+                HStack {
+                    Button("取消", action: close)
+                    Spacer()
+                    Text(directory.isAppFolder ? "CXO 文件夹" : directory.url.lastPathComponent).font(.headline).lineLimit(1)
+                    Spacer()
+                    Button("其他文件夹") { openDocumentPicker(.folder) }
                 }
-                Spacer()
-                Button(selected.isEmpty ? "导入全部" : "导入 (\(selected.count))") {
-                    start(selected.isEmpty ? files : files.filter { selected.contains($0.url) })
-                }.buttonStyle(.borderedProminent)
-            }.disabled(files.isEmpty)
-            List(files, id: \.url) { file in
-                Button {
-                    if !selected.insert(file.url).inserted { selected.remove(file.url) }
-                } label: {
-                    HStack {
-                        Image(systemName: selected.contains(file.url) ? "checkmark.circle.fill" : "circle")
-                        Text(file.url.lastPathComponent).foregroundStyle(.primary)
-                        Spacer()
-                        if file.placeholder { Image(systemName: "icloud.and.arrow.down") }
-                    }.contentShape(Rectangle())
+                HStack {
+                    let all = selected.count == files.count && !files.isEmpty
+                    Button(all ? "取消全选" : "全选") {
+                        selected = all ? [] : Set(files.map(\.url))
+                    }
+                    Spacer()
+                    Button(selected.isEmpty ? "导入全部" : "导入 (\(selected.count))") {
+                        start(selected.isEmpty ? files : files.filter { selected.contains($0.url) })
+                    }.buttonStyle(.borderedProminent)
+                }.disabled(files.isEmpty)
+                List(files, id: \.url) { file in
+                    Button {
+                        if !selected.insert(file.url).inserted { selected.remove(file.url) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selected.contains(file.url) ? "checkmark.circle.fill" : "circle")
+                            Text(file.url.lastPathComponent).foregroundStyle(.primary)
+                            Spacer()
+                            if file.placeholder { Image(systemName: "icloud.and.arrow.down") }
+                        }.contentShape(Rectangle())
+                    }
+                }
+                .listStyle(.plain)
+                .overlay {
+                    if loading {
+                        ProgressView("正在读取文件夹…")
+                    } else if files.isEmpty {
+                        Text(failure ?? (directory.isAppFolder
+                                         ? "把 RAW 或照片放进「文件 → 我的 iPhone → CXO FilmPack」，或点右上角选其他文件夹"
+                                         : "此文件夹中没有 RAW 或照片"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
                 }
             }
-            .listStyle(.plain)
-            .overlay {
-                if loading {
-                    ProgressView("正在读取文件夹…")
-                } else if files.isEmpty {
-                    Text(failure ?? (directory.isAppFolder
-                                     ? "把 RAW 或照片放进「文件 → 我的 iPhone → CXO FilmPack」，或点右上角选其他文件夹"
-                                     : "此文件夹中没有 RAW 或照片"))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
-            }
+            .padding(.horizontal)
+            .padding(.bottom)
+            .padding(.top, topPad)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
         }
-        .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black.ignoresSafeArea())
         .task {
             let worker = Task.detached(priority: .userInitiated) { [directory] in try directory.files() }
             defer { loading = false }
@@ -665,10 +676,13 @@ struct SheetContent: View {
 
 struct EmptyStateView: View {
     @Environment(\.openDocumentPicker) private var openDocumentPicker
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(EditorModel.self) private var model
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
+        GeometryReader { geo in
+            let topPad = LayoutSafeClearance.top(safeAreaTop: geo.safeAreaInsets.top, isPad: sizeClass == .regular, breathingRoom: 10)
+            ZStack(alignment: .topTrailing) {
             VStack(spacing: 22) {
                 Image(systemName: "film.stack").font(.system(size: 56, weight: .light))
                 VStack(spacing: 6) {
@@ -753,8 +767,9 @@ struct EmptyStateView: View {
             }
             .buttonStyle(.plain)
             .glass(in: Circle(), interactive: true)
-            .padding(.top, 12)
+            .padding(.top, topPad)
             .padding(.trailing, 16)
+            }
         }
     }
 }
@@ -882,23 +897,55 @@ struct PhotoCanvas: View {
     var originalBadgeTopPadding: CGFloat = 70
     var body: some View {
         let display = model.showOriginal ? model.original : (model.result ?? model.original)
-        ZoomableImageView(image: display ?? model.currentPhoto?.placeholder,
-                          token: model.photoToken,
-                          onHold: { model.showOriginal = $0 },
-                          onSwipe: model.photos.count > 1 ? { model.selectAdjacentPhoto(delta: $0) } : nil)
-            .ignoresSafeArea()
-            .overlay {
-                if display == nil && model.currentPhoto?.placeholder == nil && model.isRendering {
-                    ProgressView()
+        let shownImage = display ?? model.currentPhoto?.placeholder
+        ZoomableImageView(
+            image: shownImage,
+            token: model.photoToken,
+            onHold: { model.showOriginal = $0 },
+            onSwipe: model.photos.count > 1 ? { model.selectAdjacentPhoto(delta: $0) } : nil,
+            onSingleTapNormalized: model.isBokehFocusTapActive ? { pt in
+                model.setBokehFocus(normalizedPoint: pt)
+            } : nil
+        )
+        .ignoresSafeArea()
+        .overlay {
+            if let focus = model.focusIndicatorPoint, let imgSize = shownImage?.size {
+                GeometryReader { geo in
+                    let fitted = ZoomScrollView.aspectFitRect(imageSize: imgSize, in: CGRect(origin: .zero, size: geo.size))
+                    if fitted.width > 0 && fitted.height > 0 {
+                        let px = fitted.minX + focus.x * fitted.width
+                        let py = fitted.minY + focus.y * fitted.height
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color(red: 0.95, green: 0.80, blue: 0.42), lineWidth: 1.8)
+                                .frame(width: 58, height: 58)
+                                .shadow(color: .black.opacity(0.45), radius: 4)
+                            Circle()
+                                .fill(Color(red: 0.95, green: 0.80, blue: 0.42))
+                                .frame(width: 5, height: 5)
+                        }
+                        .position(x: px, y: py)
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 1.25).combined(with: .opacity))
+                    }
                 }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .animation(.easeOut(duration: 0.2), value: model.focusIndicatorPoint)
             }
-            .overlay(alignment: originalBadgeAlignment) {
-                if model.showOriginal {
-                    Text("原图").font(.caption.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 5)
-                        .glass()
-                        .padding(.top, originalBadgeTopPadding)
-                        .padding(.horizontal, 16)
-                }
+        }
+        .overlay {
+            if display == nil && model.currentPhoto?.placeholder == nil && model.isRendering {
+                ProgressView()
             }
+        }
+        .overlay(alignment: originalBadgeAlignment) {
+            if model.showOriginal {
+                Text("原图").font(.caption.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 5)
+                    .glass()
+                    .padding(.top, originalBadgeTopPadding)
+                    .padding(.horizontal, 16)
+            }
+        }
     }
 }

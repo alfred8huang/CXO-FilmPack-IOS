@@ -11,7 +11,8 @@ extension PerspectiveConfig: Equatable {
     static func == (lhs: PerspectiveConfig, rhs: PerspectiveConfig) -> Bool {
         lhs.mode == rhs.mode && lhs.strength == rhs.strength &&
         lhs.manual_pitch == rhs.manual_pitch && lhs.manual_roll == rhs.manual_roll && lhs.manual_yaw == rhs.manual_yaw &&
-        lhs.rotation_deg == rhs.rotation_deg && lhs.auto_crop == rhs.auto_crop && lhs.aspect == rhs.aspect &&
+        lhs.rotation_deg == rhs.rotation_deg && lhs.quarter_turns == rhs.quarter_turns &&
+        lhs.auto_crop == rhs.auto_crop && lhs.aspect == rhs.aspect &&
         lhs.zoom == rhs.zoom && lhs.pan_x == rhs.pan_x && lhs.pan_y == rhs.pan_y
     }
 }
@@ -20,6 +21,263 @@ extension Pose: Equatable {
     static func == (lhs: Pose, rhs: Pose) -> Bool {
         lhs.pitch_deg == rhs.pitch_deg && lhs.roll_deg == rhs.roll_deg && lhs.yaw_deg == rhs.yaw_deg &&
         lhs.focal_length_px == rhs.focal_length_px && lhs.confidence == rhs.confidence
+    }
+}
+
+/// High/low-frequency portrait retouching parameters.
+struct PortraitConfig: Equatable, Codable, Sendable {
+    var enabled: Bool = false
+    var smooth: Float = 0          // 0...1 high/low-freq skin smoothing
+    var texture: Float = 0.65      // 0...1 pore/micro-texture preservation (default 65% prevents plastic look)
+    var skinTone: Float = 0        // -1...1 skin tone brightening & evening
+    var darkCircles: Float = 0     // 0...1 under-eye tear trough softening
+    var smileLines: Float = 0      // 0...1 nasolabial fold softening
+    var eyeBrighten: Float = 0     // 0...1 iris contrast & catchlight
+    var teethWhiten: Float = 0     // 0...1 natural yellow removal & whitening
+    var faceSlim: Float = 0        // 0...0.35 subtle jawline contour tightening
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, smooth, texture, skinTone, darkCircles, smileLines, eyeBrighten, teethWhiten, faceSlim
+    }
+
+    init(
+        enabled: Bool = false,
+        smooth: Float = 0,
+        texture: Float = 0.65,
+        skinTone: Float = 0,
+        darkCircles: Float = 0,
+        smileLines: Float = 0,
+        eyeBrighten: Float = 0,
+        teethWhiten: Float = 0,
+        faceSlim: Float = 0
+    ) {
+        self.enabled = enabled
+        self.smooth = smooth
+        self.texture = texture
+        self.skinTone = skinTone
+        self.darkCircles = darkCircles
+        self.smileLines = smileLines
+        self.eyeBrighten = eyeBrighten
+        self.teethWhiten = teethWhiten
+        self.faceSlim = faceSlim
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        smooth = try c.decodeIfPresent(Float.self, forKey: .smooth) ?? 0
+        texture = try c.decodeIfPresent(Float.self, forKey: .texture) ?? 0.65
+        skinTone = try c.decodeIfPresent(Float.self, forKey: .skinTone) ?? 0
+        darkCircles = try c.decodeIfPresent(Float.self, forKey: .darkCircles) ?? 0
+        smileLines = try c.decodeIfPresent(Float.self, forKey: .smileLines) ?? 0
+        eyeBrighten = try c.decodeIfPresent(Float.self, forKey: .eyeBrighten) ?? 0
+        teethWhiten = try c.decodeIfPresent(Float.self, forKey: .teethWhiten) ?? 0
+        faceSlim = min(0.35, max(0, try c.decodeIfPresent(Float.self, forKey: .faceSlim) ?? 0))
+    }
+
+    var isActive: Bool {
+        enabled && (
+            smooth > 0.0001 || abs(skinTone) > 0.0001 || darkCircles > 0.0001 ||
+            smileLines > 0.0001 || eyeBrighten > 0.0001 || teethWhiten > 0.0001 ||
+            faceSlim > 0.0001
+        )
+    }
+
+    var hasChanges: Bool {
+        enabled || smooth > 0.0001 || abs(texture - 0.65) > 0.0001 ||
+        abs(skinTone) > 0.0001 || darkCircles > 0.0001 || smileLines > 0.0001 ||
+        eyeBrighten > 0.0001 || teethWhiten > 0.0001 || faceSlim > 0.0001
+    }
+}
+
+/// Classical physical optical lens bokeh profiles.
+enum LensBokehProfile: String, CaseIterable, Identifiable, Codable, Sendable {
+    case summilux50
+    case noctilux50
+    case zeissBiotar
+    case zeissPlanar
+    case bubble
+    case standard
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .summilux50: "徕卡 Summilux"
+        case .noctilux50: "徕卡夜神"
+        case .zeissBiotar: "蔡司旋焦"
+        case .zeissPlanar: "蔡司 Planar"
+        case .bubble: "泡泡焦外"
+        case .standard: "标准多边形"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .summilux50: "Summilux"
+        case .noctilux50: "夜神"
+        case .zeissBiotar: "旋焦"
+        case .zeissPlanar: "Planar"
+        case .bubble: "泡泡"
+        case .standard: "标准"
+        }
+    }
+
+    var defaultCatEye: Float {
+        switch self {
+        case .summilux50: 0.42
+        case .noctilux50: 0.80
+        case .zeissBiotar: 0.72
+        case .zeissPlanar: 0.28
+        case .bubble: 0.20
+        case .standard: 0.12
+        }
+    }
+
+    var defaultSwirl: Float {
+        switch self {
+        case .summilux50: 0.14
+        case .noctilux50: 0.34
+        case .zeissBiotar: 0.88
+        case .zeissPlanar: 0.08
+        case .bubble: 0.16
+        case .standard: 0.0
+        }
+    }
+
+    var defaultHighlightBoost: Float {
+        switch self {
+        case .summilux50: 0.45
+        case .noctilux50: 0.65
+        case .zeissBiotar: 0.58
+        case .zeissPlanar: 0.35
+        case .bubble: 0.82
+        case .standard: 0.30
+        }
+    }
+
+    var defaultChromatic: Float {
+        switch self {
+        case .summilux50: 0.22
+        case .noctilux50: 0.42
+        case .zeissBiotar: 0.30
+        case .zeissPlanar: 0.15
+        case .bubble: 0.28
+        case .standard: 0.08
+        }
+    }
+
+    var bladeCount: Int {
+        switch self {
+        case .summilux50: 9
+        case .noctilux50: 11
+        case .zeissBiotar: 11
+        case .zeissPlanar: 9
+        case .bubble: 0      // smooth circular Trioplan soap-bubble bokeh
+        case .standard: 7
+        }
+    }
+
+    var bladeRoundness: Float {
+        switch self {
+        case .summilux50: 0.72
+        case .noctilux50: 0.85
+        case .zeissBiotar: 0.80
+        case .zeissPlanar: 0.60
+        case .bubble: 1.0
+        case .standard: 0.25
+        }
+    }
+
+    /// Negative = creamy Gaussian-weighted center; Positive = soap-bubble bright outer ring.
+    var sphericalRing: Float {
+        switch self {
+        case .summilux50: -0.45
+        case .noctilux50: -0.30
+        case .zeissBiotar: 0.32
+        case .zeissPlanar: -0.15
+        case .bubble: 0.92
+        case .standard: 0.0
+        }
+    }
+}
+
+/// Physical 16-bit linear optical lens bokeh parameters.
+struct BokehConfig: Equatable, Codable, Sendable {
+    var enabled: Bool = false
+    var lensProfile: LensBokehProfile = .summilux50
+    var aperture: Float = 1.4          // f/0.95 ... f/8.0
+    var focusX: Float = 0.5            // 0...1 normalized image X
+    var focusY: Float = 0.5            // 0...1 normalized image Y
+    var dofWidth: Float = 0.14         // 0.02...0.45
+    var catEye: Float = LensBokehProfile.summilux50.defaultCatEye
+    var swirl: Float = LensBokehProfile.summilux50.defaultSwirl
+    var highlightBoost: Float = LensBokehProfile.summilux50.defaultHighlightBoost
+    var chromatic: Float = LensBokehProfile.summilux50.defaultChromatic
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, lensProfile, aperture, focusX, focusY, dofWidth, catEye, swirl, highlightBoost, chromatic
+    }
+
+    init(
+        enabled: Bool = false,
+        lensProfile: LensBokehProfile = .summilux50,
+        aperture: Float = 1.4,
+        focusX: Float = 0.5,
+        focusY: Float = 0.5,
+        dofWidth: Float = 0.14,
+        catEye: Float? = nil,
+        swirl: Float? = nil,
+        highlightBoost: Float? = nil,
+        chromatic: Float? = nil
+    ) {
+        self.enabled = enabled
+        self.lensProfile = lensProfile
+        self.aperture = aperture
+        self.focusX = focusX
+        self.focusY = focusY
+        self.dofWidth = dofWidth
+        self.catEye = catEye ?? lensProfile.defaultCatEye
+        self.swirl = swirl ?? lensProfile.defaultSwirl
+        self.highlightBoost = highlightBoost ?? lensProfile.defaultHighlightBoost
+        self.chromatic = chromatic ?? lensProfile.defaultChromatic
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let profile = try c.decodeIfPresent(LensBokehProfile.self, forKey: .lensProfile) ?? .summilux50
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.lensProfile = profile
+        self.aperture = min(8.0, max(0.95, try c.decodeIfPresent(Float.self, forKey: .aperture) ?? 1.4))
+        self.focusX = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .focusX) ?? 0.5))
+        self.focusY = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .focusY) ?? 0.5))
+        self.dofWidth = min(0.45, max(0.02, try c.decodeIfPresent(Float.self, forKey: .dofWidth) ?? 0.14))
+        self.catEye = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .catEye) ?? profile.defaultCatEye))
+        self.swirl = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .swirl) ?? profile.defaultSwirl))
+        self.highlightBoost = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .highlightBoost) ?? profile.defaultHighlightBoost))
+        self.chromatic = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .chromatic) ?? profile.defaultChromatic))
+    }
+
+    mutating func applyProfileDefaults(_ profile: LensBokehProfile) {
+        lensProfile = profile
+        catEye = profile.defaultCatEye
+        swirl = profile.defaultSwirl
+        highlightBoost = profile.defaultHighlightBoost
+        chromatic = profile.defaultChromatic
+    }
+
+    var isActive: Bool {
+        enabled && aperture < 7.99
+    }
+
+    var hasChanges: Bool {
+        enabled || lensProfile != .summilux50 || abs(aperture - 1.4) > 0.01 ||
+        abs(focusX - 0.5) > 0.005 || abs(focusY - 0.5) > 0.005 ||
+        abs(dofWidth - 0.14) > 0.005 ||
+        abs(catEye - lensProfile.defaultCatEye) > 0.01 ||
+        abs(swirl - lensProfile.defaultSwirl) > 0.01 ||
+        abs(highlightBoost - lensProfile.defaultHighlightBoost) > 0.01 ||
+        abs(chromatic - lensProfile.defaultChromatic) > 0.01
     }
 }
 
@@ -54,6 +312,53 @@ struct Look: Equatable, Codable {
     var edgeSeed: Int64 = 0
     var denoise = DenoiseConfig()
     var perspective = PerspectiveConfig()
+    var portrait = PortraitConfig()
+    var bokeh = BokehConfig()
+
+    enum CodingKeys: String, CodingKey {
+        case strength, lightOn, colorOn, edgeOn, grainOn, grainID, grainIntensity, grainFormat, grainSize, grainSeed
+        case exposure, brightness, contrast, highlights, shadows, whites, blacks
+        case temperature, tint, hue, saturation, vibrance, curve
+        case edgeID, edgeIntensity, edgePosition, edgeSeed
+        case denoise, perspective, portrait, bokeh
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        strength = try c.decodeIfPresent(Int.self, forKey: .strength) ?? 100
+        lightOn = try c.decodeIfPresent(Bool.self, forKey: .lightOn) ?? true
+        colorOn = try c.decodeIfPresent(Bool.self, forKey: .colorOn) ?? true
+        edgeOn = try c.decodeIfPresent(Bool.self, forKey: .edgeOn) ?? false
+        grainOn = try c.decodeIfPresent(Bool.self, forKey: .grainOn) ?? false
+        grainID = try c.decodeIfPresent(String.self, forKey: .grainID) ?? ""
+        grainIntensity = try c.decodeIfPresent(Int.self, forKey: .grainIntensity) ?? 100
+        grainFormat = try c.decodeIfPresent(Int.self, forKey: .grainFormat) ?? 0
+        grainSize = try c.decodeIfPresent(Float.self, forKey: .grainSize) ?? 1
+        grainSeed = try c.decodeIfPresent(Int64.self, forKey: .grainSeed) ?? 17
+        exposure = try c.decodeIfPresent(Float.self, forKey: .exposure) ?? 0
+        brightness = try c.decodeIfPresent(Int.self, forKey: .brightness) ?? 0
+        contrast = try c.decodeIfPresent(Int.self, forKey: .contrast) ?? 0
+        highlights = try c.decodeIfPresent(Int.self, forKey: .highlights) ?? 0
+        shadows = try c.decodeIfPresent(Int.self, forKey: .shadows) ?? 0
+        whites = try c.decodeIfPresent(Int.self, forKey: .whites) ?? 0
+        blacks = try c.decodeIfPresent(Int.self, forKey: .blacks) ?? 0
+        temperature = try c.decodeIfPresent(Int.self, forKey: .temperature) ?? 0
+        tint = try c.decodeIfPresent(Int.self, forKey: .tint) ?? 0
+        hue = try c.decodeIfPresent(Int.self, forKey: .hue) ?? 0
+        saturation = try c.decodeIfPresent(Int.self, forKey: .saturation) ?? 0
+        vibrance = try c.decodeIfPresent(Int.self, forKey: .vibrance) ?? 0
+        curve = try c.decodeIfPresent(Int.self, forKey: .curve) ?? 0
+        edgeID = try c.decodeIfPresent(String.self, forKey: .edgeID) ?? ""
+        edgeIntensity = try c.decodeIfPresent(Int.self, forKey: .edgeIntensity) ?? 50
+        edgePosition = try c.decodeIfPresent(Int.self, forKey: .edgePosition) ?? 0
+        edgeSeed = try c.decodeIfPresent(Int64.self, forKey: .edgeSeed) ?? 0
+        denoise = try c.decodeIfPresent(DenoiseConfig.self, forKey: .denoise) ?? DenoiseConfig()
+        perspective = try c.decodeIfPresent(PerspectiveConfig.self, forKey: .perspective) ?? PerspectiveConfig()
+        portrait = try c.decodeIfPresent(PortraitConfig.self, forKey: .portrait) ?? PortraitConfig()
+        bokeh = try c.decodeIfPresent(BokehConfig.self, forKey: .bokeh) ?? BokehConfig()
+    }
 
     mutating func resetLight() {
         exposure = 0; brightness = 0; contrast = 0; highlights = 0; shadows = 0; whites = 0; blacks = 0; curve = 0
@@ -93,6 +398,12 @@ struct Look: Equatable, Codable {
     mutating func resetPerspective() {
         perspective = PerspectiveConfig()
     }
+    mutating func resetPortrait() {
+        portrait = PortraitConfig()
+    }
+    mutating func resetBokeh() {
+        bokeh = BokehConfig()
+    }
     mutating func resetAdjustments() {
         lightOn = true
         colorOn = true
@@ -101,6 +412,8 @@ struct Look: Equatable, Codable {
         resetEdge()
         resetDenoise()
         resetPerspective()
+        resetPortrait()
+        resetBokeh()
     }
 
     var hasLightChanges: Bool {
@@ -125,8 +438,15 @@ struct Look: Equatable, Codable {
     var hasPerspectiveChanges: Bool {
         perspective.appliesGeometry
     }
+    var hasPortraitChanges: Bool {
+        portrait.hasChanges
+    }
+    var hasBokehChanges: Bool {
+        bokeh.hasChanges
+    }
     var hasAnyAdjustChanges: Bool {
-        hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges || hasDenoiseChanges || hasPerspectiveChanges
+        hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges
+            || hasDenoiseChanges || hasPerspectiveChanges || hasPortraitChanges || hasBokehChanges
     }
 
     mutating func apply(from source: Look, modules: CopyModules) {
@@ -164,6 +484,8 @@ struct Look: Equatable, Codable {
             edgeSeed = source.edgeSeed
             denoise = source.denoise
             perspective = source.perspective
+            portrait = source.portrait
+            bokeh = source.bokeh
         }
     }
 }

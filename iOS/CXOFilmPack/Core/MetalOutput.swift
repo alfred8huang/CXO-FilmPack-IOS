@@ -99,7 +99,8 @@ final class MetalOutput: @unchecked Sendable {
           library: MTLLibrary? = nil) {
         let url = root.appendingPathComponent("films/output-cmm/widegamut-to-srgb.lcmsbin")
         guard let device = MTLCreateSystemDefaultDevice(),
-              let function = (library ?? device.makeDefaultLibrary())?.makeFunction(name: "cxoOutput"),
+              let resolvedLibrary = library ?? (try? device.makeDefaultLibrary(bundle: .main)) ?? device.makeDefaultLibrary(),
+              let function = resolvedLibrary.makeFunction(name: "cxoOutput"),
               let pipeline = try? device.makeComputePipelineState(function: function),
               let queue = device.makeCommandQueue(),
               let bytes = try? Data(contentsOf: url), bytes.count == 44 + 33*33*33*6,
@@ -111,7 +112,7 @@ final class MetalOutput: @unchecked Sendable {
               let out0 = device.makeBuffer(length: Self.limit*4, options: .storageModeShared),
               let out1 = device.makeBuffer(length: Self.limit*4, options: .storageModeShared)
         else { return nil }
-        filmPipeline = (library ?? device.makeDefaultLibrary())?.makeFunction(name: "cxoFilm").flatMap {
+        filmPipeline = resolvedLibrary.makeFunction(name: "cxoFilm").flatMap {
             try? device.makeComputePipelineState(function: $0)
         }
         self.pipeline = pipeline

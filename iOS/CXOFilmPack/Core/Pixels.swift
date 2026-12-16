@@ -14,6 +14,21 @@ import CxoShared
 import CxoRaw
 #endif
 
+enum RuntimeEnvironment {
+    /// True when running inside LiveContainer (guest binary loaded via `dlopen` into the host process).
+    /// Sideloaded LiveContainer hosts share memory with the host app, typically lack
+    /// `increased-memory-limit`, and are sensitive to static `libomp` worker threads.
+    static let isLiveContainer: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if env["LC_HOME_PATH"] != nil || env["LIVECONTAINER_RUNNING"] != nil || env["CXO_LIVECONTAINER"] == "1" {
+            return true
+        }
+        let bundlePath = Bundle.main.bundlePath.lowercased()
+        let execPath = (Bundle.main.executablePath ?? "").lowercased()
+        return bundlePath.contains("livecontainer") || execPath.contains("livecontainer")
+    }()
+}
+
 struct LinearRawMeta: Sendable {
     let sourceId: String
     let temperatureKelvin: Float
@@ -242,8 +257,12 @@ final class SourceImageBufferPool: @unchecked Sendable {
     }
 
     /// 16 GB devices get 256 MiB / 4 large buffers; <= 8 GB devices (e.g. iPad Pro 11" 3rd gen)
-    /// get 128 MiB / 2 large buffers to leave safe Jetsam headroom for full-resolution exports.
+    /// get 128 MiB / 2 large buffers; LiveContainer sideloaded hosts get 64 MiB / 1 buffer
+    /// to leave safe Jetsam headroom without the increased-memory-limit entitlement.
     static var defaultBudget: (maxBytes: Int, maxCount: Int) {
+        if RuntimeEnvironment.isLiveContainer {
+            return (64 * 1024 * 1024, 1)
+        }
         if ProcessInfo.processInfo.physicalMemory >= 12 * 1024 * 1024 * 1024 {
             return (256 * 1024 * 1024, 4)
         }
@@ -738,9 +757,9 @@ final class SourceImage: @unchecked Sendable {
         if isRaw {
             var librawError: Error?
             if cameraCache == nil {
-                if Int64(pixelSize.width) * Int64(pixelSize.height) > 50_000_000 {
-                    // Reclaim resident buffers on the serial RenderQueue before high-MP (61MP / 102MP)
-                    // LibRaw unpack + demosaic to maximize Jetsam headroom.
+                if RuntimeEnvironment.isLiveContainer || Int64(pixelSize.width) * Int64(pixelSize.height) > 50_000_000 {
+                    // Reclaim resident buffers on the serial RenderQueue before LibRaw unpack + demosaic
+                    // (always under LiveContainer's tighter sideloaded Jetsam ceiling, and for 61MP / 102MP RAWs).
                     SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
                 }
                 // decode_camera checks CFA and dimensions before unpack. Avoid opening the file twice.
@@ -958,6 +977,10 @@ final class SourceImage: @unchecked Sendable {
                     return scaled
                 }
             }
+        }
+
+        if RuntimeEnvironment.isLiveContainer && edge >= 1024 {
+            SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
         }
 
         let candidates: [CIRAWDecoderVersion] = autoreleasepool {

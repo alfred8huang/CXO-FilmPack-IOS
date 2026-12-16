@@ -5,6 +5,7 @@ import CxoShared
 private let curveTitles = ["线性", "柔和对比", "强对比", "哑光"]
 private let grainFormatTitles = ["35mm", "中画幅", "大画幅", "手动"]
 private let edgePositionTitles = ["全部", "左", "上", "右", "下"]
+let modelImportContentTypes: [UTType] = [.folder, .zip, .package, .item]
 
 struct PerspectiveAspectPreset: Identifiable {
     let id: String
@@ -32,7 +33,7 @@ struct PerspectiveAspectPreset: Identifiable {
 }
 
 extension PerspectiveConfig.Mode: CaseIterable, Identifiable {
-    static var allCases: [PerspectiveConfig.Mode] { [.off, .auto, .vertical, .horizontal, .full] }
+    static var allCases: [PerspectiveConfig.Mode] { [.off, .vertical, .horizontal, .auto, .manual, .full] }
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -40,6 +41,7 @@ extension PerspectiveConfig.Mode: CaseIterable, Identifiable {
         case .auto: "自动"
         case .vertical: "垂直"
         case .horizontal: "水平"
+        case .manual: "手动"
         case .full: "全向"
         }
     }
@@ -127,6 +129,7 @@ struct ColorSection: View {
 struct DenoiseSection: View {
     @Environment(EditorModel.self) private var model
     @State private var showSigmaControls = false
+    @State private var showModelImporter = false
 
     private var route: RawRoute { model.currentRawRoute }
     private var canEnable: Bool { route == .cameraRaw && model.hasAnyDenoiseModel }
@@ -169,13 +172,32 @@ struct DenoiseSection: View {
                 .padding(.vertical, 10)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             } else if !model.hasAnyDenoiseModel {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text("外挂 AI 降噪已暂停，不影响自动透视矫正与原有 CXO 胶片显影。")
+                    Text("外挂 AI 降噪已暂停，不影响光学虚化、人像精修、透视矫正与原有胶片显影。可将模型复制到「文件 → CXO FilmPack → Models」或直接导入。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isImportingModel {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            Text(model.isImportingModel ? "正在导入模型…" : "导入降噪模型（.mlpackage / .zip）")
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingModel)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
@@ -199,7 +221,7 @@ struct DenoiseSection: View {
                         .fixedSize()
 
                         Menu {
-                            ForEach(model.modelSpecs, id: \.id) { spec in
+                            ForEach(model.denoiseModelSpecs, id: \.id) { spec in
                                 let available = model.isDenoiseModelAvailable(spec.id)
                                 Button {
                                     m.look.denoise.model = spec.id
@@ -311,6 +333,356 @@ struct DenoiseSection: View {
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
         }
+        .fileImporter(
+            isPresented: $showModelImporter,
+            allowedContentTypes: modelImportContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                model.importModelFile(from: url)
+            }
+        }
+    }
+}
+
+struct PortraitSection: View {
+    @Environment(EditorModel.self) private var model
+
+    var body: some View {
+        @Bindable var m = model
+        let enablePortrait = {
+            if !model.look.portrait.enabled { model.look.portrait.enabled = true }
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Toggle(isOn: $m.look.portrait.enabled) {
+                    Text("人像精修").font(.subheadline.weight(.semibold))
+                }
+                .fixedSize()
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                        .font(.caption)
+                    Text("长按对比")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 32)
+                .background(
+                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                    model.showOriginal = $0
+                })
+
+                Button("重置") {
+                    model.look.resetPortrait()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                .font(.footnote)
+                .disabled(!model.look.hasPortraitChanges)
+            }
+
+            if m.look.portrait.enabled {
+                if model.currentPortraitFaceCount == 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.slash")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text("未检测到人脸，人像修容已旁路")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                ParamSlider(
+                    title: "高低频磨皮",
+                    value: Binding(
+                        get: { Double(model.look.portrait.smooth) },
+                        set: { model.look.portrait.smooth = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "肤质毛孔保留",
+                    value: Binding(
+                        get: { Double(model.look.portrait.texture) },
+                        set: { model.look.portrait.texture = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0.65,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "肤色提亮",
+                    value: Binding(
+                        get: { Double(model.look.portrait.skinTone) },
+                        set: { model.look.portrait.skinTone = Float($0); enablePortrait() }
+                    ),
+                    range: -1...1, step: 0.02, defaultValue: 0,
+                    format: { String(format: "%+d", Int(($0 * 100).rounded())) }
+                )
+                ParamSlider(
+                    title: "淡化黑眼圈",
+                    value: Binding(
+                        get: { Double(model.look.portrait.darkCircles) },
+                        set: { model.look.portrait.darkCircles = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "淡化法令纹",
+                    value: Binding(
+                        get: { Double(model.look.portrait.smileLines) },
+                        set: { model.look.portrait.smileLines = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "亮眼 / 眼神光",
+                    value: Binding(
+                        get: { Double(model.look.portrait.eyeBrighten) },
+                        set: { model.look.portrait.eyeBrighten = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "自然洁牙",
+                    value: Binding(
+                        get: { Double(model.look.portrait.teethWhiten) },
+                        set: { model.look.portrait.teethWhiten = Float($0); enablePortrait() }
+                    ),
+                    range: 0...1, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+                ParamSlider(
+                    title: "轻度瘦脸",
+                    value: Binding(
+                        get: { Double(model.look.portrait.faceSlim) },
+                        set: { model.look.portrait.faceSlim = Float($0); enablePortrait() }
+                    ),
+                    range: 0...0.35, step: 0.01, defaultValue: 0,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+struct BokehSection: View {
+    @Environment(EditorModel.self) private var model
+    @State private var showDepthImporter = false
+    @State private var showAdvancedOptics = false
+
+    var body: some View {
+        @Bindable var m = model
+        let enableBokeh = {
+            if !model.look.bokeh.enabled { model.look.bokeh.enabled = true }
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Toggle(isOn: $m.look.bokeh.enabled) {
+                    Text("物理光学虚化").font(.subheadline.weight(.semibold))
+                }
+                .fixedSize()
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                        .font(.caption)
+                    Text("长按对比")
+                        .font(.caption2.weight(.medium))
+                }
+                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 32)
+                .background(
+                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+                    model.showOriginal = $0
+                })
+
+                Button("重置") {
+                    model.look.resetBokeh()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                .font(.footnote)
+                .disabled(!model.look.hasBokehChanges)
+            }
+
+            if m.look.bokeh.enabled {
+                if let depthSource = model.currentDepthSource {
+                    HStack(spacing: 6) {
+                        Image(systemName: depthSource == .personSegmentation ? "person.fill.viewfinder" : "cube.fill")
+                            .font(.caption)
+                            .foregroundStyle(depthSource == .personSegmentation ? Color.orange : Color.accentColor)
+                        Text("深度来源：\(depthSource.displayLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                if !model.isDepthModelAvailable && model.currentDepthSource != .hardwareDisparity {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("未安装 AI 深度模型，当前将使用人像分割兜底。导入 DepthAnythingV2SmallF16 可解锁全场景真景深。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            showDepthImporter = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                if model.isImportingModel {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "square.and.arrow.down")
+                                }
+                                Text(model.isImportingModel ? "正在导入深度模型…" : "导入深度模型（.mlpackage / .zip）")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isImportingModel)
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 6)], spacing: 6) {
+                    ForEach(LensBokehProfile.allCases) { profile in
+                        let selected = m.look.bokeh.lensProfile == profile
+                        Button {
+                            var next = m.look.bokeh
+                            next.applyProfileDefaults(profile)
+                            next.enabled = true
+                            m.look.bokeh = next
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Text(profile.title)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .foregroundStyle(selected ? Color.black : Color.primary)
+                                .background(
+                                    selected ? Color.accentColor : Color.white.opacity(0.07),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                ParamSlider(
+                    title: "模拟光圈",
+                    value: Binding(
+                        get: { Double(model.look.bokeh.aperture) },
+                        set: { model.look.bokeh.aperture = Float($0); enableBokeh() }
+                    ),
+                    range: 0.95...8.0, step: 0.05, defaultValue: 1.4,
+                    format: { String(format: "f/%.2g", $0) }
+                )
+
+                ParamSlider(
+                    title: "焦平面景深",
+                    value: Binding(
+                        get: { Double(model.look.bokeh.dofWidth) },
+                        set: { model.look.bokeh.dofWidth = Float($0); enableBokeh() }
+                    ),
+                    range: 0.02...0.45, step: 0.01, defaultValue: 0.14,
+                    format: { "\(Int(($0 * 100).rounded()))%" }
+                )
+
+                DisclosureGroup(isExpanded: $showAdvancedOptics) {
+                    VStack(spacing: 4) {
+                        ParamSlider(
+                            title: "口径蚀（猫眼）",
+                            value: Binding(
+                                get: { Double(model.look.bokeh.catEye) },
+                                set: { model.look.bokeh.catEye = Float($0); enableBokeh() }
+                            ),
+                            range: 0...1, step: 0.01, defaultValue: Double(m.look.bokeh.lensProfile.defaultCatEye),
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+                        ParamSlider(
+                            title: "旋焦",
+                            value: Binding(
+                                get: { Double(model.look.bokeh.swirl) },
+                                set: { model.look.bokeh.swirl = Float($0); enableBokeh() }
+                            ),
+                            range: 0...1, step: 0.01, defaultValue: Double(m.look.bokeh.lensProfile.defaultSwirl),
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+                        ParamSlider(
+                            title: "高光光斑保护",
+                            value: Binding(
+                                get: { Double(model.look.bokeh.highlightBoost) },
+                                set: { model.look.bokeh.highlightBoost = Float($0); enableBokeh() }
+                            ),
+                            range: 0...1, step: 0.01, defaultValue: Double(m.look.bokeh.lensProfile.defaultHighlightBoost),
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+                        ParamSlider(
+                            title: "轴向色散 LoCA",
+                            value: Binding(
+                                get: { Double(model.look.bokeh.chromatic) },
+                                set: { model.look.bokeh.chromatic = Float($0); enableBokeh() }
+                            ),
+                            range: 0...1, step: 0.01, defaultValue: Double(m.look.bokeh.lensProfile.defaultChromatic),
+                            format: { "\(Int(($0 * 100).rounded()))%" }
+                        )
+                    }
+                    .padding(.top, 4)
+                } label: {
+                    Text("镜头光学特性微调").font(.footnote.weight(.medium))
+                }
+                .tint(.secondary)
+
+                Text(String(
+                    format: "轻点画布可重设对焦点（当前 %.0f%%, %.0f%%）",
+                    m.look.bokeh.focusX * 100,
+                    m.look.bokeh.focusY * 100
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .fileImporter(
+            isPresented: $showDepthImporter,
+            allowedContentTypes: modelImportContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                model.importModelFile(from: url)
+            }
+        }
     }
 }
 
@@ -321,8 +693,15 @@ struct CompositionEntryCard: View {
         let p = model.look.perspective
         if !p.appliesGeometry { return "未调整" }
         var parts: [String] = []
-        if p.correctsPerspective && (p.mode != .full || p.manual_pitch != 0 || p.manual_roll != 0 || p.manual_yaw != 0) {
-            parts.append("透视 \(p.mode.title) \(Int((p.strength * 100).rounded()))%")
+        if p.correctsPerspective && (p.mode != .full || p.hasManualAngles) {
+            if p.mode == .manual {
+                parts.append("透视 手动")
+            } else {
+                parts.append("透视 \(p.mode.title) \(Int((p.strength * 100).rounded()))%")
+            }
+        }
+        if p.normalizedQuarterTurns != 0 {
+            parts.append("\(p.normalizedQuarterTurns * 90)°")
         }
         if abs(p.rotation_deg) > 0.05 {
             parts.append(String(format: "旋转 %+.1f°", p.rotation_deg))
@@ -371,6 +750,9 @@ struct CustomizeView: View {
             GroupHeader("构图与降噪")
             CompositionEntryCard()
             DenoiseSection()
+            GroupHeader("人像与光学虚化")
+            PortraitSection()
+            BokehSection()
             GroupHeader("显影")
             LightSection()
             ColorSection()
@@ -919,6 +1301,7 @@ struct SettingsView: View {
     @Environment(EditorModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var confirmClearLibrary = false
+    @State private var showModelImporter = false
     @State private var storageText = ""
     @State private var storageBytes: Int64 = 0
     @State private var isLoadingStorage = false
@@ -1015,15 +1398,60 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(model.modelSpecs, id: \.id) { spec in
-                            let installed = model.isDenoiseModelAvailable(spec.id)
-                            LabeledContent(model.denoiseModelDisplayName(spec.id)) {
-                                Text(installed ? "已内置" : "未安装")
-                                    .foregroundStyle(installed ? Color.green : Color.secondary)
+                            let source = model.modelSource(spec.id)
+                            let sizeBytes = model.modelSizes[spec.id]
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.modelDisplayName(spec.id))
+                                        .font(.subheadline)
+                                    HStack(spacing: 6) {
+                                        Text(spec.isDepthModel ? "光学深度" : "AI 降噪")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if let sizeBytes, source == .external {
+                                            Text("· \(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                Spacer()
+                                Text(source.displayLabel)
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(source.isInstalled ? Color.green : Color.secondary)
+                                if source == .external {
+                                    Button(role: .destructive) {
+                                        model.deleteExternalModel(spec)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.footnote)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("删除外置模型 \(model.modelDisplayName(spec.id))")
+                                }
                             }
                         }
                     }
-                } header: { Text("AI 降噪模型") } footer: {
-                    Text("仅标准相机 RAW 启用外挂 AI 降噪；RAW 9（ProRAW / Indigo）保持端侧直通旁路。")
+
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            if model.isImportingModel {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            Text(model.isImportingModel ? "正在导入模型…" : "导入外置模型（.mlpackage / .zip）")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(minHeight: 44)
+                    }
+                    .disabled(model.isImportingModel)
+                } header: { Text("AI 模型") } footer: {
+                    Text("优先检索「文件 → 我的 iPhone/iPad → CXO FilmPack → Models」中的外置模型，其次检索包内模型。仅标准相机 RAW 启用外挂 AI 降噪；光学虚化支持硬件视差、Depth Anything V2 深度模型与人像分割三路回退。")
                 }
                 Section("关于") {
                     #if canImport(CxoRaw)
@@ -1058,6 +1486,15 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("会清除应用内缓存的副本和所有未导出的调色记录，不会删除原相册或文件里的原图。")
+            }
+            .fileImporter(
+                isPresented: $showModelImporter,
+                allowedContentTypes: modelImportContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    model.importModelFile(from: url)
+                }
             }
         }
     }

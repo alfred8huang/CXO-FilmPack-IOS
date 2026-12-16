@@ -6,23 +6,38 @@ import simd
 struct PhotoOptions {
   var denoise = DenoiseConfig()
   var perspective = PerspectiveConfig()
+  var bokeh = BokehConfig()
+  var portrait = PortraitConfig()
+  var interactiveQuality = false
   var models = Bundle.main.bundleURL.appendingPathComponent("Assets")
+  var sourceURL: URL? = nil
+  var sourceProperties: [String: Any] = [:]
   var iso: Float = 100
   var mm: Double = 35
   var fallback: PerspectiveSolver? = nil
+  var cachedPose: Pose? = nil
+  var cachedDepthMap: DepthMapData? = nil
+  var cachedPortraitAnalysis: PortraitFaceAnalysis? = nil
   var progress: ((String, Double) -> Void)? = nil
   var analyzed: ((Pose) -> Void)? = nil
+  var onDepthEstimated: ((DepthMapData) -> Void)? = nil
+  var onPortraitAnalyzed: ((PortraitFaceAnalysis) -> Void)? = nil
 
   mutating func readExif(_ source: SourceImage) {
+    sourceURL = source.url
+    sourceProperties = source.properties
     guard let exif = source.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
     else { return }
     iso =
       (exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 100
     mm = (exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? NSNumber)?.doubleValue ?? 35
   }
+
   func enabled(camera: Bool, interactive: Bool) -> Bool {
     denoise.active(camera: camera, interactive: interactive)
       || perspective.appliesGeometry
+      || bokeh.isActive
+      || portrait.isActive
   }
 }
 
@@ -40,7 +55,7 @@ enum PhotoBackend {
   }
 
   // RAW film cores all finish with the same rational transfer. Undo it
-  // for geometric filtering, then restore the encoded domain for grain/ICC.
+  // for geometric filtering, then restore the encoded domain for portrait/grain/ICC.
   static func transfer(_ a: RGB, inverse: Bool) -> RGB {
     let lo = simd_reduce_min(a)
     let hi = simd_reduce_max(a)
@@ -60,6 +75,12 @@ enum PhotoBackend {
     return out
   }
 
+  /// Unified 5-stage render pipeline across Camera RAW / ProRAW / Indigo DNG / standard images:
+  /// 1. External AI Denoise (Camera RAW only, bypassing ProRAW/Indigo)
+  /// 2. Physical Optical Lens Bokeh (16-bit linear space, before tone mapping)
+  /// 3. Film Development & Geometric Perspective
+  /// 4. Portrait High/Low-Frequency Retouch & Facial Refinement (after tone/geometry, before grain)
+  /// 5. Film Grain + Edge Light Leak
   static func render(
     _ src: PixelBuffer, _ runtime: FilmRuntime, _ film: FilmEntry?, _ look: Look,
     _ o: PhotoOptions, _ interactive: Bool, _ ticket: RenderTicket
@@ -79,31 +100,154 @@ enum PhotoBackend {
     let band = max(1, min(96, 262144 / w))
     let raw = src.cameraRaw != nil || src.linearRaw != nil
     let geometry = o.perspective.appliesGeometry
+    let bokehActive = o.bokeh.isActive
+    let portraitActive = o.portrait.isActive
     var f = try LinearFrame(w, h)
-    let bytes: Data
-    if src.cacheBacked, let raw = src.cameraRaw {
-      bytes = try Data(contentsOf: raw.cacheURL, options: .alwaysMapped)
+    let rawBytes: Data
+    if src.cacheBacked, let rawSource = src.cameraRaw {
+      rawBytes = try Data(contentsOf: rawSource.cacheURL, options: .alwaysMapped)
     } else {
-      bytes = src.data
+      rawBytes = src.data
     }
     let pitch = src.cacheBacked ? 6 : src.bytesPerPixel
-    guard bytes.count >= w * h * pitch else { throw HookError.invalid }
-    try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
-      var codes = [UInt16](repeating: 0, count: raw ? w * band * 3 : 0)
-      for top in stride(from: 0, to: h, by: band) {
-        try report(raw ? "capture" : "film", Double(top) / Double(h))
-        let rows = min(band, h - top)
-        let pixels = w * rows
-        let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * w * pitch))
-        if raw {
+    guard rawBytes.count >= w * h * pitch else { throw HookError.invalid }
+
+    if raw {
+      // Capture linear scene-referred RAW into `f`.
+      try rawBytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+        var codes = [UInt16](repeating: 0, count: w * band * 3)
+        for top in stride(from: 0, to: h, by: band) {
+          try report("capture", Double(top) / Double(h))
+          let rows = min(band, h - top)
+          let pixels = w * rows
+          let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * w * pitch))
           try codes.withUnsafeMutableBytes { dst in
             try hook.capture(
               input: ptr, stride: Int32(pitch), linear: src.isFloat, top: Int32(top),
               rows: Int32(rows), dest: dst.baseAddress!)
           }
           for i in 0..<pixels * 3 { f.data[top * w * 3 + i] = Float(codes[i]) / 32767 }
+        }
+      }
+
+      // Stage 1: External AI Denoise (Camera RAW only, `supportsAIDenoise` bypasses ProRAW/Indigo).
+      f = try Noise.apply(
+        f, o.denoise, camera: src.supportsAIDenoise, interactive: interactive, iso: o.iso,
+        model: { try CoreTile(o.models, o.denoise.model) }, progress: { try report("denoise", $0) })
+
+      // Stage 2: Physical Optical Lens Bokeh in 16-bit linear space BEFORE film tone-mapping.
+      if bokehActive {
+        try report("depth", 0)
+        let depth: DepthMapData
+        if let cached = o.cachedDepthMap {
+          depth = cached
         } else {
-          // The display plan develops RGB8/RGB16 into its native output color space.
+          depth = LensBokeh.estimateDepth(
+            frame: f,
+            isLinearRaw: true,
+            sourceURL: o.sourceURL,
+            sourceProperties: o.sourceProperties,
+            modelsRoot: o.models,
+            interactive: o.interactiveQuality
+          )
+          o.onDepthEstimated?(depth)
+        }
+        try report("depth", 1)
+        f = try LensBokeh.apply(
+          f,
+          config: o.bokeh,
+          depth: depth,
+          interactive: o.interactiveQuality,
+          progress: { try report("bokeh", $0) }
+        )
+      }
+
+      // Stage 3a: Film development.
+      for top in stride(from: 0, to: h, by: band) {
+        try report("film", Double(top) / Double(h))
+        let n = min(band, h - top) * w
+        try hook.filmBand(buffer: f.data.advanced(by: top * w * 3), count: Int32(n))
+        if geometry { for i in top * w..<top * w + n { f[i] = transfer(f[i], inverse: true) } }
+      }
+    } else {
+      // Display RGB path (Indigo Adobe SDR 16-bit sRGB + JPEG/HEIC/PNG).
+      // Stage 2: When Bokeh is active, linearize sRGB -> apply linear-light optical bokeh -> re-encode sRGB before film dev.
+      var filmInputBytes = rawBytes
+      if bokehActive {
+        var linearSrc = try LinearFrame(w, h)
+        rawBytes.withUnsafeBytes { input in
+          if src.is16 {
+            let p = input.bindMemory(to: UInt16.self)
+            for i in 0..<(w * h) {
+              linearSrc.data[i * 3] = LensBokeh.sRGBToLinear(Float(p[i * 4]) / 65535.0)
+              linearSrc.data[i * 3 + 1] = LensBokeh.sRGBToLinear(Float(p[i * 4 + 1]) / 65535.0)
+              linearSrc.data[i * 3 + 2] = LensBokeh.sRGBToLinear(Float(p[i * 4 + 2]) / 65535.0)
+            }
+          } else {
+            let p = input.bindMemory(to: UInt8.self)
+            for i in 0..<(w * h) {
+              linearSrc.data[i * 3] = LensBokeh.sRGBToLinear(Float(p[i * 4]) / 255.0)
+              linearSrc.data[i * 3 + 1] = LensBokeh.sRGBToLinear(Float(p[i * 4 + 1]) / 255.0)
+              linearSrc.data[i * 3 + 2] = LensBokeh.sRGBToLinear(Float(p[i * 4 + 2]) / 255.0)
+            }
+          }
+        }
+
+        try report("depth", 0)
+        let depth: DepthMapData
+        if let cached = o.cachedDepthMap {
+          depth = cached
+        } else {
+          depth = LensBokeh.estimateDepth(
+            frame: linearSrc,
+            isLinearRaw: false,
+            sourceURL: o.sourceURL,
+            sourceProperties: o.sourceProperties,
+            modelsRoot: o.models,
+            interactive: o.interactiveQuality
+          )
+          o.onDepthEstimated?(depth)
+        }
+        try report("depth", 1)
+
+        linearSrc = try LensBokeh.apply(
+          linearSrc,
+          config: o.bokeh,
+          depth: depth,
+          interactive: o.interactiveQuality,
+          progress: { try report("bokeh", $0) }
+        )
+
+        var encoded = PixelBuffer.fileBackedBitmap(count: w * h * pitch) ?? Data(count: w * h * pitch)
+        encoded.withUnsafeMutableBytes { out in
+          if src.is16 {
+            let p = out.bindMemory(to: UInt16.self)
+            for i in 0..<(w * h) {
+              p[i * 4] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3]) * 65535.0).rounded()))))
+              p[i * 4 + 1] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 1]) * 65535.0).rounded()))))
+              p[i * 4 + 2] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 2]) * 65535.0).rounded()))))
+              p[i * 4 + 3] = 65535
+            }
+          } else {
+            let p = out.bindMemory(to: UInt8.self)
+            for i in 0..<(w * h) {
+              p[i * 4] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3]) * 255.0).rounded()))))
+              p[i * 4 + 1] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 1]) * 255.0).rounded()))))
+              p[i * 4 + 2] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 2]) * 255.0).rounded()))))
+              p[i * 4 + 3] = 255
+            }
+          }
+        }
+        filmInputBytes = encoded
+      }
+
+      // Stage 3a: Film development into native output color space.
+      try filmInputBytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+        for top in stride(from: 0, to: h, by: band) {
+          try report("film", Double(top) / Double(h))
+          let rows = min(band, h - top)
+          let pixels = w * rows
+          let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * w * pitch))
           try IosBridgeKt.rawTile(
             job: job, input: ptr, inputBytes: Int32(pixels * pitch), channels: 4,
             linear: false, top: Int32(top), rows: Int32(rows), wide: true, preFilm: false,
@@ -111,31 +255,66 @@ enum PhotoBackend {
         }
       }
     }
-    if raw {
-      f = try Noise.apply(
-        f, o.denoise, camera: src.supportsAIDenoise, interactive: interactive, iso: o.iso,
-        model: { try CoreTile(o.models, o.denoise.model) }, progress: { try report("denoise", $0) })
-      for top in stride(from: 0, to: h, by: band) {
-        try report("film", Double(top) / Double(h))
-        let n = min(band, h - top) * w
-        try hook.filmBand(buffer: f.data.advanced(by: top * w * 3), count: Int32(n))
-        if geometry { for i in top * w..<top * w + n { f[i] = transfer(f[i], inverse: true) } }
-      }
-    }
+
+    // Stage 3b: Geometric Perspective Warp.
     var warp: Warp?
     if geometry {
       let pose: Pose
-      if o.perspective.correctsPerspective {
-        try report("analysis", 0)
-        pose = try analyze(f, mm: o.mm, fallback: o.fallback)
-        o.analyzed?(pose)
+      if o.perspective.needsPoseAnalysis {
+        if var cached = o.cachedPose {
+          cached.focal_length_px = focalLength(f, mm: o.mm)
+          pose = cached
+        } else {
+          try report("analysis", 0)
+          pose = try analyze(f, mm: o.mm, fallback: o.fallback)
+          o.analyzed?(pose)
+        }
       } else {
         pose = Pose(focal_length_px: focalLength(f, mm: o.mm))
       }
       warp = try Warp(f, pose, o.perspective)
     }
-    let width = warp?.w ?? w
-    let height = warp?.h ?? h
+
+    // When Portrait retouch is active alongside geometry, materialize the warped frame now so Portrait
+    // operates cleanly in post-geometry, post-film perceptual space BEFORE grain & edge.
+    if let activeWarp = warp, portraitActive {
+      let warpedFrame = try LinearFrame(activeWarp.w, activeWarp.h)
+      for y in 0..<activeWarp.h {
+        if y % 64 == 0 { try report("geometry", Double(y) / Double(activeWarp.h)) }
+        for x in 0..<activeWarp.w {
+          let sample = activeWarp.sample(f, x, y)
+          warpedFrame[y * activeWarp.w + x] = raw ? transfer(sample, inverse: false) : sample
+        }
+      }
+      f = warpedFrame
+      warp = nil
+    }
+
+    // Stage 4: Portrait High/Low-Frequency Retouch & Facial Refinement (AFTER film dev/geometry, BEFORE grain).
+    if portraitActive {
+      let geoKey = PortraitGeometryKey(width: f.w, height: f.h, perspective: o.perspective)
+      let analysis: PortraitFaceAnalysis
+      if let cached = o.cachedPortraitAnalysis, cached.geometryKey == geoKey {
+        analysis = cached
+      } else {
+        try report("portrait_detect", 0)
+        analysis = PortraitRetouch.detectFaces(in: f, geometryKey: geoKey)
+        o.onPortraitAnalyzed?(analysis)
+        try report("portrait_detect", 1)
+      }
+      if !analysis.faces.isEmpty {
+        f = try PortraitRetouch.apply(
+          f,
+          config: o.portrait,
+          analysis: analysis,
+          progress: { try report("portrait", $0) }
+        )
+      }
+    }
+
+    // Stage 5: Film Grain + Edge Light Leak (always sits naturally above skin & optical bokeh).
+    let width = warp?.w ?? f.w
+    let height = warp?.h ?? f.h
     var id = look.grainID
     if id.isEmpty, let film, !runtime.grainIdentifiers.contains(film.token) {
       id = runtime.grainIdentifiers.first ?? ""
@@ -175,7 +354,7 @@ enum PhotoBackend {
           }
           try scratch.withUnsafeMutableBytes { try finish($0.baseAddress!) }
         } else {
-          try finish(f.data.advanced(by: top * w * 3))
+          try finish(f.data.advanced(by: top * f.w * 3))
         }
       }
     }

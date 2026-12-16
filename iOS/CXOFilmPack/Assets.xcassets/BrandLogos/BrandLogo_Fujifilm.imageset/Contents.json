@@ -1,0 +1,13 @@
+{
+  "images": [
+    {
+      "filename": "BrandLogo_Fujifilm.png",
+      "idiom": "universal",
+      "scale": "3x"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

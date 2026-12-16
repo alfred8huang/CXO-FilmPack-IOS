@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -260,10 +262,14 @@ extern "C" int cxo_raw_probe(const char *path) {
     int w, h;
     return cxo_raw_probe_size(path, &w, &h);
 }
+namespace {
+std::mutex g_libraw_mutex;
+}
 extern "C" int cxo_raw_probe_size(const char *path, int *w, int *h) {
     if (!path || !w || !h) return 0;
     *w = *h = 0;
     try {
+        std::lock_guard<std::mutex> guard(g_libraw_mutex);
         // LibRaw is ~750KB; secondary threads only have 512KB of stack, so it must live on the heap.
         auto holder = std::make_unique<LibRaw>(); LibRaw &raw = *holder;
         raw.imgdata.rawparams.max_raw_memory_mb = 1280;
@@ -293,6 +299,7 @@ extern "C" int cxo_raw_decode_cancellable(const char *in, const char *out, cxo_r
     if (err && errLen > 0) err[0] = 0;
     try {
         if (!in || !out || !info || !strcmp(in, out)) throw std::runtime_error("Invalid RAW cache path");
+        std::lock_guard<std::mutex> guard(g_libraw_mutex);
         *info = {};
         auto holder = std::make_unique<CameraRaw>(); CameraRaw &raw = *holder;   // heap: see cxo_raw_probe
         footprint.checkCancellation();
@@ -307,7 +314,16 @@ extern "C" int cxo_raw_decode_cancellable(const char *in, const char *out, cxo_r
         // Keep LibRaw's default user_flip: cache pixels are already in display orientation.
 #ifdef LIBRAW_FORCE_OPENMP
         omp_set_dynamic(0);
-        omp_set_num_threads(3);
+        const char *lcEnv = std::getenv("CXO_LIVECONTAINER");
+        const char *ompThreadsEnv = std::getenv("OMP_NUM_THREADS");
+        int threads = 3;
+        if (lcEnv && lcEnv[0] == '1') {
+            threads = 1;
+        } else if (ompThreadsEnv && ompThreadsEnv[0] != '\0') {
+            int parsed = std::atoi(ompThreadsEnv);
+            if (parsed >= 1 && parsed <= 4) threads = parsed;
+        }
+        omp_set_num_threads(threads);
 #endif
         check(CXO_TIMED("open_file", raw.open_file(in)), "RAW metadata");
         const auto sizes = raw.imgdata.sizes;

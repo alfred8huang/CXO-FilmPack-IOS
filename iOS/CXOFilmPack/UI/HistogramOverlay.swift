@@ -97,8 +97,11 @@ struct HistogramOverlay: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
         .frame(width: 120, height: 50)
-        .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .glass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+        )
         .allowsHitTesting(false)
         .task(id: sampleKey) {
             guard let img = image else { data = nil; return }

@@ -34,57 +34,78 @@ struct PadLayout: View {
     }
 
     var body: some View {
-        ZStack {
-            PhotoCanvas(originalBadgeAlignment: .topLeading, originalBadgeTopPadding: showHistogram ? 128 : 68)
-            VStack(spacing: 0) {
-                topBar
+        GeometryReader { geo in
+            let topPad = LayoutSafeClearance.top(safeAreaTop: geo.safeAreaInsets.top, isPad: true, breathingRoom: 8)
+            let bottomPad = LayoutSafeClearance.bottom(safeAreaBottom: geo.safeAreaInsets.bottom, isPad: true, defaultPadding: 8)
 
-                HStack(alignment: .top, spacing: 8) {
-                    if showHistogram {
-                        HistogramOverlay(image: histogramImage, sampleKey: histogramKey)
-                            .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+            ZStack {
+                PhotoCanvas(
+                    originalBadgeAlignment: .topLeading,
+                    originalBadgeTopPadding: topPad + (showHistogram ? 116 : 56)
+                )
+                VStack(spacing: 0) {
+                    topBar
+                        .padding(.top, topPad)
+
+                    HStack(alignment: .top, spacing: 8) {
+                        if showHistogram {
+                            HistogramOverlay(image: histogramImage, sampleKey: histogramKey)
+                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                        }
+                        Spacer(minLength: 0)
                     }
+                    .padding(.top, 8)
+
+                    if model.importProgress != nil || !suppressMessageToast {
+                        MessageToast().padding(.trailing, rightInset).padding(.top, 6)
+                    }
+
                     Spacer(minLength: 0)
+
+                    HStack {
+                        RenderStatusBar()
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.trailing, rightInset)
+                    .padding(.bottom, 8)
+
+                    if showStrip {
+                        PhotoStrip(height: 76, cornerRadius: 16)
+                            .padding(12)
+                            .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                            .padding(.trailing, rightInset)
+                            .padding(.bottom, bottomPad)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-                .padding(.top, 8)
+                .padding(.horizontal, 16)
 
-                if model.importProgress != nil || !suppressMessageToast {
-                    MessageToast().padding(.trailing, rightInset).padding(.top, 6)
-                }
-
-                Spacer(minLength: 0)
-
-                HStack {
-                    RenderStatusBar()
+                HStack(alignment: .center, spacing: 12) {
                     Spacer(minLength: 0)
+                    if showPanel { panel.transition(.move(edge: .trailing).combined(with: .opacity)) }
                 }
-                .padding(.trailing, rightInset)
-                .padding(.bottom, 8)
-
-                if showStrip {
-                    PhotoStrip(height: 76)
-                        .padding(12)
-                        .glass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-                        .padding(.trailing, rightInset)
-                        .padding(.bottom, 8)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                .padding(.trailing, 16)
+                .padding(.top, topPad + 56)
+                .padding(.bottom, showStrip ? (bottomPad + 112) : (bottomPad + 8))
             }
-            .padding(.horizontal, 16)
-
-            HStack(alignment: .center, spacing: 12) {
-                Spacer(minLength: 0)
-                if showPanel { panel.transition(.move(edge: .trailing).combined(with: .opacity)) }
-            }
-            .padding(.trailing, 16)
-            .padding(.top, 76).padding(.bottom, showStrip ? 150 : 24)
         }
+
         .onChange(of: model.photosPanelRequest) { _, _ in
             tab = .photos
             showPanel = true
         }
         .onChange(of: tab) { _, newTab in
-            if newTab != .photos && model.sheet != .export { model.clearSelection() }
+            if newTab != .photos && !model.isPhotoGridMode && model.sheet != .export { model.clearSelection() }
+            model.isBokehFocusTapActive = (newTab == .customize && model.look.bokeh.enabled)
+        }
+        .onChange(of: model.look.bokeh.enabled) { _, enabled in
+            model.isBokehFocusTapActive = (tab == .customize && enabled)
+        }
+        .onAppear {
+            model.isBokehFocusTapActive = (tab == .customize && model.look.bokeh.enabled)
+        }
+        .onDisappear {
+            model.isBokehFocusTapActive = false
         }
         .animation(.smooth(duration: 0.25), value: showPanel)
         .animation(.smooth(duration: 0.25), value: showStrip)
@@ -100,20 +121,36 @@ struct PadLayout: View {
             return model.currentPhoto?.source.isRaw == true ? "\(base) · RAW" : base
         }()
 
-        return GlassGroup {
-            HStack(spacing: 10) {
+        return GlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
                 OpenMenu()
-                Spacer(minLength: 0)
-                HStack(spacing: 10) {
-                    Text(model.selectedFilm?.name ?? "CXO FilmPack").font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text("\(model.look.strength)%").font(.footnote).foregroundStyle(Color.accentColor).monospacedDigit()
+                GlassIconButton(systemName: "square.grid.2x2") { model.openFullScreenPhotoGrid() }
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Text(model.selectedFilm?.name ?? "CXO FilmPack")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text("\(model.look.strength)%")
+                        .font(.footnote)
+                        .foregroundStyle(Color.accentColor)
+                        .monospacedDigit()
+                        .fixedSize()
                     if !indexBadge.isEmpty {
-                        Text(indexBadge).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        Text(indexBadge)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize()
                     }
-                    if model.isRendering { ProgressView().controlSize(.mini) }
+                    if model.renderStatus == .rendering {
+                        ProgressView().controlSize(.mini)
+                    }
                 }
-                .padding(.horizontal, 18).frame(height: 44).glass()
-                Spacer(minLength: 0)
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .glass()
+                .layoutPriority(-1)
+                Spacer(minLength: 8)
                 GlassIconButton(systemName: showStrip ? "rectangle.bottomhalf.inset.filled" : "rectangle") { showStrip.toggle() }
                 GlassIconButton(systemName: "crop.rotate", prominent: model.look.hasPerspectiveChanges) { model.enterCompositionMode() }
                 CompareButton()
@@ -221,10 +258,10 @@ struct PadLayout: View {
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(isFavorite ? Color.accentColor : Color.primary)
                             .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.1), in: Circle())
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .glass(in: Circle(), interactive: true)
                 }
             }
             CompactParamSlider(
@@ -261,7 +298,10 @@ struct PadLayout: View {
                 }
                 .scrollIndicators(.hidden)
             case .photos:
-                PhotoGridPanel(minTile: 88) {
+                PhotoGridPanel(
+                    minTile: 88,
+                    onExpand: { model.openFullScreenPhotoGrid(preserveSelection: true) }
+                ) {
                     tab = .films
                     model.clearSelection()
                 }

@@ -66,6 +66,8 @@ struct Photo: Identifiable {
     var filmID: String
     var stripImage: UIImage?         // small render with this photo's look
     var analyzedPose: Pose?          // latest perspective pose estimated by backend
+    var depthMap: DepthMapData?      // cached 3-path depth map for optical lens bokeh
+    var portraitAnalysis: PortraitFaceAnalysis? // cached Vision face landmarks for portrait retouch
     var sheetVertical = false        // contact sheet: stay upright (centre-cropped) instead of turning into the window
     var sheetCrop = SheetCrop()      // contact sheet: the user's framing
 
@@ -158,7 +160,7 @@ final class EditorModel {
     var look = Look() {
         didSet { if !isSwitching, look != oldValue {
             commit()
-            scheduleRender(interactive: currentRawRoute != .standard && look.isRawAdjustment(from: oldValue))
+            scheduleRender(interactive: true)
         } }
     }
 
@@ -180,7 +182,7 @@ final class EditorModel {
         }
     }
     var sheet: SheetKind? {
-        didSet { if sheet != .photos && sheet != .export && sheet != .contactSheet { clearSelection() } }   // selection only lives with the grid / export sheets
+        didSet { if !isPhotoGridMode && sheet != .photos && sheet != .export && sheet != .contactSheet { clearSelection() } }   // selection only lives with the grid / export sheets
     }
     var showPhotoPicker = false
 
@@ -220,21 +222,32 @@ final class EditorModel {
     var exportSignature: String? = nil
     var clipboard: SettingsClipboard?
 
-    // AI denoise model inventory & perspective analysis state
-    let modelsDirectory = Bundle.main.bundleURL.appendingPathComponent("Assets")
+    // AI model inventory (external Documents/Models > Bundle/Assets), perspective, bokeh & portrait caches
+    let modelsDirectory = ModelSpec.bundledModelsDirectory
+    let externalModelsDirectory = ModelSpec.externalModelsDirectory
     var modelSpecs: [ModelSpec] = []
     var modelInventory: [String: Bool] = [:]
+    var modelStatuses: [String: ModelSource] = [:]
+    var modelSizes: [String: Int64] = [:]
     var modelInventoryError: String? = nil
+    var isImportingModel = false
     var currentPose: Pose? = nil
+    var currentDepthSource: DepthSourceKind? = nil
+    var currentPortraitFaceCount: Int? = nil
+    var isBokehFocusTapActive = false
+    var focusIndicatorPoint: CGPoint? = nil
 
     // Full-screen composition mode (crop + auto perspective)
     var isCompositionMode = false
     @ObservationIgnored private var compositionSnapshot: PerspectiveConfig? = nil
 
+    // Full-screen Apple Photos-style large photo grid
+    var isPhotoGridMode = false
+
     // Multi-select (batch apply settings / batch export)
     var selection: Set<UUID> = []
     var lastBatch: BatchUndo?
-    var photosPanelRequest = 0       // iPad: asks the side panel to switch to the photo grid
+    var photosPanelRequest = 0       // iPad: asks the side panel to switch to the compact photo grid
 
     // Session persistence health & recovery state
     var sessionReady = false
@@ -258,7 +271,10 @@ final class EditorModel {
     }
 
     @ObservationIgnored private var messageTask: Task<Void, Never>?
+    @ObservationIgnored private var focusIndicatorTask: Task<Void, Never>?
+    @ObservationIgnored private var settledBokehTask: Task<Void, Never>?
     @ObservationIgnored private var renderStatusTask: Task<Void, Never>?
+    @ObservationIgnored private var renderIndicatorTask: Task<Void, Never>?
     @ObservationIgnored private var saveSessionTask: Task<Void, Never>?
     @ObservationIgnored private var restoreSessionTask: Task<Void, Never>?
     @ObservationIgnored private var retryUnreadableTask: Task<Void, Never>?
@@ -335,6 +351,11 @@ final class EditorModel {
 
     func handleMemoryWarning() {
         thumbs.removeAll()
+        DepthModelCache.shared.invalidate()
+        for i in photos.indices where photos[i].id != currentID {
+            photos[i].depthMap = nil
+            photos[i].portraitAnalysis = nil
+        }
         queue.requestMemoryReclaim()
         MetalBufferCache.shared.handleMemoryWarning()
     }
@@ -930,6 +951,7 @@ final class EditorModel {
         renderTask?.cancel()
         renderGeneration += 1
         renderStatusTask?.cancel()
+        renderIndicatorTask?.cancel()
         queue.cancel(keyPrefix: "import-")
         queue.cancel(keyPrefix: "thumb-")
         queue.cancel(keyPrefix: "strip-")
@@ -942,6 +964,7 @@ final class EditorModel {
 
         photos = []
         selection = []
+        isPhotoGridMode = false
         lastBatch = nil
         thumbs.removeAll()
         deferredStripIDs.removeAll()
@@ -954,6 +977,8 @@ final class EditorModel {
         original = nil
         result = nil
         currentPose = nil
+        currentDepthSource = nil
+        currentPortraitFaceCount = nil
         isRendering = false
         renderStatus = .idle
         photoToken += 1
@@ -974,36 +999,155 @@ final class EditorModel {
     }
 
     func reloadModelInventory() {
+        ModelSpec.ensureExternalDirectoryExists()
         do {
-            modelSpecs = try ModelSpec.manifest()
-            modelInventory = try ModelSpec.inventory(modelsDirectory)
+            let specs = try ModelSpec.manifest()
+            let statuses = try ModelSpec.inventoryStatuses(
+                externalRoot: externalModelsDirectory,
+                bundledRoot: modelsDirectory
+            )
+            var sizes: [String: Int64] = [:]
+            for spec in specs where statuses[spec.id] == .external {
+                if let bytes = ModelStore.externalModelSizeBytes(for: spec) {
+                    sizes[spec.id] = bytes
+                }
+            }
+            modelSpecs = specs
+            modelStatuses = statuses
+            modelInventory = statuses.mapValues(\.isInstalled)
+            modelSizes = sizes
             modelInventoryError = nil
         } catch {
             modelSpecs = []
+            modelStatuses = [:]
             modelInventory = [:]
+            modelSizes = [:]
             modelInventoryError = describeError(error)
         }
     }
 
+    var denoiseModelSpecs: [ModelSpec] {
+        modelSpecs.filter(\.isDenoiseModel)
+    }
+
+    var depthModelSpec: ModelSpec? {
+        modelSpecs.first(where: \.isDepthModel)
+    }
+
     var preferredDenoiseModelID: String {
         if modelInventory["drunet_rgb_512"] == true { return "drunet_rgb_512" }
-        if let first = modelSpecs.first(where: { modelInventory[$0.id] == true }) { return first.id }
-        return modelSpecs.first?.id ?? "drunet_rgb_512"
+        if let first = denoiseModelSpecs.first(where: { modelInventory[$0.id] == true }) { return first.id }
+        return denoiseModelSpecs.first?.id ?? "drunet_rgb_512"
     }
 
     var hasAnyDenoiseModel: Bool {
-        modelInventory.values.contains(true)
+        denoiseModelSpecs.contains { modelInventory[$0.id] == true }
+    }
+
+    var isDepthModelAvailable: Bool {
+        depthModelSpec.map { modelInventory[$0.id] == true } ?? false
     }
 
     func isDenoiseModelAvailable(_ id: String) -> Bool {
         modelInventory[id] == true
     }
 
-    func denoiseModelDisplayName(_ id: String) -> String {
+    func modelSource(_ id: String) -> ModelSource {
+        modelStatuses[id] ?? .missing
+    }
+
+    func modelDisplayName(_ id: String) -> String {
         switch id {
         case "drunet_rgb_512": "DRUNet RGB 512"
         case "nafnet_rgb_512": "NAFNet RGB 512"
+        case "depth_anything_v2_small": "Depth Anything V2 Small"
         default: id
+        }
+    }
+
+    func denoiseModelDisplayName(_ id: String) -> String {
+        modelDisplayName(id)
+    }
+
+    func importModelFile(from url: URL) {
+        guard !isImportingModel else { return }
+        isImportingModel = true
+        Task { [weak self] in
+            let outcome: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try ModelStore.importModel(from: url) }
+            }.value
+            guard let self else { return }
+            self.isImportingModel = false
+            switch outcome {
+            case .success(let names):
+                DepthModelCache.shared.invalidate()
+                self.reloadModelInventory()
+                if self.isDepthModelAvailable {
+                    // Upgrade any previously estimated person-segmentation fallback caches to AI depth.
+                    for i in self.photos.indices where self.photos[i].depthMap?.source == .personSegmentation {
+                        self.photos[i].depthMap = nil
+                    }
+                    if self.currentDepthSource == .personSegmentation {
+                        self.currentDepthSource = nil
+                    }
+                }
+                if !self.isDenoiseModelAvailable(self.look.denoise.model) && self.hasAnyDenoiseModel {
+                    self.look.denoise.model = self.preferredDenoiseModelID
+                }
+                let joined = names.joined(separator: "、")
+                self.message = "已导入模型：\(joined)"
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                if self.look.bokeh.isActive || self.look.denoise.enabled {
+                    self.scheduleRender()
+                }
+            case .failure(let error):
+                self.message = "导入模型失败：\(error.localizedDescription)"
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
+        }
+    }
+
+    func deleteExternalModel(_ spec: ModelSpec) {
+        do {
+            try ModelStore.deleteExternalModel(for: spec)
+            DepthModelCache.shared.invalidate()
+            reloadModelInventory()
+            if spec.isDepthModel && !isDepthModelAvailable {
+                for i in photos.indices where photos[i].depthMap?.source == .aiDepthModel {
+                    photos[i].depthMap = nil
+                }
+                if currentDepthSource == .aiDepthModel {
+                    currentDepthSource = nil
+                }
+            }
+            if spec.isDenoiseModel && look.denoise.model == spec.id && !isDenoiseModelAvailable(spec.id) {
+                if hasAnyDenoiseModel {
+                    look.denoise.model = preferredDenoiseModelID
+                } else {
+                    look.denoise.enabled = false
+                }
+            }
+            message = "已删除外置模型：\(modelDisplayName(spec.id))"
+        } catch {
+            message = "删除模型失败：\(error.localizedDescription)"
+        }
+    }
+
+    func setBokehFocus(normalizedPoint: CGPoint) {
+        let x = min(1, max(0, normalizedPoint.x))
+        let y = min(1, max(0, normalizedPoint.y))
+        var next = look.bokeh
+        next.focusX = Float(x)
+        next.focusY = Float(y)
+        if !next.enabled { next.enabled = true }
+        look.bokeh = next
+        focusIndicatorPoint = CGPoint(x: x, y: y)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        focusIndicatorTask?.cancel()
+        focusIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_300_000_000)
+            guard !Task.isCancelled else { return }
+            self?.focusIndicatorPoint = nil
         }
     }
 
@@ -1025,9 +1169,14 @@ final class EditorModel {
         switch stage {
         case "capture": "读取 RAW"
         case "denoise": "AI 降噪"
+        case "depth": "深度估计"
+        case "bokeh": "光学虚化"
         case "film": "胶片显影"
         case "analysis": "透视分析"
-        case "output": "几何渲染与输出"
+        case "geometry": "几何透视"
+        case "portrait_detect": "人脸识别"
+        case "portrait": "人像精修"
+        case "output": "渲染与输出"
         default: stage
         }
     }
@@ -1041,12 +1190,38 @@ final class EditorModel {
         }
     }
 
+    private func recordDepthMap(_ depth: DepthMapData, for photoID: UUID) {
+        if let i = photos.firstIndex(where: { $0.id == photoID }) {
+            photos[i].depthMap = depth
+        }
+        if currentID == photoID {
+            currentDepthSource = depth.source
+        }
+    }
+
+    private func recordPortraitAnalysis(_ analysis: PortraitFaceAnalysis, for photoID: UUID) {
+        if let i = photos.firstIndex(where: { $0.id == photoID }) {
+            photos[i].portraitAnalysis = analysis
+        }
+        if currentID == photoID {
+            currentPortraitFaceCount = analysis.faceCount
+        }
+    }
+
     func lockCurrentPoseToManual() {
         guard let pose = currentPose else { return }
-        look.perspective.manual_pitch = min(45, max(-45, pose.pitch_deg))
-        look.perspective.manual_roll = min(45, max(-45, pose.roll_deg))
-        look.perspective.manual_yaw = min(45, max(-45, pose.yaw_deg))
-        message = "已锁定当前透视角度，导出时将保持一致"
+        let s = look.perspective.mode == .manual ? 1.0 : look.perspective.strength
+        let effPitch = (look.perspective.mode == .horizontal ? 0 : (look.perspective.manual_pitch ?? pose.pitch_deg)) * s
+        let effRoll = (look.perspective.manual_roll ?? pose.roll_deg) * s
+        let effYaw = (look.perspective.mode == .vertical ? 0 : (look.perspective.manual_yaw ?? pose.yaw_deg)) * s
+        var next = look.perspective
+        next.mode = .manual
+        next.strength = 1.0
+        next.manual_pitch = min(45, max(-45, effPitch))
+        next.manual_roll = min(45, max(-45, effRoll))
+        next.manual_yaw = min(45, max(-45, effYaw))
+        look.perspective = next
+        message = "已锁定为手动角度，导出时将保持一致"
     }
 
     func clearManualPerspectiveAngles() {
@@ -1058,41 +1233,78 @@ final class EditorModel {
     func enterCompositionMode() {
         guard currentPhoto != nil else { return }
         compositionSnapshot = look.perspective
+        let hadCrop = look.perspective.aspect != nil || look.perspective.zoom != 1.0
+            || look.perspective.pan_x != 0.0 || look.perspective.pan_y != 0.0
         isCompositionMode = true
+        if hadCrop {
+            scheduleRender()
+        }
     }
 
     func cancelCompositionMode() {
+        let hadCrop = compositionSnapshot.map {
+            $0.aspect != nil || $0.zoom != 1.0 || $0.pan_x != 0.0 || $0.pan_y != 0.0
+        } ?? false
+        isCompositionMode = false
         if let snapshot = compositionSnapshot {
+            let same = (look.perspective == snapshot)
             look.perspective = snapshot
+            if same && hadCrop {
+                scheduleRender()
+            }
         }
         compositionSnapshot = nil
-        isCompositionMode = false
     }
 
     func commitCompositionMode() {
         compositionSnapshot = nil
         isCompositionMode = false
+        scheduleRender()
     }
 
     func resetComposition() {
         look.resetPerspective()
-        currentPose = nil
     }
 
     private func makePhotoOptions(
         look: Look,
         route: RawRoute,
         photoID: UUID,
+        interactiveQuality: Bool = false,
         onProgress: ((String, Double) -> Void)? = nil
     ) -> PhotoOptions {
         var o = PhotoOptions()
         o.denoise = (route == .cameraRaw) ? look.denoise : DenoiseConfig()
         o.perspective = look.perspective
+        o.bokeh = look.bokeh
+        o.portrait = look.portrait
+        o.interactiveQuality = interactiveQuality
         o.models = modelsDirectory
+        let targetPhoto = photos.first(where: { $0.id == photoID })
+        o.cachedPose = targetPhoto?.analyzedPose
+        if let cachedDepth = targetPhoto?.depthMap {
+            // If user installed the AI depth model after a fallback estimate, re-estimate to upgrade quality.
+            if cachedDepth.source == .personSegmentation && isDepthModelAvailable {
+                o.cachedDepthMap = nil
+            } else {
+                o.cachedDepthMap = cachedDepth
+            }
+        }
+        o.cachedPortraitAnalysis = targetPhoto?.portraitAnalysis
         o.progress = onProgress
         o.analyzed = { [weak self] pose in
             Task { @MainActor [weak self] in
                 self?.recordAnalyzedPose(pose, for: photoID)
+            }
+        }
+        o.onDepthEstimated = { [weak self] depth in
+            Task { @MainActor [weak self] in
+                self?.recordDepthMap(depth, for: photoID)
+            }
+        }
+        o.onPortraitAnalyzed = { [weak self] analysis in
+            Task { @MainActor [weak self] in
+                self?.recordPortraitAnalysis(analysis, for: photoID)
             }
         }
         return o
@@ -1407,6 +1619,7 @@ final class EditorModel {
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
         renderGeneration += 1
         renderStatusTask?.cancel()
+        renderIndicatorTask?.cancel()
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         isRendering = true
@@ -1415,6 +1628,9 @@ final class EditorModel {
         currentID = id
         look = photo.look
         currentPose = photo.analyzedPose
+        currentDepthSource = photo.depthMap?.source
+        currentPortraitFaceCount = photo.portraitAnalysis?.faceCount
+        focusIndicatorPoint = nil
         selectedFilm = runtime.films.first { $0.id == photo.filmID } ?? runtime.films.first
         isSwitching = false
         previewBuffer = nil
@@ -1504,10 +1720,71 @@ final class EditorModel {
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
-            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; isRendering = false; renderStatus = .idle
+            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; currentDepthSource = nil; currentPortraitFaceCount = nil; isRendering = false; renderStatus = .idle
         } else {
             selectPhoto(photos[min(i, photos.count - 1)].id)
         }
+    }
+
+    func removePhotos(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let removedIndices = photos.indices.filter { ids.contains(photos[$0].id) }
+        guard !removedIndices.isEmpty else { return }
+
+        let removedCount = removedIndices.count
+        let firstRemovedIndex = removedIndices[0]
+        let wasCurrentRemoved = currentID.map { ids.contains($0) } ?? false
+        var filenamesToDelete: [String] = []
+        filenamesToDelete.reserveCapacity(removedCount)
+
+        for idx in removedIndices {
+            let id = photos[idx].id
+            if activeDecodePhotoID == id { activeDecodeProgress?.cancel() }
+            photos[idx].phase = .cancelled
+            queue.cancel(keyPrefix: "import-\(id)")
+            queue.cancel(keyPrefix: "thumb-\(id)-")
+            queue.cancel(keyPrefix: "strip-\(id)")
+            deferredStripIDs.remove(id)
+            pendingStripRefreshAfterDecode.remove(id)
+            thumbs.removeValues(withPrefix: "\(id)-")
+            if let filename = photos[idx].persistedFilename {
+                filenamesToDelete.append(filename)
+            }
+        }
+
+        photos.removeAll { ids.contains($0.id) }
+        selection.subtract(ids)
+        lastBatch = nil
+        if !isExporting { clearExportResult() }
+        saveSessionNow()
+        for filename in filenamesToDelete {
+            PhotoLibraryStore.shared.enqueueRemoveMedia(filename: filename)
+        }
+
+        if wasCurrentRemoved {
+            renderTask?.cancel()
+            renderGeneration += 1
+            renderStatusTask?.cancel()
+            renderIndicatorTask?.cancel()
+            queue.cancel(keyPrefix: "preview")
+            queue.cancel(keyPrefix: "photo-preview")
+            if photos.isEmpty {
+                currentID = nil
+                previewBuffer = nil
+                original = nil
+                result = nil
+                currentPose = nil
+                currentDepthSource = nil
+                currentPortraitFaceCount = nil
+                isRendering = false
+                renderStatus = .idle
+                isPhotoGridMode = false
+            } else {
+                selectPhoto(photos[min(firstRemovedIndex, photos.count - 1)].id)
+            }
+        }
+
+        message = "已移除 \(removedCount) 张照片"
     }
 
     // MARK: Copy / paste / sync settings
@@ -1535,10 +1812,25 @@ final class EditorModel {
         message = "已粘贴\(c.modules.label)到全部 \(ids.count) 张照片"
     }
 
-    /// Opens the all-photos grid for multi-select (iPad: in the side panel, otherwise a sheet), current photo picked.
-    func openPhotoGrid(inPanel: Bool) {
-        selection = currentID.map { [$0] } ?? []
-        if inPanel { photosPanelRequest += 1 } else { sheet = .photos }
+    /// Opens the photo grid (iPad compact sidebar when `inPanel == true`, or full-screen large grid).
+    func openPhotoGrid(inPanel: Bool = false) {
+        if inPanel {
+            selection = []
+            photosPanelRequest += 1
+        } else {
+            openFullScreenPhotoGrid(preserveSelection: false)
+        }
+    }
+
+    /// Opens the full-screen Apple Photos-style large photo grid (supports expanding from iPad sidebar while preserving selection).
+    func openFullScreenPhotoGrid(preserveSelection: Bool = false) {
+        if !preserveSelection { selection = [] }
+        isPhotoGridMode = true
+    }
+
+    func closePhotoGrid() {
+        isPhotoGridMode = false
+        if sheet != .export && sheet != .contactSheet { clearSelection() }
     }
 
     func clearSelection() {
@@ -1635,9 +1927,11 @@ final class EditorModel {
     }
 
     private func compositionOptions(for photo: Photo) -> PhotoOptions? {
-        guard photo.look.perspective.appliesGeometry else { return nil }
-        var options = PhotoOptions()
-        options.perspective = photo.look.perspective
+        guard photo.look.perspective.appliesGeometry || photo.look.bokeh.isActive || photo.look.portrait.isActive else {
+            return nil
+        }
+        var options = makePhotoOptions(look: photo.look, route: photo.rawRoute, photoID: photo.id, interactiveQuality: true)
+        options.denoise = DenoiseConfig()
         options.readExif(photo.source)
         return options
     }
@@ -1804,60 +2098,115 @@ final class EditorModel {
         }
     }
 
-    // Only coalesce RAW slider edits within the same generation. Film changes,
-    // photo switches and cancellation invalidate this token via renderGeneration.
+    // Coalesce all slider / look edits onto a single in-flight render (latest-wins trailing frame)
+    // so rapid multi-slider dragging never cancels mid-flight and starves the preview canvas.
+    // Film changes, photo switches, pipeline switches, and cancellations invalidate via renderGeneration.
     @ObservationIgnored private var adjustmentGeneration: Int?
     @ObservationIgnored private var adjustmentPending = false
+    @ObservationIgnored private var inFlightPhotoID: UUID?
+    @ObservationIgnored private var inFlightFilmID: String?
+    @ObservationIgnored private var inFlightUsePhotoPreview = false
+
+    private func scheduleDelayedRenderingIndicator(for gen: Int) {
+        renderIndicatorTask?.cancel()
+        renderIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled, let self, self.renderGeneration == gen, self.isRendering else { return }
+            if self.renderStatus == .idle {
+                self.renderStatus = .rendering
+            }
+        }
+    }
 
     func scheduleRender(interactive: Bool = false) {
         guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else { return }
-        let look = self.look
+        let rawLook = self.look
+        var look = rawLook
+        if isCompositionMode {
+            // Keep the full uncropped (perspective-corrected & rotated) canvas visible while
+            // cropping in CompositionModeView so handles can expand/contract at 60fps.
+            look.perspective.aspect = nil
+            look.perspective.zoom = 1.0
+            look.perspective.pan_x = 0.0
+            look.perspective.pan_y = 0.0
+        }
         let route = photo.rawRoute
         let perspectiveActive = look.perspective.appliesGeometry
         let denoiseActive = route == .cameraRaw && look.denoise.enabled
-        let usePhotoPreview = perspectiveActive || denoiseActive
-        if !look.perspective.correctsPerspective { currentPose = nil }
+        let bokehActive = look.bokeh.isActive
+        let portraitActive = look.portrait.isActive
+        let usePhotoPreview = perspectiveActive || denoiseActive || bokehActive || portraitActive
         guard usePhotoPreview || previewBuffer != nil else { return }
         let buffer = previewBuffer
-        // Let one frame finish. The model itself holds the newest requested look.
-        if interactive, adjustmentGeneration == renderGeneration {
+        settledBokehTask?.cancel()
+
+        // Let the current in-flight frame finish and publish to screen; coalesce all newer
+        // slider ticks into one immediate trailing render with the latest `self.look`.
+        if interactive,
+           adjustmentGeneration == renderGeneration,
+           inFlightPhotoID == photoID,
+           inFlightFilmID == film.id,
+           inFlightUsePhotoPreview == usePhotoPreview {
             adjustmentPending = true
-            queue.cancelPreparation(key: usePhotoPreview ? "photo-preview-\(photoID)" : "preview")
             return
         }
+
         renderTask?.cancel()                     // supersedes a queued or running preview (latest wins)
         renderStatusTask?.cancel()
+        renderIndicatorTask?.cancel()
         renderGeneration += 1
         let gen = renderGeneration
         adjustmentGeneration = interactive ? gen : nil
+        inFlightPhotoID = photoID
+        inFlightFilmID = film.id
+        inFlightUsePhotoPreview = usePhotoPreview
         adjustmentPending = false
         let isIndigo = photo.source.isIndigoDNG
         let indigoMode = indigoColorMode
         let modeVersion = indigoModeVersion
         isRendering = true
-        renderStatus = .rendering
+        // Delay showing the "正在渲染…" pill by 180ms so fast Metal frames never flicker or feel stuck.
+        if renderStatus != .rendering {
+            scheduleDelayedRenderingIndicator(for: gen)
+        }
         let startTime = CFAbsoluteTimeGetCurrent()
         renderTask = Task { [weak self] in
             defer {
                 if let self, self.renderGeneration == gen {
+                    self.renderIndicatorTask?.cancel()
                     self.adjustmentGeneration = nil
-                    if interactive, !Task.isCancelled, self.currentID == photoID,
-                       (!isIndigo || self.indigoModeVersion == modeVersion), self.adjustmentPending {
+                    let needsTrailing = !Task.isCancelled
+                        && self.currentID == photoID
+                        && (!isIndigo || self.indigoModeVersion == modeVersion)
+                        && (self.adjustmentPending || (interactive && self.look != rawLook))
+                    if needsTrailing {
+                        self.adjustmentPending = false
                         self.scheduleRender(interactive: true)
                     } else if self.isRendering {
+                        self.adjustmentPending = false
                         self.isRendering = false
                         if self.renderStatus == .rendering { self.renderStatus = .idle }
                     }
                 }
             }
-            if !interactive { try? await Task.sleep(nanoseconds: 40_000_000) }
+            // Heavy CoreML/perspective pipeline gets a short debounce; normal Metal previews run immediately.
+            if usePhotoPreview && interactive {
+                try? await Task.sleep(nanoseconds: 75_000_000)
+            } else if !interactive {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
             if Task.isCancelled { return }
             guard let self, !isIndigo || self.indigoModeVersion == modeVersion else { return }
             let trace = OSSignpostID(log: rawLog)
             os_signpost(.begin, log: rawLog, name: "FilmPreview", signpostID: trace)
             defer { os_signpost(.end, log: rawLog, name: "FilmPreview", signpostID: trace) }
             if usePhotoPreview {
-                let o = self.makePhotoOptions(look: look, route: route, photoID: photoID)
+                let o = self.makePhotoOptions(
+                    look: look,
+                    route: route,
+                    photoID: photoID,
+                    interactiveQuality: interactive && bokehActive
+                )
                 let r = await self.queue.photo(
                     source: photo.source,
                     runtime: runtime,
@@ -1877,13 +2226,28 @@ final class EditorModel {
                     guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
                     self.result = pair.0
                     self.renderVersion += 1
-                    if interactive && self.look != look { return }
+                    if self.adjustmentPending || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
                     self.publishPreview(pair.1)
                     self.isRendering = false
-                    self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
-                case _ where interactive && self.adjustmentPending:
+                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
+                    else if self.renderStatus == .rendering { self.renderStatus = .idle }
+                    // After interactive half-res bokeh finishes, schedule a settled 56-tap high-precision pass.
+                    if interactive && bokehActive {
+                        let settledGen = gen
+                        self.settledBokehTask?.cancel()
+                        self.settledBokehTask = Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: 280_000_000)
+                            guard !Task.isCancelled, let self,
+                                  self.renderGeneration == settledGen,
+                                  self.currentID == photoID,
+                                  self.look.bokeh.isActive else { return }
+                            self.scheduleRender(interactive: false)
+                        }
+                    }
+                case _ where self.adjustmentPending:
                     return
                 case .success(nil):
                     self.isRendering = false
@@ -1908,13 +2272,15 @@ final class EditorModel {
                 case .success(let pair?):
                     self.result = pair.0
                     self.renderVersion += 1
-                    if interactive && self.look != look { return }
+                    if self.adjustmentPending || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
                     self.publishPreview(pair.1)
                     self.isRendering = false
-                    self.setRenderReady(duration: CFAbsoluteTimeGetCurrent() - startTime)
-                case _ where interactive && self.adjustmentPending:
+                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
+                    else if self.renderStatus == .rendering { self.renderStatus = .idle }
+                case _ where self.adjustmentPending:
                     return
                 case .success(nil):
                     self.isRendering = false
@@ -2141,7 +2507,9 @@ final class EditorModel {
             let stamp = UUID().uuidString
             let route = photo.rawRoute
             let usePhotoPipeline = photo.look.perspective.appliesGeometry ||
-                (route == .cameraRaw && photo.look.denoise.enabled)
+                (route == .cameraRaw && photo.look.denoise.enabled) ||
+                photo.look.bokeh.isActive ||
+                photo.look.portrait.isActive
             if usePhotoPipeline {
                 let photoOptions = makePhotoOptions(look: photo.look, route: route, photoID: photo.id) { [weak self] stage, fraction in
                     Task { @MainActor [weak self] in

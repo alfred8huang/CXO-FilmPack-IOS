@@ -1,4 +1,5 @@
 [
- {"id":"nafnet_rgb_512","channels":3,"file":"nafnet_rgb_512.mlpackage"},
- {"id":"drunet_rgb_512","channels":4,"file":"drunet_rgb_512.mlpackage"}
+  {"id":"nafnet_rgb_512","channels":3,"file":"nafnet_rgb_512.mlpackage","kind":"denoise"},
+  {"id":"drunet_rgb_512","channels":4,"file":"drunet_rgb_512.mlpackage","kind":"denoise"},
+  {"id":"depth_anything_v2_small","channels":3,"file":"DepthAnythingV2SmallF16.mlpackage","kind":"depth"}
 ]

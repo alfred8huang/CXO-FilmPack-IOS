@@ -9,17 +9,20 @@ struct ZoomableImageView: UIViewRepresentable {
     let token: Int
     let onHold: (Bool) -> Void
     var onSwipe: ((Int) -> Bool)? = nil
+    var onSingleTapNormalized: ((CGPoint) -> Void)? = nil
 
     func makeUIView(context: Context) -> ZoomScrollView {
         let view = ZoomScrollView()
         view.onHold = onHold
         view.onSwipe = onSwipe
+        view.onSingleTapNormalized = onSingleTapNormalized
         return view
     }
 
     func updateUIView(_ view: ZoomScrollView, context: Context) {
         view.onHold = onHold
         view.onSwipe = onSwipe
+        view.onSingleTapNormalized = onSingleTapNormalized
         if view.token != token {
             view.token = token
             view.zoomScale = 1
@@ -34,9 +37,11 @@ final class ZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     var token = -1
     var onHold: ((Bool) -> Void)?
     var onSwipe: ((Int) -> Bool)?
+    var onSingleTapNormalized: ((CGPoint) -> Void)?
     private var lastBounds = CGSize.zero
     private var holdGesture: UILongPressGestureRecognizer!
     private var swipePan: UIPanGestureRecognizer!
+    private var singleTapGesture: UITapGestureRecognizer!
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -56,6 +61,13 @@ final class ZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
+
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        singleTap.delegate = self
+        addGestureRecognizer(singleTap)
+        singleTapGesture = singleTap
 
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHold(_:)))
         hold.minimumPressDuration = 0.25
@@ -89,6 +101,9 @@ final class ZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === singleTapGesture {
+            return onSingleTapNormalized != nil
+        }
         if g === swipePan {
             guard onSwipe != nil, zoomScale <= 1.01 else { return false }
             if holdGesture.state == .began || holdGesture.state == .changed { return false }
@@ -106,6 +121,27 @@ final class ZoomScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecogni
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         if g === swipePan || other === swipePan { return false }
         return true
+    }
+
+    @objc private func handleSingleTap(_ g: UITapGestureRecognizer) {
+        guard let handler = onSingleTapNormalized,
+              let imgSize = imageView.image?.size,
+              imgSize.width > 0, imgSize.height > 0,
+              imageView.bounds.width > 0, imageView.bounds.height > 0 else { return }
+        let pt = g.location(in: imageView)
+        let fitted = Self.aspectFitRect(imageSize: imgSize, in: imageView.bounds)
+        guard fitted.width > 0, fitted.height > 0, fitted.contains(pt) else { return }
+        let nx = (pt.x - fitted.minX) / fitted.width
+        let ny = (pt.y - fitted.minY) / fitted.height
+        handler(CGPoint(x: min(1, max(0, nx)), y: min(1, max(0, ny))))
+    }
+
+    static func aspectFitRect(imageSize: CGSize, in bounds: CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: bounds.midX - w * 0.5, y: bounds.midY - h * 0.5, width: w, height: h)
     }
 
     @objc private func handleDoubleTap(_ g: UITapGestureRecognizer) {

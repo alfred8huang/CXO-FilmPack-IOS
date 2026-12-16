@@ -6,19 +6,92 @@ typealias V = SIMD3<Double>
 typealias Mat = simd_double3x3
 private let deg = Double.pi / 180
 struct PerspectiveConfig: Codable {
-  enum Mode: String, Codable { case off, vertical, horizontal, full, auto }
+  enum Mode: String, Codable { case off, vertical, horizontal, full, auto, manual }
   var mode: Mode = .off
   var strength = 0.85
   var manual_pitch: Double? = nil, manual_roll: Double? = nil, manual_yaw: Double? = nil
   var rotation_deg = 0.0
+  var quarter_turns = 0
   var auto_crop = true
   var aspect: Double? = nil
   var zoom = 1.0, pan_x = 0.0, pan_y = 0.0
 
-  var correctsPerspective: Bool { mode != .off && strength != 0 }
+  enum CodingKeys: String, CodingKey {
+    case mode, strength, manual_pitch, manual_roll, manual_yaw
+    case rotation_deg, quarter_turns, auto_crop, aspect, zoom, pan_x, pan_y
+  }
+
+  init(
+    mode: Mode = .off,
+    strength: Double = 0.85,
+    manual_pitch: Double? = nil,
+    manual_roll: Double? = nil,
+    manual_yaw: Double? = nil,
+    rotation_deg: Double = 0.0,
+    quarter_turns: Int = 0,
+    auto_crop: Bool = true,
+    aspect: Double? = nil,
+    zoom: Double = 1.0,
+    pan_x: Double = 0.0,
+    pan_y: Double = 0.0
+  ) {
+    self.mode = mode
+    self.strength = strength
+    self.manual_pitch = manual_pitch
+    self.manual_roll = manual_roll
+    self.manual_yaw = manual_yaw
+    self.rotation_deg = rotation_deg
+    self.quarter_turns = quarter_turns
+    self.auto_crop = auto_crop
+    self.aspect = aspect
+    self.zoom = zoom
+    self.pan_x = pan_x
+    self.pan_y = pan_y
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .off
+    strength = try c.decodeIfPresent(Double.self, forKey: .strength) ?? 0.85
+    manual_pitch = try c.decodeIfPresent(Double.self, forKey: .manual_pitch)
+    manual_roll = try c.decodeIfPresent(Double.self, forKey: .manual_roll)
+    manual_yaw = try c.decodeIfPresent(Double.self, forKey: .manual_yaw)
+    rotation_deg = try c.decodeIfPresent(Double.self, forKey: .rotation_deg) ?? 0.0
+    quarter_turns = try c.decodeIfPresent(Int.self, forKey: .quarter_turns) ?? 0
+    auto_crop = try c.decodeIfPresent(Bool.self, forKey: .auto_crop) ?? true
+    aspect = try c.decodeIfPresent(Double.self, forKey: .aspect)
+    zoom = try c.decodeIfPresent(Double.self, forKey: .zoom) ?? 1.0
+    pan_x = try c.decodeIfPresent(Double.self, forKey: .pan_x) ?? 0.0
+    pan_y = try c.decodeIfPresent(Double.self, forKey: .pan_y) ?? 0.0
+  }
+
+  var normalizedQuarterTurns: Int {
+    ((quarter_turns % 4) + 4) % 4
+  }
+
+  var hasManualAngles: Bool {
+    (manual_pitch ?? 0) != 0 || (manual_roll ?? 0) != 0 || (manual_yaw ?? 0) != 0
+  }
+
+  var correctsPerspective: Bool {
+    switch mode {
+    case .off: return false
+    case .manual: return hasManualAngles
+    case .vertical, .horizontal, .full, .auto: return strength != 0
+    }
+  }
+
+  var needsPoseAnalysis: Bool {
+    guard correctsPerspective, mode != .manual else { return false }
+    let needsPitch = mode != .horizontal && manual_pitch == nil
+    let needsYaw = mode != .vertical && manual_yaw == nil
+    let needsRoll = manual_roll == nil
+    return needsPitch || needsYaw || needsRoll
+  }
+
   var appliesGeometry: Bool {
-    correctsPerspective || rotation_deg != 0 || aspect != nil || zoom != 1
-      || pan_x != 0 || pan_y != 0
+    correctsPerspective || rotation_deg != 0 || normalizedQuarterTurns != 0
+      || aspect != nil || zoom != 1 || pan_x != 0 || pan_y != 0
   }
 }
 struct Pose {
@@ -250,20 +323,50 @@ private func rotation(_ yaw: Double, _ pitch: Double, _ roll: Double) -> Mat {
 struct Warp {
   let H: Mat, back: Mat
   let w, h: Int
-  init(_ f: LinearFrame, _ pose: Pose, _ c: PerspectiveConfig) throws {
-    let width = Double(f.w)
-    let height = Double(f.h)
+
+  struct FrameLayout {
+    let homography: Mat
+    let rotBack: Mat
+    let rotWidth: Double
+    let rotHeight: Double
+    let aspect: Double
+    let best: V
+    let A: [V]
+    let b: [Double]
+    let autoCrop: Bool
+  }
+
+  static func computeLayout(
+    width rawWidth: Double, height rawHeight: Double, _ pose: Pose, _ c: PerspectiveConfig
+  ) throws -> FrameLayout {
+    let qt = c.normalizedQuarterTurns
+    let width = (qt % 2 == 1) ? rawHeight : rawWidth
+    let height = (qt % 2 == 1) ? rawWidth : rawHeight
     let aspect = c.aspect ?? width / height
     guard (0...1).contains(c.strength), (0.05...20).contains(aspect), (1...50).contains(c.zoom),
       [c.pan_x, c.pan_y].allSatisfy({ abs($0) <= 1 }), pose.focal_length_px > 0
     else { throw HookError.invalid }
-    let pitch = c.correctsPerspective ? (c.manual_pitch ?? (c.mode == .horizontal ? 0 : pose.pitch_deg)) : 0
-    let yaw = c.correctsPerspective ? (c.manual_yaw ?? (c.mode == .vertical ? 0 : pose.yaw_deg)) : 0
-    let roll = c.correctsPerspective ? (c.manual_roll ?? pose.roll_deg) : 0
+
+    let (posePitch, poseYaw, poseRoll): (Double, Double, Double) = {
+      switch qt {
+      case 1: return (-pose.yaw_deg, pose.pitch_deg, pose.roll_deg)
+      case 2: return (-pose.pitch_deg, -pose.yaw_deg, pose.roll_deg)
+      case 3: return (pose.yaw_deg, -pose.pitch_deg, pose.roll_deg)
+      default: return (pose.pitch_deg, pose.yaw_deg, pose.roll_deg)
+      }
+    }()
+
+    let pitch = c.correctsPerspective
+      ? (c.manual_pitch ?? ((c.mode == .horizontal || c.mode == .manual) ? 0 : posePitch)) : 0
+    let yaw = c.correctsPerspective
+      ? (c.manual_yaw ?? ((c.mode == .vertical || c.mode == .manual) ? 0 : poseYaw)) : 0
+    let roll = c.correctsPerspective
+      ? (c.manual_roll ?? (c.mode == .manual ? 0 : poseRoll)) : 0
     guard [pitch, yaw, roll, c.rotation_deg].allSatisfy({ abs($0) <= 45 }) else {
       throw HookError.unsafeWarp
     }
-    let t = c.strength * deg
+
+    let t = (c.mode == .manual ? 1.0 : c.strength) * deg
     let R = rotation(0, 0, c.rotation_deg * deg) * rotation(yaw * t, pitch * t, roll * t).transpose
     let k = Mat(
       columns: (
@@ -271,7 +374,6 @@ struct Warp {
         V((width - 1) / 2, (height - 1) / 2, 1)
       ))
     let m = k * R * k.inverse
-    H = m
     var quad = [V]()
     for p in [V(0, 0, 1), V(width - 1, 0, 1), V(width - 1, height - 1, 1), V(0, height - 1, 1)] {
       let a = m * p
@@ -307,16 +409,214 @@ struct Warp {
       best = V((width - 1) / 2, (height - 1) / 2, min(height - 1, (width - 1) / aspect) / 2)
     }
     guard best.z > 0 else { throw HookError.unsafeWarp }
-    let half = best.z / c.zoom
-    let dx = (best.z - half) * aspect * c.pan_x
-    let dy = (best.z - half) * c.pan_y
-    let scale = min(2 * half, min(height - 1, (width - 1) / aspect))
+
+    let rotBack: Mat
+    switch qt {
+    case 1:
+      rotBack = Mat(columns: (V(0, -1, 0), V(1, 0, 0), V(0, rawHeight - 1, 1)))
+    case 2:
+      rotBack = Mat(columns: (V(-1, 0, 0), V(0, -1, 0), V(rawWidth - 1, rawHeight - 1, 1)))
+    case 3:
+      rotBack = Mat(columns: (V(0, 1, 0), V(-1, 0, 0), V(rawWidth - 1, 0, 1)))
+    default:
+      rotBack = matrix_identity_double3x3
+    }
+    return FrameLayout(
+      homography: m, rotBack: rotBack, rotWidth: width, rotHeight: height, aspect: aspect,
+      best: best, A: A, b: b, autoCrop: c.auto_crop
+    )
+  }
+
+  private static func xPanBounds(layout: FrameLayout, half: Double, atY y: Double) -> (Double, Double) {
+    if layout.autoCrop {
+      var minX = -Double.greatestFiniteMagnitude
+      var maxX = Double.greatestFiniteMagnitude
+      for i in 0..<4 {
+        let rhs = layout.b[i] - layout.A[i].z * half - layout.A[i].y * y
+        let ax = layout.A[i].x
+        if ax > 1e-8 {
+          maxX = min(maxX, rhs / ax)
+        } else if ax < -1e-8 {
+          minX = max(minX, rhs / ax)
+        }
+      }
+      return (min(minX, layout.best.x), max(maxX, layout.best.x))
+    } else {
+      let halfW = half * layout.aspect
+      return (min(layout.best.x, halfW), max(layout.best.x, (layout.rotWidth - 1) - halfW))
+    }
+  }
+
+  private static func yPanBounds(layout: FrameLayout, half: Double, atX x: Double) -> (Double, Double) {
+    if layout.autoCrop {
+      var minY = -Double.greatestFiniteMagnitude
+      var maxY = Double.greatestFiniteMagnitude
+      for i in 0..<4 {
+        let rhs = layout.b[i] - layout.A[i].z * half - layout.A[i].x * x
+        let ay = layout.A[i].y
+        if ay > 1e-8 {
+          maxY = min(maxY, rhs / ay)
+        } else if ay < -1e-8 {
+          minY = max(minY, rhs / ay)
+        }
+      }
+      return (min(minY, layout.best.y), max(maxY, layout.best.y))
+    } else {
+      return (min(layout.best.y, half), max(layout.best.y, (layout.rotHeight - 1) - half))
+    }
+  }
+
+  static func resolveCenter(
+    layout: FrameLayout, half: Double, panX: Double, panY: Double
+  ) -> (cx: Double, cy: Double) {
+    let (minX, maxX) = xPanBounds(layout: layout, half: half, atY: layout.best.y)
+    let cx = panX >= 0
+      ? layout.best.x + (maxX - layout.best.x) * panX
+      : layout.best.x + (layout.best.x - minX) * panX
+    let (minY, maxY) = yPanBounds(layout: layout, half: half, atX: cx)
+    let cy = panY >= 0
+      ? layout.best.y + (maxY - layout.best.y) * panY
+      : layout.best.y + (layout.best.y - minY) * panY
+    return (cx, cy)
+  }
+
+  private static func solvePan(
+    layout: FrameLayout, half: Double, targetCX: Double, targetCY: Double
+  ) -> (panX: Double, panY: Double) {
+    let (minX, maxX) = xPanBounds(layout: layout, half: half, atY: layout.best.y)
+    let rawPanX: Double
+    if targetCX >= layout.best.x {
+      rawPanX = (maxX - layout.best.x > 1e-6) ? (targetCX - layout.best.x) / (maxX - layout.best.x) : 0
+    } else {
+      rawPanX = (layout.best.x - minX > 1e-6) ? (targetCX - layout.best.x) / (layout.best.x - minX) : 0
+    }
+    let panX = min(1.0, max(-1.0, rawPanX))
+    let resolvedCX = panX >= 0
+      ? layout.best.x + (maxX - layout.best.x) * panX
+      : layout.best.x + (layout.best.x - minX) * panX
+    let (minY, maxY) = yPanBounds(layout: layout, half: half, atX: resolvedCX)
+    let rawPanY: Double
+    if targetCY >= layout.best.y {
+      rawPanY = (maxY - layout.best.y > 1e-6) ? (targetCY - layout.best.y) / (maxY - layout.best.y) : 0
+    } else {
+      rawPanY = (layout.best.y - minY > 1e-6) ? (targetCY - layout.best.y) / (layout.best.y - minY) : 0
+    }
+    let panY = min(1.0, max(-1.0, rawPanY))
+    return (panX, panY)
+  }
+
+  /// Maps an existing cropped `PerspectiveConfig` into a normalized `(x, y, width, height)` crop box
+  /// inside the uncropped (perspective-corrected & rotated) canvas `[0, 1] x [0, 1]`.
+  static func cropBoxInUncroppedFrame(
+    sourceSize: (width: Double, height: Double),
+    pose: Pose,
+    config: PerspectiveConfig
+  ) -> (x: Double, y: Double, width: Double, height: Double) {
+    var effectivePose = pose
+    if effectivePose.focal_length_px <= 0 {
+      effectivePose.focal_length_px = hypot(sourceSize.width, sourceSize.height) * 35.0 / hypot(36.0, 24.0)
+    }
+    var baseConfig = config
+    baseConfig.aspect = nil
+    baseConfig.zoom = 1.0
+    baseConfig.pan_x = 0.0
+    baseConfig.pan_y = 0.0
+
+    guard
+      let baseLayout = try? computeLayout(width: sourceSize.width, height: sourceSize.height, effectivePose, baseConfig),
+      let cropLayout = try? computeLayout(width: sourceSize.width, height: sourceSize.height, effectivePose, config)
+    else {
+      return (0, 0, 1, 1)
+    }
+
+    let baseHalfH = baseLayout.best.z
+    let baseHalfW = baseHalfH * baseLayout.aspect
+    let baseMinX = baseLayout.best.x - baseHalfW
+    let baseMinY = baseLayout.best.y - baseHalfH
+
+    let cropHalfH = cropLayout.best.z / max(1.0, config.zoom)
+    let cropHalfW = cropHalfH * cropLayout.aspect
+    let center = resolveCenter(layout: cropLayout, half: cropHalfH, panX: config.pan_x, panY: config.pan_y)
+
+    let nw = min(1.0, max(0.05, cropHalfW / max(1e-6, baseHalfW)))
+    let nh = min(1.0, max(0.05, cropHalfH / max(1e-6, baseHalfH)))
+    let nx = min(1.0 - nw, max(0.0, ((center.cx - cropHalfW) - baseMinX) / max(1e-6, 2.0 * baseHalfW)))
+    let ny = min(1.0 - nh, max(0.0, ((center.cy - cropHalfH) - baseMinY) / max(1e-6, 2.0 * baseHalfH)))
+    return (nx, ny, nw, nh)
+  }
+
+  /// Exact inverse solver mapping a normalized crop box (in the uncropped or currently rendered image
+  /// coordinates) back to `PerspectiveConfig`'s `(aspect, zoom, pan_x, pan_y)` parameters.
+  static func solveCrop(
+    box: (midX: Double, midY: Double, width: Double, height: Double),
+    sourceSize: (width: Double, height: Double),
+    pose: Pose,
+    current: PerspectiveConfig,
+    explicitAspect: Double?,
+    isFreeAspect: Bool
+  ) -> (aspect: Double?, zoom: Double, panX: Double, panY: Double) {
+    let bw = max(0.05, min(1.0, box.width))
+    let bh = max(0.05, min(1.0, box.height))
+    let ox = box.midX - 0.5
+    let oy = box.midY - 0.5
+
+    var effectivePose = pose
+    if effectivePose.focal_length_px <= 0 {
+      effectivePose.focal_length_px = hypot(sourceSize.width, sourceSize.height) * 35.0 / hypot(36.0, 24.0)
+    }
+
+    if let oldLayout = try? computeLayout(width: sourceSize.width, height: sourceSize.height, effectivePose, current) {
+      let oldAspect = oldLayout.aspect
+      let oldHalf = oldLayout.best.z / max(1.0, current.zoom)
+      let oldCenter = resolveCenter(layout: oldLayout, half: oldHalf, panX: current.pan_x, panY: current.pan_y)
+
+      let targetCX = oldCenter.cx + ox * (2.0 * oldHalf * oldAspect)
+      let targetCY = oldCenter.cy + oy * (2.0 * oldHalf)
+      let targetHalfH = oldHalf * bh
+      let boxAspect = min(20.0, max(0.05, (bw * oldAspect) / bh))
+      let newAspectOpt: Double?
+      if let explicit = explicitAspect {
+        newAspectOpt = explicit
+      } else if isFreeAspect {
+        newAspectOpt = abs(boxAspect - oldAspect) < 0.004 ? nil : boxAspect
+      } else {
+        newAspectOpt = current.aspect
+      }
+
+      var nextConfig = current
+      nextConfig.aspect = newAspectOpt
+      if let newLayout = try? computeLayout(width: sourceSize.width, height: sourceSize.height, effectivePose, nextConfig) {
+        let nextZoom = min(50.0, max(1.0, newLayout.best.z / max(1e-6, targetHalfH)))
+        let newHalf = newLayout.best.z / nextZoom
+        let pan = solvePan(layout: newLayout, half: newHalf, targetCX: targetCX, targetCY: targetCY)
+        return (newAspectOpt, nextZoom, pan.panX, pan.panY)
+      }
+    }
+
+    let scale = min(bw, bh)
+    let oldZoom = max(1.0, current.zoom)
+    let nextZoom = min(50.0, max(1.0, oldZoom / scale))
+    let denom = 1.0 - 1.0 / nextZoom
+    let oldSpan = 1.0 - 1.0 / oldZoom
+    let panX = denom > 1e-6 ? min(1.0, max(-1.0, (oldSpan * current.pan_x + 2.0 * ox / oldZoom) / denom)) : 0.0
+    let panY = denom > 1e-6 ? min(1.0, max(-1.0, (oldSpan * current.pan_y + 2.0 * oy / oldZoom) / denom)) : 0.0
+    return (explicitAspect ?? current.aspect, nextZoom, panX, panY)
+  }
+
+  init(_ f: LinearFrame, _ pose: Pose, _ c: PerspectiveConfig) throws {
+    let layout = try Self.computeLayout(width: Double(f.w), height: Double(f.h), pose, c)
+    H = layout.homography
+    let aspect = layout.aspect
+    let half = layout.best.z / c.zoom
+    let center = Self.resolveCenter(layout: layout, half: half, panX: c.pan_x, panY: c.pan_y)
+    let scale = min(2 * half, min(layout.rotHeight - 1, (layout.rotWidth - 1) / aspect))
     w = max(2, Int((scale * aspect).rounded()) + 1)
     h = max(2, Int(scale.rounded()) + 1)
-    let x = best.x + dx - half * aspect
-    let y = best.y + dy - half
+    let x = center.cx - half * aspect
+    let y = center.cy - half
     back =
-      m.inverse
+      layout.rotBack
+      * layout.homography.inverse
       * Mat(
         columns: (
           V(2 * half * aspect / Double(w - 1), 0, 0), V(0, 2 * half / Double(h - 1), 0), V(x, y, 1)

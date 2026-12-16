@@ -26,46 +26,52 @@ struct PhoneLayout: View {
     }
 
     var body: some View {
-        ZStack {
-            PhotoCanvas(
-                originalBadgeAlignment: .topTrailing,
-                originalBadgeTopPadding: showPhotoStrip ? 136 : 64
-            )
+        GeometryReader { geo in
+            let topPad = LayoutSafeClearance.top(safeAreaTop: geo.safeAreaInsets.top, isPad: false, breathingRoom: 6)
+            let bottomPad = LayoutSafeClearance.bottom(safeAreaBottom: geo.safeAreaInsets.bottom, isPad: false, defaultPadding: 6)
 
-            VStack(spacing: 0) {
-                topBar
+            ZStack {
+                PhotoCanvas(
+                    originalBadgeAlignment: .topTrailing,
+                    originalBadgeTopPadding: topPad + (showPhotoStrip ? 124 : 52)
+                )
 
-                if showPhotoStrip {
-                    PhotoStrip(height: 52)
-                        .padding(8)
-                        .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
+                VStack(spacing: 0) {
+                    topBar
+                        .padding(.top, topPad)
 
-                HStack(alignment: .top, spacing: 8) {
-                    if showHistogram {
-                        HistogramOverlay(image: histogramImage, sampleKey: histogramKey)
-                            .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                    if showPhotoStrip {
+                        PhotoStrip(height: 52)
+                            .padding(8)
+                            .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .padding(.top, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        if showHistogram {
+                            HistogramOverlay(image: histogramImage, sampleKey: histogramKey)
+                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 8)
+
+                    if model.importProgress != nil || !suppressMessageToast {
+                        MessageToast()
+                            .padding(.top, 6)
+                    }
+
                     Spacer(minLength: 0)
+
+                    RenderStatusBar()
+                        .padding(.bottom, 8)
+
+                    PhoneWorkbench(activeModule: $activeModule)
+                        .padding(.bottom, bottomPad)
                 }
-                .padding(.top, 8)
-
-                if model.importProgress != nil || !suppressMessageToast {
-                    MessageToast()
-                        .padding(.top, 6)
-                }
-
-                Spacer(minLength: 0)
-
-                RenderStatusBar()
-                    .padding(.bottom, 8)
-
-                PhoneWorkbench(activeModule: $activeModule)
-                    .padding(.bottom, 4)
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
         }
         .animation(.smooth(duration: 0.22), value: showPhotoStrip)
         .animation(.smooth(duration: 0.22), value: showHistogram)
@@ -168,9 +174,11 @@ struct PhoneLayout: View {
                         Button("仅同步颗粒") { model.syncAll(from: currentID, modules: .grain) }
                         Button("仅同步调色与边缘") { model.syncAll(from: currentID, modules: .adjustAndEdge) }
                     }
+                }
 
-                    Button("多选照片…", systemImage: "checkmark.circle") {
-                        model.openPhotoGrid(inPanel: false)
+                if !model.photos.isEmpty {
+                    Button("照片网格 / 多选删除…", systemImage: "square.grid.2x2") {
+                        model.openPhotoGrid()
                     }
                 }
 
