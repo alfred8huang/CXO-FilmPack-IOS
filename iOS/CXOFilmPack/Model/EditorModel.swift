@@ -231,6 +231,10 @@ final class EditorModel {
     var modelSizes: [String: Int64] = [:]
     var modelInventoryError: String? = nil
     var isImportingModel = false
+    var downloadingModelID: String? = nil
+    var modelDownloadProgress: Double = 0
+    var modelDownloadDetail: String = ""
+    @ObservationIgnored private let modelDownloader = ModelDownloader()
     var currentPose: Pose? = nil
     var currentDepthSource: DepthSourceKind? = nil
     var currentPortraitFaceCount: Int? = nil
@@ -1067,6 +1071,70 @@ final class EditorModel {
 
     func denoiseModelDisplayName(_ id: String) -> String {
         modelDisplayName(id)
+    }
+
+    func downloadModel(_ spec: ModelSpec) {
+        guard downloadingModelID == nil, !isImportingModel, let url = spec.downloadURL else { return }
+        downloadingModelID = spec.id
+        modelDownloadProgress = 0
+        modelDownloadDetail = "正在连接…"
+        modelDownloader.start(
+            url: url,
+            onProgress: { [weak self] fraction, written, expected in
+                Task { @MainActor [weak self] in
+                    guard let self, self.downloadingModelID == spec.id else { return }
+                    self.modelDownloadProgress = fraction
+                    if expected > 0 {
+                        let wText = ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
+                        let eText = ByteCountFormatter.string(fromByteCount: expected, countStyle: .file)
+                        self.modelDownloadDetail = "\(wText) / \(eText)"
+                    } else {
+                        self.modelDownloadDetail = ByteCountFormatter.string(fromByteCount: written, countStyle: .file)
+                    }
+                }
+            },
+            onCompletion: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.downloadingModelID = nil
+                    self.modelDownloadProgress = 0
+                    self.modelDownloadDetail = ""
+                    switch result {
+                    case .success:
+                        DepthModelCache.shared.invalidate()
+                        self.reloadModelInventory()
+                        if self.isDepthModelAvailable {
+                            for i in self.photos.indices where self.photos[i].depthMap?.source == .personSegmentation {
+                                self.photos[i].depthMap = nil
+                            }
+                            if self.currentDepthSource == .personSegmentation {
+                                self.currentDepthSource = nil
+                            }
+                        }
+                        if !self.isDenoiseModelAvailable(self.look.denoise.model) && self.hasAnyDenoiseModel {
+                            self.look.denoise.model = self.preferredDenoiseModelID
+                        }
+                        self.message = "已下载并安装：\(self.modelDisplayName(spec.id))"
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                        if self.look.bokeh.isActive || self.look.denoise.enabled {
+                            self.scheduleRender()
+                        }
+                    case .failure(HookError.cancelled):
+                        self.message = "已取消下载"
+                    case .failure(let error):
+                        self.message = "下载模型失败：\(error.localizedDescription)"
+                        UINotificationFeedbackGenerator().notificationOccurred(.error)
+                    }
+                }
+            }
+        )
+    }
+
+    func cancelModelDownload() {
+        modelDownloader.cancel()
+        downloadingModelID = nil
+        modelDownloadProgress = 0
+        modelDownloadDetail = ""
     }
 
     func importModelFile(from url: URL) {

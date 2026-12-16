@@ -86,12 +86,19 @@ struct ModelSpec: Decodable, Equatable, Sendable {
   let channels: Int
   let file: String
   let kind: String?
+  let url: String?
 
-  init(id: String, channels: Int, file: String, kind: String? = nil) {
+  init(id: String, channels: Int, file: String, kind: String? = nil, url: String? = nil) {
     self.id = id
     self.channels = channels
     self.file = file
     self.kind = kind
+    self.url = url
+  }
+
+  var downloadURL: URL? {
+    guard let url, !url.isEmpty else { return nil }
+    return URL(string: url)
   }
 
   var isDepthModel: Bool {
@@ -546,6 +553,111 @@ enum ModelStore {
         throw ModelStoreError.invalidArchive("Deflate 解压数据错误")
       }
     }
+  }
+}
+
+/// Streaming on-disk downloader for one-click in-app AI model installation into `Documents/Models/`.
+final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+  private var session: URLSession?
+  private var task: URLSessionDownloadTask?
+  private var onProgress: ((Double, Int64, Int64) -> Void)?
+  private var onCompletion: ((Result<[String], Error>) -> Void)?
+  private var expectedFilename: String = "model.zip"
+  private let lock = NSLock()
+
+  func start(
+    url: URL,
+    onProgress: @escaping (Double, Int64, Int64) -> Void,
+    onCompletion: @escaping (Result<[String], Error>) -> Void
+  ) {
+    cancel()
+    lock.lock()
+    self.onProgress = onProgress
+    self.onCompletion = onCompletion
+    self.expectedFilename = url.lastPathComponent.isEmpty ? "model.zip" : url.lastPathComponent
+    let config = URLSessionConfiguration.default
+    config.waitsForConnectivity = true
+    config.timeoutIntervalForRequest = 60
+    config.timeoutIntervalForResource = 1800
+    let s = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    let t = s.downloadTask(with: url)
+    self.session = s
+    self.task = t
+    lock.unlock()
+    t.resume()
+  }
+
+  func cancel() {
+    lock.lock()
+    let t = task
+    let s = session
+    task = nil
+    session = nil
+    onProgress = nil
+    onCompletion = nil
+    lock.unlock()
+    t?.cancel()
+    s?.invalidateAndCancel()
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    didWriteData bytesWritten: Int64,
+    totalBytesWritten: Int64,
+    totalBytesExpectedToWrite: Int64
+  ) {
+    lock.lock()
+    let cb = onProgress
+    lock.unlock()
+    let fraction: Double
+    if totalBytesExpectedToWrite > 0 {
+      fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+    } else {
+      fraction = 0
+    }
+    cb?(fraction, totalBytesWritten, totalBytesExpectedToWrite)
+  }
+
+  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+    let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
+    guard (200...299).contains(statusCode) else {
+      finish(.failure(ModelStoreError.invalidArchive("服务器返回 HTTP \(statusCode)，请确认 Release 已上传该模型包")))
+      return
+    }
+    let fm = FileManager.default
+    let staged = fm.temporaryDirectory.appendingPathComponent("cxo-dl-\(UUID().uuidString)-\(expectedFilename)")
+    defer { try? fm.removeItem(at: staged) }
+    do {
+      try fm.moveItem(at: location, to: staged)
+      let imported = try ModelStore.importModel(from: staged)
+      finish(.success(imported))
+    } catch {
+      finish(.failure(error))
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    guard let error else { return }
+    let ns = error as NSError
+    if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled {
+      finish(.failure(HookError.cancelled))
+    } else {
+      finish(.failure(error))
+    }
+  }
+
+  private func finish(_ result: Result<[String], Error>) {
+    lock.lock()
+    let cb = onCompletion
+    let s = session
+    onCompletion = nil
+    onProgress = nil
+    task = nil
+    session = nil
+    lock.unlock()
+    s?.finishTasksAndInvalidate()
+    cb?(result)
   }
 }
 

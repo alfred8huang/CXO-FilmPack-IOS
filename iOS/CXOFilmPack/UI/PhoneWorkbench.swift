@@ -529,28 +529,58 @@ struct PhoneWorkbench: View {
             }
 
             if !model.isDepthModelAvailable && model.currentDepthSource != .hardwareDisparity {
-                HStack(spacing: 8) {
-                    Text("人像分割兜底 · 导入深度模型解锁完整景深")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
-                    Button {
-                        showModelImporter = true
-                    } label: {
-                        Text(model.isImportingModel ? "导入中…" : "导入深度模型")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 32)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                if let depthSpec = model.depthModelSpec, model.downloadingModelID == depthSpec.id {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: model.modelDownloadProgress)
+                        HStack {
+                            Text(model.modelDownloadDetail.isEmpty ? "正在下载深度模型…" : model.modelDownloadDetail)
+                                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            Spacer()
+                            Button("取消") { model.cancelModelDownload() }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.isImportingModel)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    HStack(spacing: 6) {
+                        Text("人像分割兜底 · 下载深度模型解锁完整景深")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        if let depthSpec = model.depthModelSpec, depthSpec.downloadURL != nil {
+                            Button {
+                                model.downloadModel(depthSpec)
+                            } label: {
+                                Text("一键下载")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.black)
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 32)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                        }
+                        Button {
+                            showModelImporter = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 32, height: 32)
+                                .background(Color.accentColor.opacity(0.14), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isImportingModel || model.downloadingModelID != nil)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -659,9 +689,38 @@ struct PhoneWorkbench: View {
                     Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text("外挂 AI 降噪已暂停，不影响光学虚化、人像精修与胶片显影。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if let defaultSpec = model.denoiseModelSpecs.first(where: { $0.id == "drunet_rgb_512" }) ?? model.denoiseModelSpecs.first,
+                       defaultSpec.downloadURL != nil {
+                        if model.downloadingModelID == defaultSpec.id {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: model.modelDownloadProgress)
+                                HStack {
+                                    Text(model.modelDownloadDetail.isEmpty ? "正在下载…" : model.modelDownloadDetail)
+                                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                    Spacer()
+                                    Button("取消") { model.cancelModelDownload() }
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        } else {
+                            Button {
+                                model.downloadModel(defaultSpec)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("一键下载 \(model.modelDisplayName(defaultSpec.id))")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.black)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                        }
+                    }
                     Button {
                         showModelImporter = true
                     } label: {
@@ -671,16 +730,16 @@ struct PhoneWorkbench: View {
                             } else {
                                 Image(systemName: "square.and.arrow.down")
                             }
-                            Text(model.isImportingModel ? "正在导入模型…" : "导入降噪模型（.mlpackage / .zip）")
+                            Text(model.isImportingModel ? "正在导入模型…" : "或从本地文件导入（.mlpackage / .zip）")
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.isImportingModel)
+                    .disabled(model.isImportingModel || model.downloadingModelID != nil)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10)

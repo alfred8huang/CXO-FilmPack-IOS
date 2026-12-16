@@ -176,9 +176,41 @@ struct DenoiseSection: View {
                     Label("未检测到本地降噪模型权重", systemImage: "cube.transparent")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text("外挂 AI 降噪已暂停，不影响光学虚化、人像精修、透视矫正与原有胶片显影。可将模型复制到「文件 → CXO FilmPack → Models」或直接导入。")
+                    Text("外挂 AI 降噪已暂停，不影响光学虚化、人像精修、透视矫正与原有胶片显影。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let defaultSpec = model.denoiseModelSpecs.first(where: { $0.id == "drunet_rgb_512" }) ?? model.denoiseModelSpecs.first,
+                       defaultSpec.downloadURL != nil {
+                        if model.downloadingModelID == defaultSpec.id {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: model.modelDownloadProgress)
+                                HStack {
+                                    Text(model.modelDownloadDetail.isEmpty ? "正在下载…" : model.modelDownloadDetail)
+                                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                    Spacer()
+                                    Button("取消") { model.cancelModelDownload() }
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        } else {
+                            Button {
+                                model.downloadModel(defaultSpec)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("一键下载 \(model.modelDisplayName(defaultSpec.id))")
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color.black)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                        }
+                    }
                     Button {
                         showModelImporter = true
                     } label: {
@@ -188,16 +220,16 @@ struct DenoiseSection: View {
                             } else {
                                 Image(systemName: "square.and.arrow.down")
                             }
-                            Text(model.isImportingModel ? "正在导入模型…" : "导入降噪模型（.mlpackage / .zip）")
+                            Text(model.isImportingModel ? "正在导入模型…" : "从本地文件导入（.mlpackage / .zip）")
                         }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.isImportingModel)
+                    .disabled(model.isImportingModel || model.downloadingModelID != nil)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
@@ -544,9 +576,40 @@ struct BokehSection: View {
 
                 if !model.isDepthModelAvailable && model.currentDepthSource != .hardwareDisparity {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("未安装 AI 深度模型，当前将使用人像分割兜底。导入 DepthAnythingV2SmallF16 可解锁全场景真景深。")
+                        Text("未安装 AI 深度模型，当前使用人像分割兜底。一键下载 Depth Anything V2 可解锁全场景真景深。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let depthSpec = model.depthModelSpec, depthSpec.downloadURL != nil {
+                            if model.downloadingModelID == depthSpec.id {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ProgressView(value: model.modelDownloadProgress)
+                                    HStack {
+                                        Text(model.modelDownloadDetail.isEmpty ? "正在下载…" : model.modelDownloadDetail)
+                                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                        Spacer()
+                                        Button("取消") { model.cancelModelDownload() }
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                            } else {
+                                Button {
+                                    model.downloadModel(depthSpec)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                        Text("一键下载深度模型")
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.black)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                            }
+                        }
                         Button {
                             showDepthImporter = true
                         } label: {
@@ -556,16 +619,16 @@ struct BokehSection: View {
                                 } else {
                                     Image(systemName: "square.and.arrow.down")
                                 }
-                                Text(model.isImportingModel ? "正在导入深度模型…" : "导入深度模型（.mlpackage / .zip）")
+                                Text(model.isImportingModel ? "正在导入…" : "或从本地导入（.mlpackage / .zip）")
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .disabled(model.isImportingModel)
+                        .disabled(model.isImportingModel || model.downloadingModelID != nil)
                     }
                     .padding(10)
                     .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1400,36 +1463,67 @@ struct SettingsView: View {
                         ForEach(model.modelSpecs, id: \.id) { spec in
                             let source = model.modelSource(spec.id)
                             let sizeBytes = model.modelSizes[spec.id]
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(model.modelDisplayName(spec.id))
-                                        .font(.subheadline)
-                                    HStack(spacing: 6) {
-                                        Text(spec.isDepthModel ? "光学深度" : "AI 降噪")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        if let sizeBytes, source == .external {
-                                            Text("· \(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))")
+                            let isDownloadingThis = (model.downloadingModelID == spec.id)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(model.modelDisplayName(spec.id))
+                                            .font(.subheadline)
+                                        HStack(spacing: 6) {
+                                            Text(spec.isDepthModel ? "光学深度" : "AI 降噪")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
+                                            if let sizeBytes, source == .external {
+                                                Text("· \(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    Spacer()
+                                    if isDownloadingThis {
+                                        Button("取消") {
+                                            model.cancelModelDownload()
+                                        }
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                        .buttonStyle(.borderless)
+                                    } else if source == .missing && spec.downloadURL != nil {
+                                        Button {
+                                            model.downloadModel(spec)
+                                        } label: {
+                                            Label("一键下载", systemImage: "arrow.down.circle.fill")
+                                                .font(.footnote.weight(.semibold))
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                                    } else {
+                                        Text(source.displayLabel)
+                                            .font(.footnote.weight(.medium))
+                                            .foregroundStyle(source.isInstalled ? Color.green : Color.secondary)
+                                        if source == .external {
+                                            Button(role: .destructive) {
+                                                model.deleteExternalModel(spec)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.footnote)
+                                                    .frame(width: 44, height: 44)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .accessibilityLabel("删除外置模型 \(model.modelDisplayName(spec.id))")
                                         }
                                     }
                                 }
-                                Spacer()
-                                Text(source.displayLabel)
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(source.isInstalled ? Color.green : Color.secondary)
-                                if source == .external {
-                                    Button(role: .destructive) {
-                                        model.deleteExternalModel(spec)
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .font(.footnote)
-                                            .frame(width: 44, height: 44)
-                                            .contentShape(Rectangle())
+                                if isDownloadingThis {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        ProgressView(value: model.modelDownloadProgress)
+                                        Text(model.modelDownloadDetail.isEmpty ? "正在下载…" : model.modelDownloadDetail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
                                     }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("删除外置模型 \(model.modelDisplayName(spec.id))")
                                 }
                             }
                         }
