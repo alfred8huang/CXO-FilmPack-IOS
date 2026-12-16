@@ -47,9 +47,11 @@ iPhone & iPad 胶片照片编辑器 · RAW 显影 · ProRAW / Indigo DNG · 开�
      - `drunet_rgb_512.mlpackage`（DRUNet 相机 RAW AI 降噪，支持 Auto ISO / Sigma）
      - `nafnet_rgb_512.mlpackage`（NAFNet 相机 RAW AI 降噪）
      - `DepthAnythingV2SmallF16.mlpackage`（可选，Depth Anything V2 通用全场景深度估计，解锁风景/静物/RAW 完整物理虚化）
-   - **方式 A（推荐，App 内一键导入）**：打开 CXO FilmPack → **设置 → AI 模型 → 导入外置模型（`.mlpackage` / `.zip`）**（或在降噪/虚化面板的提示卡片中点击导入），选中对应模型包或压缩包即可自动解压/复制到 `Documents/Models/` 并立即生效。
-   - **方式 B（系统「文件」App 手动拷贝）**：打开 iOS/iPadOS「文件」App → **我的 iPhone / 我的 iPad → CXO FilmPack → Models**，将 `.mlpackage` 或已编译的 `.mlmodelc` 文件夹直接拖入，返回 App 即可自动识别（在设置页显示「已外置」并支持一键删除释放空间）。
-   - **LiveContainer 用户提示**：如在 LiveContainer 中运行，优先推荐使用 **方式 A（App 内一键导入）**，可直接导入至当前容器沙盒的 `Documents/Models/` 目录，无需手动寻找容器路径。
+   - **方式 A（推荐，直接下载后移入 `Documents/Models/`）**：下载对应模型包（如为 `.zip` 请先在「文件」App 中点一下解压得到 `.mlpackage` 文件夹），然后直接移动/拷贝到：
+     - 普通安装 / 巨魔 / Xcode：**「文件」App → 我的 iPhone / 我的 iPad → CXO FilmPack → Models**
+     - LiveContainer：**「文件」App → 我的 iPhone / 我的 iPad → LiveContainer → Data → Application → CXO FilmPack → Documents → Models**（首次打开 App 后会自动创建 `Models` 文件夹）
+     - 放好后返回 App 即可自动识别（在「设置 → AI 模型」中显示「已外置」，无需重复占用双份导入空间，也支持一键删除释放空间）。
+   - **方式 B（备选，App 内导入）**：若不方便找容器路径，也可在 App 内 **设置 → AI 模型 → 导入外置模型（`.mlpackage` / `.zip`）**（或降噪/虚化面板提示卡片）直接选取导入。
 3. **开发者全量内置打包选项**
    - 如需将 `Assets/` 下的所有 AI 模型重新打进单一 IPA（适合 Xcode 真机直装或 TrollStore），运行：
      ```sh
