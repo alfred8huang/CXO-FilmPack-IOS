@@ -416,7 +416,11 @@ enum ModelStore {
     }
 
     let fm = FileManager.default
-    let rootCanonical = destinationDir.standardizedFileURL.path
+    var rootCanonical = destinationDir.resolvingSymlinksInPath().standardizedFileURL.path
+    while rootCanonical.count > 1 && rootCanonical.hasSuffix("/") {
+      rootCanonical.removeLast()
+    }
+    let rootURL = URL(fileURLWithPath: rootCanonical, isDirectory: true)
     var cursor = 0
     for _ in 0..<entryCount {
       guard cursor + 46 <= cdData.count, readLE32(cdData, cursor) == 0x02014b50 else {
@@ -440,8 +444,17 @@ enum ModelStore {
         continue
       }
 
-      let outURL = destinationDir.appendingPathComponent(rawName).standardizedFileURL
-      guard outURL.path == rootCanonical || outURL.path.hasPrefix(rootCanonical + "/") else {
+      // Reject absolute paths or parent-directory traversal (Zip Slip) cleanly.
+      let normalizedName = rawName.replacingOccurrences(of: "\\", with: "/")
+      if normalizedName.hasPrefix("/") || normalizedName.split(separator: "/").contains("..") {
+        throw ModelStoreError.invalidArchive("非法路径：\(rawName)")
+      }
+      let outURL = rootURL.appendingPathComponent(normalizedName).standardizedFileURL
+      var outPath = outURL.path
+      while outPath.count > 1 && outPath.hasSuffix("/") {
+        outPath.removeLast()
+      }
+      guard outPath == rootCanonical || outPath.hasPrefix(rootCanonical + "/") else {
         throw ModelStoreError.invalidArchive("非法路径：\(rawName)")
       }
 
