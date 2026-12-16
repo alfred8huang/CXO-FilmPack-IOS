@@ -500,6 +500,19 @@ struct PortraitSection: View {
 
                 switch portraitTab {
                 case .blemish:
+                    if model.isSkinRetouchModelAvailable {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor)
+                            Text("AI 祛痘已就绪")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
                     ParamSlider(
                         title: "自动祛痘",
                         value: Binding(
@@ -1087,6 +1100,181 @@ struct CompositionEntryCard: View {
     }
 }
 
+/// Optional external Real-ESRGAN 2× Super-Resolution inspector section (export-only, 50MP cap).
+struct SuperResSection: View {
+    @Environment(EditorModel.self) private var model
+    @State private var showModelImporter = false
+
+    private var predictedPlan: SuperResPlan? {
+        guard let photo = model.currentPhoto else { return nil }
+        let eff = model.estimatedPostCropSize(for: photo)
+        return SuperRes.plan(width: eff.width, height: eff.height)
+    }
+
+    var body: some View {
+        @Bindable var m = model
+        let installed = model.isSuperResModelAvailable
+        let plan = predictedPlan
+        let bypassed = plan?.bypassedBecauseAlreadyHighRes ?? false
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Toggle(isOn: Binding(
+                    get: { installed && model.look.superRes.enabled },
+                    set: { newVal in
+                        guard installed else { return }
+                        model.look.superRes.enabled = newVal
+                    }
+                )) {
+                    Text("AI 超分").font(.subheadline.weight(.semibold))
+                }
+                .disabled(!installed)
+                .fixedSize()
+
+                Text("导出时执行 AI 超分")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.07), in: Capsule())
+
+                Spacer(minLength: 0)
+
+                Button("重置") {
+                    model.look.resetSuperRes()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                .font(.footnote)
+                .frame(minHeight: 44)
+                .disabled(!model.look.hasSuperResChanges)
+            }
+
+            if !installed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("未安装外置 AI 超分模型（sr_x2_512.mlpackage）", systemImage: "cube.transparent")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    if let srSpec = model.superResModelSpec, srSpec.downloadURL != nil {
+                        if model.downloadingModelID == srSpec.id {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: model.modelDownloadProgress)
+                                HStack {
+                                    Text(model.modelDownloadDetail.isEmpty ? "正在下载超分模型…" : model.modelDownloadDetail)
+                                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                    Spacer()
+                                    Button("取消") { model.cancelModelDownload() }
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        } else {
+                            Button {
+                                model.downloadModel(srSpec)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("一键下载 \(model.modelDisplayName(srSpec.id))")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.black)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                        }
+                    }
+
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isImportingModel {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            Text(model.isImportingModel ? "正在导入模型…" : "或从本地文件导入（.mlpackage / .zip）")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingModel || model.downloadingModelID != nil)
+                }
+                .padding(10)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            } else {
+                if let plan {
+                    if bypassed {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text("原图已达 5000 万像素以上，AI 超分已旁路")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("预计输出")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight))
+                                    .font(.caption.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(model.look.superRes.enabled ? Color.accentColor : Color.primary)
+                            }
+                            Text(plan.passes == 2
+                                 ? "小尺寸裁切图自动串联 4× 超分 · 上限 5000 万像素"
+                                 : "Real-ESRGAN 2× 分块超分 · 上限 5000 万像素 · 颗粒在超分后原生合成")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+
+                if model.look.superRes.enabled && !bypassed {
+                    ParamSlider(
+                        title: "AI 细节融合",
+                        value: Binding(
+                            get: { Double(model.look.superRes.detail) },
+                            set: { model.look.superRes.detail = Float($0) }
+                        ),
+                        range: 0...1,
+                        step: 0.01,
+                        defaultValue: 0.75,
+                        format: { "\(Int(($0 * 100).rounded()))%" }
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .fileImporter(
+            isPresented: $showModelImporter,
+            allowedContentTypes: modelImportContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                model.importModelFile(from: url)
+            }
+        }
+    }
+}
+
 /// The single scrolling "Customize" list: Film / Composition / Development / Graphical effects.
 struct CustomizeView: View {
     var body: some View {
@@ -1269,7 +1457,20 @@ struct ExportView: View {
                 Text("ImageIO  \(dimensions(source.imageIOSize))")
             }
             if photo.ready { Text("预览解码  \(photo.source.isIndigoDNG ? "Indigo" : route)") }
-            Text("预计输出  \(dimensions(source.estimatedSize(maxEdge: edge)))")
+            let baseEst = source.estimatedSize(maxEdge: edge)
+            if photo.look.superRes.enabled && model.isSuperResModelAvailable {
+                let eff = model.estimatedPostCropSize(for: photo, maxEdge: edge)
+                let srPlan = SuperRes.plan(width: eff.width, height: eff.height)
+                if srPlan.bypassedBecauseAlreadyHighRes {
+                    Text("预计输出  \(dimensions((srPlan.outputWidth, srPlan.outputHeight)))")
+                    Text("原图已达 5000 万像素以上，AI 超分已旁路。").foregroundStyle(.secondary)
+                } else {
+                    Text("预计输出  \(SuperRes.formattedSummary(width: srPlan.inputWidth, height: srPlan.inputHeight))")
+                        .foregroundStyle(Color.accentColor)
+                }
+            } else {
+                Text("预计输出  \(dimensions(baseEst))")
+            }
             if edge > 0 {
                 Text("长边限制为 \(edge) px，需要全像素请选择「原尺寸」。").foregroundStyle(.orange)
             }
@@ -1754,7 +1955,13 @@ struct SettingsView: View {
                                         Text(model.modelDisplayName(spec.id))
                                             .font(.subheadline)
                                         HStack(spacing: 6) {
-                                            Text(spec.isDepthModel ? "光学深度" : (spec.isFaceParsingModel ? "人脸分割" : "AI 降噪"))
+                                            Text(
+                                                spec.isDepthModel ? "光学深度"
+                                                : spec.isFaceParsingModel ? "人脸分割"
+                                                : spec.isSkinRetouchModel ? "人像祛痘"
+                                                : spec.isSuperResModel ? "AI 超分"
+                                                : "AI 降噪"
+                                            )
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                             if let sizeBytes, source == .external {

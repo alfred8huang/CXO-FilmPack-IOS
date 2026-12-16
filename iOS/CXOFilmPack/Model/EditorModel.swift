@@ -1046,6 +1046,14 @@ final class EditorModel {
         modelSpecs.first(where: \.isDepthModel)
     }
 
+    var skinRetouchModelSpec: ModelSpec? {
+        modelSpecs.first(where: \.isSkinRetouchModel)
+    }
+
+    var superResModelSpec: ModelSpec? {
+        modelSpecs.first(where: \.isSuperResModel)
+    }
+
     var preferredDenoiseModelID: String {
         if modelInventory["drunet_rgb_512"] == true { return "drunet_rgb_512" }
         if let first = denoiseModelSpecs.first(where: { modelInventory[$0.id] == true }) { return first.id }
@@ -1058,6 +1066,36 @@ final class EditorModel {
 
     var isDepthModelAvailable: Bool {
         depthModelSpec.map { modelInventory[$0.id] == true } ?? false
+    }
+
+    var isSkinRetouchModelAvailable: Bool {
+        skinRetouchModelSpec.map { modelInventory[$0.id] == true } ?? false
+    }
+
+    var isSuperResModelAvailable: Bool {
+        superResModelSpec.map { modelInventory[$0.id] == true } ?? false
+    }
+
+    func estimatedPostCropSize(for photo: Photo, maxEdge: Int = 0) -> (width: Int, height: Int) {
+        var base = photo.source.estimatedSize(maxEdge: maxEdge)
+        let p = photo.look.perspective
+        if p.quarter_turns % 2 != 0 {
+            base = (base.height, base.width)
+        }
+        var w = Double(max(2, base.width))
+        var h = Double(max(2, base.height))
+        if let aspect = p.aspect, aspect > 0.05 {
+            let curAspect = w / h
+            if curAspect > aspect {
+                w = h * aspect
+            } else {
+                h = w / aspect
+            }
+        }
+        let z = max(1.0, p.zoom)
+        w /= z
+        h /= z
+        return (max(2, Int(w.rounded())), max(2, Int(h.rounded())))
     }
 
     func isDenoiseModelAvailable(_ id: String) -> Bool {
@@ -1074,6 +1112,8 @@ final class EditorModel {
         case "nafnet_rgb_512": "NAFNet RGB 512"
         case "depth_anything_v2_small": "Depth Anything V2 Small"
         case "face_parsing_512": "BiSeNet 人脸分割 512"
+        case "skin_retouch_512": "AI 祛痘精修 512"
+        case "sr_x2_512": "AI 超分 2×（Real-ESRGAN）"
         default: id
         }
     }
@@ -1111,6 +1151,8 @@ final class EditorModel {
                     switch result {
                     case .success:
                         DepthModelCache.shared.invalidate()
+                        PortraitRetouch.invalidateExternalModels()
+                        SuperRes.invalidateModelCache()
                         self.reloadModelInventory()
                         if self.isDepthModelAvailable {
                             for i in self.photos.indices where self.photos[i].depthMap?.source == .personSegmentation {
@@ -1158,6 +1200,8 @@ final class EditorModel {
             switch outcome {
             case .success(let names):
                 DepthModelCache.shared.invalidate()
+                PortraitRetouch.invalidateExternalModels()
+                SuperRes.invalidateModelCache()
                 self.reloadModelInventory()
                 if self.isDepthModelAvailable {
                     // Upgrade any previously estimated person-segmentation fallback caches to AI depth.
@@ -1188,7 +1232,12 @@ final class EditorModel {
         do {
             try ModelStore.deleteExternalModel(for: spec)
             DepthModelCache.shared.invalidate()
+            PortraitRetouch.invalidateExternalModels()
+            SuperRes.invalidateModelCache()
             reloadModelInventory()
+            if spec.isSuperResModel && !isSuperResModelAvailable {
+                look.superRes.enabled = false
+            }
             if spec.isDepthModel && !isDepthModelAvailable {
                 for i in photos.indices where photos[i].depthMap?.source == .aiDepthModel {
                     photos[i].depthMap = nil
@@ -1276,6 +1325,7 @@ final class EditorModel {
         case "geometry": "几何透视"
         case "portrait_detect": "人脸识别"
         case "portrait": "人像精修"
+        case "super_res": "AI 超分"
         case "output": "渲染与输出"
         default: stage
         }
@@ -1379,6 +1429,7 @@ final class EditorModel {
         o.perspective = look.perspective
         o.bokeh = look.bokeh
         o.portrait = look.portrait
+        o.superRes = look.superRes
         o.interactiveQuality = interactiveQuality
         o.models = modelsDirectory
         let targetPhoto = photos.first(where: { $0.id == photoID })

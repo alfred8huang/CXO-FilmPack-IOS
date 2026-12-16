@@ -4,17 +4,29 @@ import SwiftUI
 /// RGB histogram + render status bar on the canvas, collapsible bottom photo strip, and slim top bar.
 struct PadLayout: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case films = "胶片", denoise = "降噪", customize = "后处理", photos = "照片"
+        case films = "胶片", tone = "影调", portraitOptics = "人像与光学", photos = "照片"
+        var id: String { rawValue }
+    }
+
+    enum FilmSubTab: String, CaseIterable, Identifiable {
+        case library = "胶片", grain = "颗粒", edge = "边缘"
+        var id: String { rawValue }
+    }
+
+    enum PortraitOpticsSubTab: String, CaseIterable, Identifiable {
+        case portrait = "人像", bokeh = "光学虚化", denoise = "AI 降噪", superRes = "AI 超分"
         var id: String { rawValue }
     }
 
     @Environment(EditorModel.self) private var model
     @State private var tab: Tab = .films
+    @State private var filmSubTab: FilmSubTab = .library
+    @State private var portraitOpticsTab: PortraitOpticsSubTab = .portrait
     @State private var showPanel = true
     @State private var showStrip = true
 
     private var showHistogram: Bool {
-        model.alwaysShowHistogram || (showPanel && tab == .customize)
+        model.alwaysShowHistogram || (showPanel && tab == .tone)
     }
 
     private var histogramImage: UIImage? {
@@ -96,14 +108,16 @@ struct PadLayout: View {
         }
         .onChange(of: tab) { _, newTab in
             if newTab != .photos && !model.isPhotoGridMode && model.sheet != .export { model.clearSelection() }
-            model.isBokehFocusTapActive = (newTab == .customize && model.look.bokeh.enabled)
-            if newTab != .customize { model.isBlemishSpotTapActive = false }
+            syncCanvasTapStates()
         }
-        .onChange(of: model.look.bokeh.enabled) { _, enabled in
-            model.isBokehFocusTapActive = (tab == .customize && enabled)
+        .onChange(of: portraitOpticsTab) { _, _ in
+            syncCanvasTapStates()
+        }
+        .onChange(of: showPanel) { _, _ in
+            syncCanvasTapStates()
         }
         .onAppear {
-            model.isBokehFocusTapActive = (tab == .customize && model.look.bokeh.enabled)
+            syncCanvasTapStates()
         }
         .onDisappear {
             model.isBokehFocusTapActive = false
@@ -112,6 +126,13 @@ struct PadLayout: View {
         .animation(.smooth(duration: 0.25), value: showPanel)
         .animation(.smooth(duration: 0.25), value: showStrip)
         .animation(.smooth(duration: 0.22), value: showHistogram)
+    }
+
+    private func syncCanvasTapStates() {
+        model.isBokehFocusTapActive = showPanel && tab == .portraitOptics && portraitOpticsTab == .bokeh
+        if !showPanel || tab != .portraitOptics || portraitOpticsTab != .portrait {
+            model.isBlemishSpotTapActive = false
+        }
     }
 
     private var rightInset: CGFloat { showPanel ? 352 : 0 }
@@ -288,15 +309,85 @@ struct PadLayout: View {
             switch tab {
             case .films:
                 filmInspectorHeader
-                FilmLibraryView(columns: 2)
-            case .denoise:
+                GlassGroup(spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(FilmSubTab.allCases) { sub in
+                            let selected = (filmSubTab == sub)
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) { filmSubTab = sub }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } label: {
+                                Text(sub.rawValue)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? Color.black : Color.primary)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                        }
+                    }
+                }
+                switch filmSubTab {
+                case .library:
+                    FilmLibraryView(columns: 2)
+                case .grain:
+                    ScrollView {
+                        GrainView().padding(.bottom, 12)
+                    }
+                    .scrollIndicators(.hidden)
+                case .edge:
+                    ScrollView {
+                        EdgeView().padding(.bottom, 12)
+                    }
+                    .scrollIndicators(.hidden)
+                }
+            case .tone:
                 ScrollView {
-                    DenoiseSection().padding(.bottom, 12)
+                    VStack(spacing: 12) {
+                        LightSection()
+                        ColorSection()
+                        FrameSection()
+                    }
+                    .padding(.bottom, 12)
                 }
                 .scrollIndicators(.hidden)
-            case .customize:
+            case .portraitOptics:
+                GlassGroup(spacing: 4) {
+                    HStack(spacing: 4) {
+                        ForEach(PortraitOpticsSubTab.allCases) { sub in
+                            let selected = (portraitOpticsTab == sub)
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) { portraitOpticsTab = sub }
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } label: {
+                                Text(sub.rawValue)
+                                    .font(.caption2.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .foregroundStyle(selected ? Color.black : Color.primary)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                        }
+                    }
+                }
                 ScrollView {
-                    CustomizeView().padding(.bottom, 12)
+                    Group {
+                        switch portraitOpticsTab {
+                        case .portrait:
+                            PortraitSection()
+                        case .bokeh:
+                            BokehSection()
+                        case .denoise:
+                            DenoiseSection()
+                        case .superRes:
+                            SuperResSection()
+                        }
+                    }
+                    .padding(.bottom, 12)
                 }
                 .scrollIndicators(.hidden)
             case .photos:

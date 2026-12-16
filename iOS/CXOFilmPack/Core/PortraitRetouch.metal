@@ -74,7 +74,7 @@ static inline float skinChromaWeight(float3 rgb) {
     float y  =  0.2990f * c.r + 0.5870f * c.g + 0.1140f * c.b;
     float cb = -0.1687f * c.r - 0.3313f * c.g + 0.5000f * c.b + 0.5f;
     float cr =  0.5000f * c.r - 0.4187f * c.g - 0.0813f * c.b + 0.5f;
-    float wY  = smoothstep(0.04f, 0.14f, y) * (1.0f - smoothstep(0.99f, 1.08f, y));
+    float wY  = smoothstep(0.025f, 0.11f, y) * (1.0f - smoothstep(0.99f, 1.08f, y));
     float wCb = smoothstep(0.30f, 0.37f, cb) * (1.0f - smoothstep(0.52f, 0.58f, cb));
     float wCr = smoothstep(0.49f, 0.535f, cr) * (1.0f - smoothstep(0.73f, 0.80f, cr));
     // Relax warmBias on bright specular skin highlights where R ≈ G ≈ B.
@@ -165,7 +165,7 @@ kernel void cxoPortraitBlemish(
         float bgY = luma709(bg);
         float darkDeficit = max(0.0f, bgY - origY);
 
-        // 1A. Auto Acne (targets reddish + darker isolated spots/pimple marks).
+        // 1A. Auto Acne (targets reddish spots, dark-red marks, and side-lit 3D skin-colored bumps / closed comedones).
         if (u.acne > 0.001f && effSkin > 0.002f) {
             float origRG = orig.r - orig.g;
             float bgRG = bg.r - bg.g;
@@ -175,9 +175,48 @@ kernel void cxoPortraitBlemish(
                             * smoothstep(0.006f, 0.032f, redExcess);
             // Also catch small isolated inflamed dark-red marks.
             float darkRedScore = smoothstep(0.030f, 0.11f, darkDeficit) * smoothstep(0.004f, 0.025f, origRG - bgRG + 0.01f);
-            float maskAcne = clamp(max(acneScore, darkRedScore * 0.85f) * u.acne * effSkin, 0.0f, 0.96f);
+
+            // 3D dipole closed-comedone / small bump detection under strong side lighting:
+            // Detect isolated bright cap or dark shadow pocket paired with opposite-polarity neighbor at 0.55r ~ 1.05r,
+            // excluding broad smooth nose-bridge / cheekbone highlights.
+            float brightExcess = max(0.0f, origY - bgY);
+            float bumpScore = 0.0f;
+            if (brightExcess > 0.012f || darkDeficit > 0.014f) {
+                float maxOppDark = 0.0f;
+                float maxOppBright = 0.0f;
+                float sameBrightCount = 0.0f;
+                float sameDarkCount = 0.0f;
+                for (int d = 0; d < 8; ++d) {
+                    float ang = float(d) * (6.2831853f / 8.0f);
+                    float2 dir = float2(cos(ang), sin(ang));
+                    float2 uvNear = clamp(srcUV + dir * (rad * 0.58f) * texel, float2(0.0f), float2(1.0f));
+                    float2 uvFar  = clamp(srcUV + dir * (rad * 1.00f) * texel, float2(0.0f), float2(1.0f));
+                    float yNear = luma709(sampleLinearRGB(srcTex, uvNear));
+                    float yFar  = luma709(sampleLinearRGB(srcTex, uvFar));
+                    maxOppDark = max(maxOppDark, max(bgY - yNear, bgY - yFar));
+                    maxOppBright = max(maxOppBright, max(yNear - bgY, yFar - bgY));
+                    if (yNear - bgY > 0.015f) { sameBrightCount += 1.0f; }
+                    if (bgY - yNear > 0.015f) { sameDarkCount += 1.0f; }
+                }
+                float litIsolated = 1.0f - smoothstep(4.0f, 6.5f, sameBrightCount);
+                float litBump = smoothstep(0.014f, 0.065f, brightExcess)
+                              * smoothstep(0.012f, 0.055f, maxOppDark)
+                              * litIsolated
+                              * (1.0f - smoothstep(0.26f, 0.44f, brightExcess));
+                float darkIsolated = 1.0f - smoothstep(4.0f, 6.5f, sameDarkCount);
+                float shadowBump = smoothstep(0.016f, 0.072f, darkDeficit)
+                                 * smoothstep(0.012f, 0.055f, maxOppBright)
+                                 * darkIsolated
+                                 * (1.0f - smoothstep(0.26f, 0.44f, darkDeficit));
+                bumpScore = max(litBump, shadowBump);
+            }
+
+            float baseAcne = max(acneScore, darkRedScore * 0.85f);
+            float bumpTerm = bumpScore * 0.92f;
+            float maskAcne = clamp(max(baseAcne, bumpTerm) * u.acne * effSkin, 0.0f, 0.96f);
             if (maskAcne > 0.001f) {
-                float3 rebuilt = bg + microDetail * 0.32f;
+                float detailKeep = (bumpTerm > baseAcne) ? 0.14f : 0.32f;
+                float3 rebuilt = bg + microDetail * detailKeep;
                 color = mix(color, rebuilt, maskAcne);
             }
         }

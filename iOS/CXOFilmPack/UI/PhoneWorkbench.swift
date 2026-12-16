@@ -8,30 +8,41 @@ private let warmGoldDot = Color(red: 0.87, green: 0.74, blue: 0.52)
 
 enum PhoneModule: String, CaseIterable, Identifiable {
     case film = "胶片"
+    case adjust = "影调"
     case portrait = "人像"
-    case bokeh = "虚化"
-    case grain = "颗粒"
-    case denoise = "降噪"
-    case adjust = "后处理"
+    case optics = "光学"
 
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .film: "film.stack"
-        case .portrait: "face.smiling"
-        case .bokeh: "camera.aperture"
-        case .grain: "circle.dotted"
-        case .denoise: "sparkles"
         case .adjust: "slider.horizontal.3"
+        case .portrait: "face.smiling"
+        case .optics: "camera.aperture"
         }
     }
+}
+
+enum FilmSubTab: String, CaseIterable, Identifiable {
+    case film = "胶片"
+    case grain = "颗粒"
+    case edge = "边缘"
+
+    var id: String { rawValue }
+}
+
+enum OpticsSubTab: String, CaseIterable, Identifiable {
+    case bokeh = "光学虚化"
+    case denoise = "AI 降噪"
+    case superRes = "AI 超分"
+
+    var id: String { rawValue }
 }
 
 enum AdjustSubTab: String, CaseIterable, Identifiable {
     case light = "光效"
     case color = "颜色"
     case curve = "曲线"
-    case edge = "边缘"
 
     var id: String { rawValue }
     var icon: String {
@@ -39,7 +50,6 @@ enum AdjustSubTab: String, CaseIterable, Identifiable {
         case .light: "sun.max"
         case .color: "paintpalette"
         case .curve: "point.topleft.down.to.point.bottomright.curvepath"
-        case .edge: "square.dashed"
         }
     }
 }
@@ -141,6 +151,8 @@ struct RenderStatusBar: View {
 struct PhoneWorkbench: View {
     @Environment(EditorModel.self) private var model
     @Binding var activeModule: PhoneModule?
+    @State private var filmTab: FilmSubTab = .film
+    @State private var opticsTab: OpticsSubTab = .bokeh
     @State private var activeAdjustTab: AdjustSubTab? = .light
     @State private var portraitTab: PortraitSectionTab = .blemish
     @State private var filmGroupMode: FilmGroupMode = .brand
@@ -160,14 +172,17 @@ struct PhoneWorkbench: View {
         .animation(.smooth(duration: 0.22), value: activeModule)
         .animation(.smooth(duration: 0.2), value: activeAdjustTab)
         .onChange(of: activeModule) { _, newValue in
-            model.isBokehFocusTapActive = (newValue == .bokeh)
+            model.isBokehFocusTapActive = (newValue == .optics && opticsTab == .bokeh)
             if newValue != .portrait { model.isBlemishSpotTapActive = false }
+        }
+        .onChange(of: opticsTab) { _, newTab in
+            model.isBokehFocusTapActive = (activeModule == .optics && newTab == .bokeh)
         }
         .onChange(of: portraitTab) { _, newTab in
             if newTab != .blemish { model.isBlemishSpotTapActive = false }
         }
         .onAppear {
-            model.isBokehFocusTapActive = (activeModule == .bokeh)
+            model.isBokehFocusTapActive = (activeModule == .optics && opticsTab == .bokeh)
         }
         .onDisappear {
             model.isBokehFocusTapActive = false
@@ -281,12 +296,14 @@ struct PhoneWorkbench: View {
 
     private func isModuleModified(_ module: PhoneModule) -> Bool {
         switch module {
-        case .film: model.look.strength != 100
-        case .portrait: model.look.hasPortraitChanges
-        case .bokeh: model.look.hasBokehChanges
-        case .grain: model.look.hasGrainChanges
-        case .denoise: model.look.hasDenoiseChanges
-        case .adjust: model.look.hasLightChanges || model.look.hasColorChanges || model.look.hasCurveChanges || model.look.hasEdgeChanges
+        case .film:
+            model.look.strength != 100 || model.look.hasGrainChanges || model.look.hasEdgeChanges
+        case .adjust:
+            model.look.hasLightChanges || model.look.hasColorChanges || model.look.hasCurveChanges
+        case .portrait:
+            model.look.hasPortraitChanges
+        case .optics:
+            model.look.hasBokehChanges || model.look.hasDenoiseChanges || model.look.hasSuperResChanges
         }
     }
 
@@ -316,16 +333,12 @@ struct PhoneWorkbench: View {
         switch module {
         case .film:
             filmInlinePanel
-        case .portrait:
-            portraitInlinePanel
-        case .bokeh:
-            bokehInlinePanel
-        case .grain:
-            grainInlinePanel
-        case .denoise:
-            denoiseInlinePanel
         case .adjust:
             adjustDualTierPanel
+        case .portrait:
+            portraitInlinePanel
+        case .optics:
+            opticsInlinePanel
         }
     }
 
@@ -461,6 +474,20 @@ struct PhoneWorkbench: View {
                 VStack(spacing: 6) {
                     switch portraitTab {
                     case .blemish:
+                        if model.isSkinRetouchModelAvailable {
+                            HStack(spacing: 5) {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.accentColor)
+                                Text("AI 祛痘已就绪")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                         CompactParamSlider(
                             title: "自动祛痘",
                             value: model.floatBinding(\.portrait.acne),
@@ -718,15 +745,72 @@ struct PhoneWorkbench: View {
         .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    // MARK: Optical Lens Bokeh Inline Panel
+    // MARK: Optics Inline Panel (Optical Bokeh | AI Denoise | AI SuperRes)
 
-    private var bokehInlinePanel: some View {
+    private func isOpticsTabModified(_ tab: OpticsSubTab) -> Bool {
+        switch tab {
+        case .bokeh: model.look.hasBokehChanges
+        case .denoise: model.look.hasDenoiseChanges
+        case .superRes: model.look.hasSuperResChanges
+        }
+    }
+
+    private var opticsInlinePanel: some View {
+        VStack(spacing: 8) {
+            collapseHandle
+
+            GlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(OpticsSubTab.allCases) { tab in
+                        let selected = (opticsTab == tab)
+                        let modified = isOpticsTabModified(tab)
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) { opticsTab = tab }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.black : Color.primary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .overlay(alignment: .topTrailing) {
+                                    if modified {
+                                        Circle()
+                                            .fill(selected ? Color.black.opacity(0.6) : warmGoldDot)
+                                            .frame(width: 5, height: 5)
+                                            .padding(.top, 6)
+                                            .padding(.trailing, 8)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                    }
+                }
+            }
+
+            switch opticsTab {
+            case .bokeh:
+                bokehInlineContent
+            case .denoise:
+                denoiseInlineContent
+            case .superRes:
+                superResInlineContent
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    // MARK: Optical Lens Bokeh Content
+
+    private var bokehInlineContent: some View {
         @Bindable var m = model
         let enableBokeh = {
             if !model.look.bokeh.enabled { model.look.bokeh.enabled = true }
         }
         return VStack(spacing: 8) {
-            collapseHandle
 
             HStack(spacing: 8) {
                 Toggle(isOn: $m.look.bokeh.enabled) {
@@ -906,12 +990,9 @@ struct PhoneWorkbench: View {
             }
             .frame(maxHeight: 158)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    // MARK: Denoise Inline Panel (Lightweight tab on main canvas for 100-200% pinch-zoom inspection)
+    // MARK: Denoise Content (Lightweight tab on main canvas for 100-200% pinch-zoom inspection)
 
     private func shortDenoiseModelName(_ id: String) -> String {
         switch id {
@@ -921,12 +1002,11 @@ struct PhoneWorkbench: View {
         }
     }
 
-    private var denoiseInlinePanel: some View {
+    private var denoiseInlineContent: some View {
         let route = model.currentRawRoute
         let canEnable = route == .cameraRaw && model.hasAnyDenoiseModel
 
         return VStack(spacing: 8) {
-            collapseHandle
 
             if route == .raw9Linear {
                 HStack(spacing: 8) {
@@ -1158,12 +1238,170 @@ struct PhoneWorkbench: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
-    // MARK: Film Inline Panel
+    // MARK: AI SuperRes Content (Export-Only, 50MP Cap)
+
+    private var superResInlineContent: some View {
+        let installed = model.isSuperResModelAvailable
+        let plan: SuperResPlan? = model.currentPhoto.map { photo in
+            let eff = model.estimatedPostCropSize(for: photo)
+            return SuperRes.plan(width: eff.width, height: eff.height)
+        }
+        let bypassed = plan?.bypassedBecauseAlreadyHighRes ?? false
+
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Toggle(isOn: Binding(
+                    get: { installed && model.look.superRes.enabled },
+                    set: { newVal in
+                        guard installed else { return }
+                        model.look.superRes.enabled = newVal
+                    }
+                )) {
+                    Text("AI 超分").font(.subheadline.weight(.semibold))
+                }
+                .controlSize(.mini)
+                .disabled(!installed)
+                .fixedSize()
+
+                Text("导出时执行 AI 超分")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.07), in: Capsule())
+
+                Spacer(minLength: 0)
+
+                resetGroupCapsule(disabled: !model.look.hasSuperResChanges) {
+                    model.look.resetSuperRes()
+                }
+            }
+
+            if !installed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("未检测到本地超分模型（sr_x2_512.mlpackage）", systemImage: "cube.transparent")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    if let srSpec = model.superResModelSpec, srSpec.downloadURL != nil {
+                        if model.downloadingModelID == srSpec.id {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ProgressView(value: model.modelDownloadProgress)
+                                HStack {
+                                    Text(model.modelDownloadDetail.isEmpty ? "正在下载超分模型…" : model.modelDownloadDetail)
+                                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                    Spacer()
+                                    Button("取消") { model.cancelModelDownload() }
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        } else {
+                            Button {
+                                model.downloadModel(srSpec)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text("一键下载 \(model.modelDisplayName(srSpec.id))")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.black)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                        }
+                    }
+
+                    Button {
+                        showModelImporter = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            if model.isImportingModel {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "square.and.arrow.down")
+                            }
+                            Text(model.isImportingModel ? "正在导入模型…" : "或从本地文件导入（.mlpackage / .zip）")
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isImportingModel || model.downloadingModelID != nil)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                if let plan {
+                    if bypassed {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text("原图已达 5000 万像素以上，AI 超分已旁路")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text("预计输出")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight))
+                                    .font(.caption2.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(model.look.superRes.enabled ? Color.accentColor : Color.primary)
+                            }
+                            Text(plan.passes == 2
+                                 ? "极小裁切图自动 4× 串联超分 · 上限 5000 万像素"
+                                 : "Real-ESRGAN 2× 分块超分 · 上限 5000 万像素 · 颗粒原生合成")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                }
+
+                if model.look.superRes.enabled && !bypassed {
+                    CompactParamSlider(
+                        title: "AI 细节融合",
+                        value: model.floatBinding(\.superRes.detail),
+                        range: 0...1,
+                        step: 0.01,
+                        defaultValue: 0.75,
+                        format: { "\(Int(($0 * 100).rounded()))%" }
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: Film Inline Panel (Film | Grain | Edge)
+
+    private func isFilmTabModified(_ tab: FilmSubTab) -> Bool {
+        switch tab {
+        case .film: model.look.strength != 100
+        case .grain: model.look.hasGrainChanges
+        case .edge: model.look.hasEdgeChanges
+        }
+    }
 
     private var filmFilterOptions: [String] {
         let base = ["全部", "收藏"]
@@ -1195,7 +1433,39 @@ struct PhoneWorkbench: View {
         return VStack(spacing: 8) {
             collapseHandle
 
-            HStack(spacing: 8) {
+            GlassGroup(spacing: 6) {
+                HStack(spacing: 6) {
+                    ForEach(FilmSubTab.allCases) { tab in
+                        let selected = (filmTab == tab)
+                        let modified = isFilmTabModified(tab)
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) { filmTab = tab }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.black : Color.primary)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .overlay(alignment: .topTrailing) {
+                                    if modified {
+                                        Circle()
+                                            .fill(selected ? Color.black.opacity(0.6) : warmGoldDot)
+                                            .frame(width: 5, height: 5)
+                                            .padding(.top, 6)
+                                            .padding(.trailing, 8)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glass(in: Capsule(), interactive: true, tint: selected ? Color.accentColor : nil)
+                    }
+                }
+            }
+
+            switch filmTab {
+            case .film:
+                HStack(spacing: 8) {
                 Button { model.sheet = .library } label: {
                     HStack(spacing: 6) {
                         Text(filmLabel)
@@ -1321,6 +1591,11 @@ struct PhoneWorkbench: View {
                 defaultValue: 100,
                 format: { "\(Int($0.rounded()))%" }
             )
+            case .grain:
+                grainInlineContent
+            case .edge:
+                edgeInlineContent
+            }
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
@@ -1328,9 +1603,9 @@ struct PhoneWorkbench: View {
         .glass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
-    // MARK: Grain Inline Panel
+    // MARK: Grain Inline Content
 
-    private var grainInlinePanel: some View {
+    private var grainInlineContent: some View {
         @Bindable var m = model
         let runtime = model.runtime
         let available = runtime?.grainAvailable ?? false
@@ -1426,13 +1701,34 @@ struct PhoneWorkbench: View {
             }
             .frame(maxHeight: 162)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    // MARK: Edge Inline Content
+
+    private var edgeInlineContent: some View {
+        @Bindable var m = model
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Text("边缘与漏光").font(.subheadline.weight(.semibold))
+                Toggle("", isOn: $m.look.edgeOn)
+                    .labelsHidden()
+                    .controlSize(.mini)
+                Spacer(minLength: 0)
+                resetGroupCapsule(disabled: !model.look.hasEdgeChanges) {
+                    model.look.resetEdge()
+                }
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                edgeControlsBody
+                    .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 162)
+        }
     }
 
 
-    // MARK: Dual-Tier Adjust Panel (Lightroom-style)
+    // MARK: Dual-Tier Adjust Panel (Tone: Light | Color | Curve + Reset)
 
     private var adjustDualTierPanel: some View {
         VStack(spacing: 8) {
@@ -1459,10 +1755,6 @@ struct PhoneWorkbench: View {
                     Toggle("", isOn: $m.look.colorOn)
                         .labelsHidden()
                         .controlSize(.mini)
-                case .edge:
-                    Toggle("", isOn: $m.look.edgeOn)
-                        .labelsHidden()
-                        .controlSize(.mini)
                 case .curve:
                     EmptyView()
                 }
@@ -1482,7 +1774,6 @@ struct PhoneWorkbench: View {
                         switch tab {
                         case .light: lightSliders
                         case .color: colorSliders
-                        case .edge: edgeControlsBody
                         case .curve: EmptyView()
                         }
                     }
@@ -1732,7 +2023,6 @@ struct PhoneWorkbench: View {
         case .light: model.look.hasLightChanges
         case .color: model.look.hasColorChanges
         case .curve: model.look.hasCurveChanges
-        case .edge: model.look.hasEdgeChanges
         }
     }
 
@@ -1741,7 +2031,6 @@ struct PhoneWorkbench: View {
         case .light: model.look.resetLightSliders()
         case .color: model.look.resetColorGroup()
         case .curve: model.look.resetCurve()
-        case .edge: model.look.resetEdge()
         }
     }
 }

@@ -231,9 +231,59 @@ enum PortraitRetouch {
       cachedModel = model
       return model
     }
+    func invalidate() {
+      lock.lock()
+      cachedURL = nil
+      cachedModel = nil
+      lock.unlock()
+    }
   }
 
   private static let biSeNetCache = BiSeNetCache()
+
+  // MARK: - Optional External AI Skin Retouch Cache (skin_retouch_512.mlpackage)
+
+  private final class SkinRetouchCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedURL: URL?
+    private var cachedModel: MLModel?
+
+    func loadModel() -> MLModel? {
+      guard let resolved = ModelSpec.resolve(file: "skin_retouch_512.mlpackage") else { return nil }
+      lock.lock()
+      defer { lock.unlock() }
+      if cachedURL == resolved.url, let model = cachedModel {
+        return model
+      }
+      let cfg = MLModelConfiguration()
+      cfg.computeUnits = .all
+      let compiledURL: URL
+      if resolved.url.pathExtension.lowercased() == "mlmodelc" {
+        compiledURL = resolved.url
+      } else {
+        guard let tmp = try? MLModel.compileModel(at: resolved.url) else { return nil }
+        compiledURL = tmp
+      }
+      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else { return nil }
+      cachedURL = resolved.url
+      cachedModel = model
+      return model
+    }
+
+    func invalidate() {
+      lock.lock()
+      cachedURL = nil
+      cachedModel = nil
+      lock.unlock()
+    }
+  }
+
+  private static let skinRetouchCache = SkinRetouchCache()
+
+  static func invalidateExternalModels() {
+    biSeNetCache.invalidate()
+    skinRetouchCache.invalidate()
+  }
 
   // MARK: - Vision Multi-Face + 19-Point Body Pose + Person Segmentation + Optional BiSeNet
 
@@ -659,6 +709,7 @@ enum PortraitRetouch {
     _ frame: LinearFrame,
     config: PortraitConfig,
     analysis: PortraitFaceAnalysis,
+    interactive: Bool = false,
     progress: (Double) throws -> Void
   ) throws -> LinearFrame {
     let hasFaces = !analysis.faces.isEmpty
@@ -717,13 +768,27 @@ enum PortraitRetouch {
       ? (analysis.faces.map { Float($0.bounds.width) }.reduce(0, +) / Float(analysis.faces.count))
       : 0.18
     let facePx = max(32.0, avgFaceWidth * Float(frame.w))
-    let filterRadiusPx = min(22.0, max(2.5, facePx * 0.028))
+    let filterRadiusPx = min(32.0, max(2.5, facePx * 0.030))
     let refSkinChroma = (hasFaces && config.skinEven > 0.001)
       ? sampleReferenceCheekSkin(frame: frame, faces: analysis.faces)
       : SIMD4<Float>(0, 0, 0, 0)
 
     // Execute Pass 1..3 (face/skin/blemish/faceWarp) in one tiled sweep, then Pass 4 (bodyWarp) if active.
     var working = frame
+
+    // Optional external AI skin retouch channel (low-frequency residual backfill preserving 48MP pores).
+    if hasFaces && !interactive && config.acne > 0.001, let skinModel = skinRetouchCache.loadModel() {
+      try progress(0.06)
+      working = try applyAISkinRetouchResidual(
+        working,
+        faces: analysis.faces,
+        maskABytes: maskABytes,
+        maskW: mw,
+        maskH: mh,
+        acneStrength: config.acne,
+        model: skinModel
+      )
+    }
     let hasStage123 = useBlemishPass || useSkinPass || useFaceWarp
     let stage123ProgressSpan = useBodyWarp ? 0.55 : 0.88
 
@@ -1895,5 +1960,330 @@ enum PortraitRetouch {
     desc.usage = usage
     desc.storageMode = .shared
     return device.makeTexture(descriptor: desc)
+  }
+
+  // MARK: - Optional External AI Skin Retouch (48MP Sharpness-Preserving Low-Frequency Residual)
+
+  /// Runs `skin_retouch_512.mlpackage` on a 1.45× square ROI per face, computes `delta = aiClean - aiInput`
+  /// at 512×512, smoothly upsamples the residual back to full resolution, and applies it strictly inside `skinMask`.
+  /// Never overwrites original pixels with 512×512 AI output; healthy skin retains 100% original pores.
+  private static func applyAISkinRetouchResidual(
+    _ frame: LinearFrame,
+    faces: [PortraitFaceGeometry],
+    maskABytes: [UInt8],
+    maskW: Int,
+    maskH: Int,
+    acneStrength: Float,
+    model: MLModel
+  ) throws -> LinearFrame {
+    guard let inputDesc = model.modelDescription.inputDescriptionsByName.first else { return frame }
+    let inputName = inputDesc.key
+    let inputSize = 512
+    let planeCount = inputSize * inputSize
+
+    // Copy frame only if at least one face succeeds.
+    var outputFrame: LinearFrame? = nil
+    let w = frame.w
+    let h = frame.h
+
+    for face in faces.prefix(6) {
+      autoreleasepool {
+        // Compute 1.45× square ROI in pixel space centered on the detected face.
+        let facePxW = Float(face.bounds.width) * Float(w)
+        let facePxH = Float(face.bounds.height) * Float(h)
+        let sidePx = max(32.0, max(facePxW, facePxH) * 1.45)
+        let cxPx = Float(face.bounds.midX) * Float(w)
+        let cyPx = Float(face.bounds.midY) * Float(h)
+
+        let x0 = max(0, Int(floor(cxPx - sidePx * 0.5)))
+        let y0 = max(0, Int(floor(cyPx - sidePx * 0.5)))
+        let x1 = min(w, Int(ceil(cxPx + sidePx * 0.5)))
+        let y1 = min(h, Int(ceil(cyPx + sidePx * 0.5)))
+        let roiW = x1 - x0
+        let roiH = y1 - y0
+        guard roiW >= 16, roiH >= 16 else { return }
+
+        let srcRef = outputFrame ?? frame
+
+        // Bilinearly sample ROI into 512×512 sRGB float [0, 1] buffer (HWC packed).
+        var aiInput = [Float](repeating: 0, count: planeCount * 3)
+        for py in 0..<inputSize {
+          let sy = Float(y0) + (Float(py) + 0.5) * Float(roiH) / Float(inputSize) - 0.5
+          let iy0 = min(h - 1, max(0, Int(floor(sy))))
+          let iy1 = min(h - 1, iy0 + 1)
+          let fy = max(0, min(1, sy - Float(iy0)))
+          for px in 0..<inputSize {
+            let sx = Float(x0) + (Float(px) + 0.5) * Float(roiW) / Float(inputSize) - 0.5
+            let ix0 = min(w - 1, max(0, Int(floor(sx))))
+            let ix1 = min(w - 1, ix0 + 1)
+            let fx = max(0, min(1, sx - Float(ix0)))
+
+            let c00 = srcRef[iy0 * w + ix0]
+            let c10 = srcRef[iy0 * w + ix1]
+            let c01 = srcRef[iy1 * w + ix0]
+            let c11 = srcRef[iy1 * w + ix1]
+            let top = c00 + (c10 - c00) * fx
+            let bot = c01 + (c11 - c01) * fx
+            let col = top + (bot - top) * fy
+            let idx = (py * inputSize + px) * 3
+            aiInput[idx] = min(1, max(0, col.x))
+            aiInput[idx + 1] = min(1, max(0, col.y))
+            aiInput[idx + 2] = min(1, max(0, col.z))
+          }
+        }
+
+        // Build CoreML input supporting both MLMultiArray [1, 3, 512, 512] and CVPixelBuffer image input.
+        let provider: MLFeatureProvider
+        if inputDesc.value.type == .multiArray {
+          guard let arr = try? MLMultiArray(
+            shape: [1, 3, NSNumber(value: inputSize), NSNumber(value: inputSize)],
+            dataType: .float32
+          ) else { return }
+          let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+          for i in 0..<planeCount {
+            ptr[i] = aiInput[i * 3]
+            ptr[planeCount + i] = aiInput[i * 3 + 1]
+            ptr[planeCount * 2 + i] = aiInput[i * 3 + 2]
+          }
+          guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: arr)]) else {
+            return
+          }
+          provider = p
+        } else if inputDesc.value.type == .image {
+          var pb: CVPixelBuffer?
+          let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, inputSize, inputSize, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary,
+            &pb
+          )
+          guard status == kCVReturnSuccess, let pixelBuffer = pb else { return }
+          CVPixelBufferLockBaseAddress(pixelBuffer, [])
+          if let dstBase = CVPixelBufferGetBaseAddress(pixelBuffer) {
+            let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            let dst = dstBase.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<inputSize {
+              for x in 0..<inputSize {
+                let s = (y * inputSize + x) * 3
+                let d = y * bpr + x * 4
+                dst[d] = UInt8(min(255, max(0, Int((aiInput[s + 2] * 255).rounded()))))
+                dst[d + 1] = UInt8(min(255, max(0, Int((aiInput[s + 1] * 255).rounded()))))
+                dst[d + 2] = UInt8(min(255, max(0, Int((aiInput[s] * 255).rounded()))))
+                dst[d + 3] = 255
+              }
+            }
+          }
+          CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+          guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: pixelBuffer)]) else {
+            return
+          }
+          provider = p
+        } else {
+          return
+        }
+
+        guard let out = try? model.prediction(from: provider) else { return }
+        guard let aiClean = extractRGB512(from: out, expectedSize: inputSize) else { return }
+
+        // Compute low-frequency residual delta = aiClean - aiInput at 512×512.
+        var rawDelta = [Float](repeating: 0, count: planeCount * 3)
+        for i in 0..<(planeCount * 3) {
+          rawDelta[i] = aiClean[i] - aiInput[i]
+        }
+
+        // Smooth delta with a 3×3 tent kernel to guarantee artifact-free upsampling back to 48MP.
+        var delta = [Float](repeating: 0, count: planeCount * 3)
+        for y in 0..<inputSize {
+          let ym = max(0, y - 1)
+          let yp = min(inputSize - 1, y + 1)
+          for x in 0..<inputSize {
+            let xm = max(0, x - 1)
+            let xp = min(inputSize - 1, x + 1)
+            let o = (y * inputSize + x) * 3
+            let idx00 = (ym * inputSize + xm) * 3
+            let idx10 = (ym * inputSize + x) * 3
+            let idx20 = (ym * inputSize + xp) * 3
+            let idx01 = (y * inputSize + xm) * 3
+            let idx21 = (y * inputSize + xp) * 3
+            let idx02 = (yp * inputSize + xm) * 3
+            let idx12 = (yp * inputSize + x) * 3
+            let idx22 = (yp * inputSize + xp) * 3
+            for c in 0..<3 {
+              let v = (
+                rawDelta[idx00 + c] + rawDelta[idx20 + c] + rawDelta[idx02 + c] + rawDelta[idx22 + c]
+                + 2.0 * (rawDelta[idx10 + c] + rawDelta[idx01 + c] + rawDelta[idx21 + c] + rawDelta[idx12 + c])
+                + 4.0 * rawDelta[o + c]
+              ) * (1.0 / 16.0)
+              delta[o + c] = v
+            }
+          }
+        }
+
+        // Lazily materialize destination frame copy on first valid face output.
+        if outputFrame == nil {
+          guard let copy = try? LinearFrame(w, h) else { return }
+          copy.data.update(from: frame.data, count: w * h * 3)
+          outputFrame = copy
+        }
+        guard let dst = outputFrame else { return }
+
+        // Upsample residual back to full-res ROI, gated by skinMask + ROI edge feather.
+        // Only suppress local HF where residual magnitude indicates a real blemish; healthy skin keeps 100% pores.
+        let featherBand = max(4.0, Float(min(roiW, roiH)) * 0.08)
+        for y in y0..<y1 {
+          let fyEdge = min(Float(y - y0), Float(y1 - 1 - y)) / featherBand
+          let wy = min(1.0, max(0.0, fyEdge))
+          let vNorm = (Float(y - y0) + 0.5) / Float(roiH)
+          let dy = vNorm * Float(inputSize) - 0.5
+          let dy0 = min(inputSize - 1, max(0, Int(floor(dy))))
+          let dy1 = min(inputSize - 1, dy0 + 1)
+          let ty = max(0, min(1, dy - Float(dy0)))
+
+          let my = min(maskH - 1, max(0, Int(((Float(y) + 0.5) / Float(h)) * Float(maskH))))
+          let ym = max(0, y - 1)
+          let yp = min(h - 1, y + 1)
+
+          for x in x0..<x1 {
+            let mx = min(maskW - 1, max(0, Int(((Float(x) + 0.5) / Float(w)) * Float(maskW))))
+            let skinM = Float(maskABytes[(my * maskW + mx) * 4]) / 255.0
+            if skinM <= 0.004 { continue }
+
+            let fxEdge = min(Float(x - x0), Float(x1 - 1 - x)) / featherBand
+            let wx = min(1.0, max(0.0, fxEdge))
+            let weight = skinM * min(wx, wy) * acneStrength
+            if weight <= 0.001 { continue }
+
+            let uNorm = (Float(x - x0) + 0.5) / Float(roiW)
+            let dx = uNorm * Float(inputSize) - 0.5
+            let dx0 = min(inputSize - 1, max(0, Int(floor(dx))))
+            let dx1 = min(inputSize - 1, dx0 + 1)
+            let tx = max(0, min(1, dx - Float(dx0)))
+
+            let i00 = (dy0 * inputSize + dx0) * 3
+            let i10 = (dy0 * inputSize + dx1) * 3
+            let i01 = (dy1 * inputSize + dx0) * 3
+            let i11 = (dy1 * inputSize + dx1) * 3
+
+            let dR = (delta[i00] + (delta[i10] - delta[i00]) * tx) * (1 - ty)
+                   + (delta[i01] + (delta[i11] - delta[i01]) * tx) * ty
+            let dG = (delta[i00 + 1] + (delta[i10 + 1] - delta[i00 + 1]) * tx) * (1 - ty)
+                   + (delta[i01 + 1] + (delta[i11 + 1] - delta[i01 + 1]) * tx) * ty
+            let dB = (delta[i00 + 2] + (delta[i10 + 2] - delta[i00 + 2]) * tx) * (1 - ty)
+                   + (delta[i01 + 2] + (delta[i11 + 2] - delta[i01 + 2]) * tx) * ty
+
+            let resMag = sqrt(dR * dR + dG * dG + dB * dB)
+            let orig = srcRef[y * w + x]
+            var baseCol = orig
+
+            // Only suppress local high-frequency texture where residual magnitude is large (real blemish),
+            // leaving healthy pores 100% untouched (hfSuppress == 0 when resMag <= 0.025).
+            if resMag > 0.025 {
+              let t = min(1.0, max(0.0, (resMag - 0.025) / (0.11 - 0.025)))
+              let smoothT = t * t * (3.0 - 2.0 * t)
+              let hfSuppress = smoothT * 0.38 * weight
+              let xm = max(0, x - 1)
+              let xp = min(w - 1, x + 1)
+              let localAvg = (srcRef[ym * w + x] + srcRef[yp * w + x] + srcRef[y * w + xm] + srcRef[y * w + xp]) * 0.25
+              baseCol = orig + (localAvg - orig) * hfSuppress
+            }
+
+            let outCol = RGB(
+              min(1, max(0, baseCol.x + dR * weight)),
+              min(1, max(0, baseCol.y + dG * weight)),
+              min(1, max(0, baseCol.z + dB * weight))
+            )
+            dst[y * w + x] = outCol
+          }
+        }
+      }
+    }
+
+    return outputFrame ?? frame
+  }
+
+  /// Extracts a 512×512 HWC float RGB [0, 1] buffer from either an MLMultiArray or CVPixelBuffer model output.
+  private static func extractRGB512(from out: MLFeatureProvider, expectedSize: Int) -> [Float]? {
+    let area = expectedSize * expectedSize
+    if let arr = out.featureNames.compactMap({ out.featureValue(for: $0)?.multiArrayValue }).first {
+      let shape = arr.shape.map(\.intValue)
+      var rgb = [Float](repeating: 0, count: area * 3)
+      if shape.count == 4, shape[1] == 3, shape[2] == expectedSize, shape[3] == expectedSize {
+        let sC = arr.strides[1].intValue
+        let sY = arr.strides[2].intValue
+        let sX = arr.strides[3].intValue
+        if arr.dataType == .float32 {
+          let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+          var maxVal: Float = 0
+          for y in 0..<expectedSize {
+            for x in 0..<expectedSize {
+              let o = (y * expectedSize + x) * 3
+              let r = ptr[y * sY + x * sX]
+              let g = ptr[sC + y * sY + x * sX]
+              let b = ptr[2 * sC + y * sY + x * sX]
+              maxVal = max(maxVal, max(r, max(g, b)))
+              rgb[o] = r
+              rgb[o + 1] = g
+              rgb[o + 2] = b
+            }
+          }
+          if maxVal > 2.0 {
+            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i] / 255.0)) }
+          } else {
+            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i])) }
+          }
+          return rgb
+        } else {
+          var maxVal: Float = 0
+          for y in 0..<expectedSize {
+            for x in 0..<expectedSize {
+              let o = (y * expectedSize + x) * 3
+              let r = arr[[0, 0, NSNumber(value: y), NSNumber(value: x)]].floatValue
+              let g = arr[[0, 1, NSNumber(value: y), NSNumber(value: x)]].floatValue
+              let b = arr[[0, 2, NSNumber(value: y), NSNumber(value: x)]].floatValue
+              maxVal = max(maxVal, max(r, max(g, b)))
+              rgb[o] = r
+              rgb[o + 1] = g
+              rgb[o + 2] = b
+            }
+          }
+          if maxVal > 2.0 {
+            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i] / 255.0)) }
+          } else {
+            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i])) }
+          }
+          return rgb
+        }
+      }
+      return nil
+    }
+    if let pb = out.featureNames.compactMap({ out.featureValue(for: $0)?.imageBufferValue }).first {
+      CVPixelBufferLockBaseAddress(pb, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+      guard let base = CVPixelBufferGetBaseAddress(pb),
+            CVPixelBufferGetWidth(pb) == expectedSize,
+            CVPixelBufferGetHeight(pb) == expectedSize
+      else { return nil }
+      let bpr = CVPixelBufferGetBytesPerRow(pb)
+      let fmt = CVPixelBufferGetPixelFormatType(pb)
+      let src = base.assumingMemoryBound(to: UInt8.self)
+      var rgb = [Float](repeating: 0, count: area * 3)
+      let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
+      for y in 0..<expectedSize {
+        for x in 0..<expectedSize {
+          let s = y * bpr + x * 4
+          let o = (y * expectedSize + x) * 3
+          if isBGRA {
+            rgb[o] = Float(src[s + 2]) / 255.0
+            rgb[o + 1] = Float(src[s + 1]) / 255.0
+            rgb[o + 2] = Float(src[s]) / 255.0
+          } else {
+            rgb[o] = Float(src[s]) / 255.0
+            rgb[o + 1] = Float(src[s + 1]) / 255.0
+            rgb[o + 2] = Float(src[s + 2]) / 255.0
+          }
+        }
+      }
+      return rgb
+    }
+    return nil
   }
 }

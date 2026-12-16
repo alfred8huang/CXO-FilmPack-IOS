@@ -8,6 +8,7 @@ struct PhotoOptions {
   var perspective = PerspectiveConfig()
   var bokeh = BokehConfig()
   var portrait = PortraitConfig()
+  var superRes = SuperResConfig()
   var interactiveQuality = false
   var models = Bundle.main.bundleURL.appendingPathComponent("Assets")
   var sourceURL: URL? = nil
@@ -38,6 +39,7 @@ struct PhotoOptions {
       || perspective.appliesGeometry
       || bokeh.isActive
       || portrait.isActive
+      || (!interactive && superRes.isActive && SuperRes.isModelAvailable)
   }
 }
 
@@ -102,6 +104,7 @@ enum PhotoBackend {
     let geometry = o.perspective.appliesGeometry
     let bokehActive = o.bokeh.isActive
     let portraitActive = o.portrait.isActive
+    let superResActive = !interactive && o.superRes.isActive && SuperRes.isModelAvailable
     var f = try LinearFrame(w, h)
     let rawBytes: Data
     if src.cacheBacked, let rawSource = src.cameraRaw {
@@ -275,9 +278,9 @@ enum PhotoBackend {
       warp = try Warp(f, pose, o.perspective)
     }
 
-    // When Portrait retouch is active alongside geometry, materialize the warped frame now so Portrait
-    // operates cleanly in post-geometry, post-film perceptual space BEFORE grain & edge.
-    if let activeWarp = warp, portraitActive {
+    // When Portrait retouch or export SuperRes is active alongside geometry, materialize the warped frame now
+    // so Portrait & SuperRes operate cleanly in post-geometry, post-film perceptual space BEFORE grain & edge.
+    if let activeWarp = warp, portraitActive || superResActive {
       let warpedFrame = try LinearFrame(activeWarp.w, activeWarp.h)
       for y in 0..<activeWarp.h {
         if y % 64 == 0 { try report("geometry", Double(y) / Double(activeWarp.h)) }
@@ -290,7 +293,7 @@ enum PhotoBackend {
       warp = nil
     }
 
-    // Stage 4: Portrait Retouch & Skeleton Body Slimming (AFTER film dev/geometry, BEFORE grain).
+    // Stage 4: Portrait Retouch & Skeleton Body Slimming (AFTER film dev/geometry, BEFORE SuperRes & grain).
     if portraitActive {
       let geoKey = PortraitGeometryKey(width: f.w, height: f.h, perspective: o.perspective)
       var analysis: PortraitFaceAnalysis
@@ -314,14 +317,26 @@ enum PhotoBackend {
           f,
           config: o.portrait,
           analysis: analysis,
+          interactive: o.interactiveQuality,
           progress: { try report("portrait", $0) }
         )
       }
     }
 
-    // Stage 5: Film Grain + Edge Light Leak (always sits naturally above skin & optical bokeh).
+    // Stage 4.5: Export-Only AI Super-Resolution (50MP cap, AFTER denoise/film/bokeh/portrait, BEFORE grain & edge).
+    if superResActive {
+      f = try SuperRes.apply(
+        f,
+        config: o.superRes,
+        interactive: interactive,
+        progress: { try report("super_res", $0) }
+      )
+    }
+
+    // Stage 5: Film Grain + Edge Light Leak (always sits naturally above skin, optical bokeh & 50MP super-res).
     let width = warp?.w ?? f.w
     let height = warp?.h ?? f.h
+    let outBand = max(1, min(96, 262144 / width))
     var id = look.grainID
     if id.isEmpty, let film, !runtime.grainIdentifiers.contains(film.token) {
       id = runtime.grainIdentifiers.first ?? ""
@@ -342,10 +357,10 @@ enum PhotoBackend {
     let size = width * height * 4
     var result = PixelBuffer.fileBackedBitmap(count: size) ?? Data(count: size)
     try result.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
-      var scratch = [Float](repeating: 0, count: warp == nil ? 0 : width * band * 3)
-      for top in stride(from: 0, to: height, by: band) {
+      var scratch = [Float](repeating: 0, count: warp == nil ? 0 : width * outBand * 3)
+      for top in stride(from: 0, to: height, by: outBand) {
         try report("output", Double(top) / Double(height))
-        let rows = min(band, height - top)
+        let rows = min(outBand, height - top)
         func finish(_ ptr: UnsafeMutableRawPointer) throws {
           try hook.finishBand(
             input: ptr, top: Int32(top), rows: Int32(rows),

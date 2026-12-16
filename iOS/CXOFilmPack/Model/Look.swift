@@ -523,6 +523,33 @@ struct BokehConfig: Equatable, Codable, Sendable {
     }
 }
 
+/// Optional external Real-ESRGAN 2× AI Super-Resolution parameters (export-only, 50MP cap).
+struct SuperResConfig: Equatable, Codable, Sendable {
+    var enabled: Bool = false
+    var detail: Float = 0.75   // 0...1 blend between Lanczos upscale and AI detail (default 75%)
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, detail
+    }
+
+    init(enabled: Bool = false, detail: Float = 0.75) {
+        self.enabled = enabled
+        self.detail = detail
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        detail = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .detail) ?? 0.75))
+    }
+
+    var isActive: Bool { enabled }
+
+    var hasChanges: Bool {
+        enabled || abs(detail - 0.75) > 0.001
+    }
+}
+
 /// Everything the user can change about the look. Equatable so edits can be coalesced.
 struct Look: Equatable, Codable {
     var strength = 100                 // 0...200
@@ -556,13 +583,14 @@ struct Look: Equatable, Codable {
     var perspective = PerspectiveConfig()
     var portrait = PortraitConfig()
     var bokeh = BokehConfig()
+    var superRes = SuperResConfig()
 
     enum CodingKeys: String, CodingKey {
         case strength, lightOn, colorOn, edgeOn, grainOn, grainID, grainIntensity, grainFormat, grainSize, grainSeed
         case exposure, brightness, contrast, highlights, shadows, whites, blacks
         case temperature, tint, hue, saturation, vibrance, curve
         case edgeID, edgeIntensity, edgePosition, edgeSeed
-        case denoise, perspective, portrait, bokeh
+        case denoise, perspective, portrait, bokeh, superRes
     }
 
     init() {}
@@ -600,6 +628,7 @@ struct Look: Equatable, Codable {
         perspective = try c.decodeIfPresent(PerspectiveConfig.self, forKey: .perspective) ?? PerspectiveConfig()
         portrait = try c.decodeIfPresent(PortraitConfig.self, forKey: .portrait) ?? PortraitConfig()
         bokeh = try c.decodeIfPresent(BokehConfig.self, forKey: .bokeh) ?? BokehConfig()
+        superRes = try c.decodeIfPresent(SuperResConfig.self, forKey: .superRes) ?? SuperResConfig()
     }
 
     mutating func resetLight() {
@@ -646,6 +675,9 @@ struct Look: Equatable, Codable {
     mutating func resetBokeh() {
         bokeh = BokehConfig()
     }
+    mutating func resetSuperRes() {
+        superRes = SuperResConfig()
+    }
     mutating func resetAdjustments() {
         lightOn = true
         colorOn = true
@@ -656,6 +688,7 @@ struct Look: Equatable, Codable {
         resetPerspective()
         resetPortrait()
         resetBokeh()
+        resetSuperRes()
     }
 
     var hasLightChanges: Bool {
@@ -686,9 +719,13 @@ struct Look: Equatable, Codable {
     var hasBokehChanges: Bool {
         bokeh.hasChanges
     }
+    var hasSuperResChanges: Bool {
+        superRes.hasChanges
+    }
     var hasAnyAdjustChanges: Bool {
         hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges
             || hasDenoiseChanges || hasPerspectiveChanges || hasPortraitChanges || hasBokehChanges
+            || hasSuperResChanges
     }
 
     mutating func apply(from source: Look, modules: CopyModules) {
@@ -728,6 +765,7 @@ struct Look: Equatable, Codable {
             perspective = source.perspective
             portrait = source.portrait
             bokeh = source.bokeh
+            superRes = source.superRes
         }
     }
 }

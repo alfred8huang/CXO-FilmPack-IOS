@@ -26,5 +26,19 @@
     "file": "face_parsing_512.mlpackage",
     "kind": "face_parsing",
     "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/latest/download/face_parsing_512.mlpackage.zip"
+  },
+  {
+    "id": "skin_retouch_512",
+    "channels": 3,
+    "file": "skin_retouch_512.mlpackage",
+    "kind": "skin_retouch",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/latest/download/skin_retouch_512.mlpackage.zip"
+  },
+  {
+    "id": "sr_x2_512",
+    "channels": 3,
+    "file": "sr_x2_512.mlpackage",
+    "kind": "super_res",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/latest/download/sr_x2_512.mlpackage.zip"
   }
 ]
