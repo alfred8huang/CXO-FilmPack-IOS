@@ -501,6 +501,7 @@ final class SourceImage: @unchecked Sendable {
     let pixelSize: (width: Int, height: Int)
     /// Optional test-only hook invoked on each `CIRAWFilter` version attempt; returning `false` simulates `outputImage == nil`, throwing simulates a render failure.
     nonisolated(unsafe) static var testDecoderAttemptHook: ((CIRAWDecoderVersion) throws -> Bool)? = nil
+    private let stateLock = NSRecursiveLock()
     private var bitmapPreview: PixelBuffer?
     private var cameraCache: CameraRawSource?
     private var rawBuffers: [Int: PixelBuffer] = [:]
@@ -510,8 +511,6 @@ final class SourceImage: @unchecked Sendable {
     private var indigoProfile: DNGProfile?
     private var lastIndigoMode: IndigoColorMode?
 
-
-
     private let ownsCopy: Bool
 
     deinit {
@@ -519,8 +518,9 @@ final class SourceImage: @unchecked Sendable {
         if ownsCopy { try? FileManager.default.removeItem(at: url) }
     }
 
-    /// Invoked exclusively on `RenderQueue` worker by `SourceImageBufferPool`.
+    /// Evicts a single cached buffer chosen by `SourceImageBufferPool`.
     func evictCachedBufferFromPool(kind: SourceImageBufferPool.BufferKind, edge: Int) {
+        stateLock.lock(); defer { stateLock.unlock() }
         switch kind {
         case .raw:
             rawBuffers.removeValue(forKey: edge)
@@ -531,15 +531,17 @@ final class SourceImage: @unchecked Sendable {
         }
     }
 
-    /// Invoked exclusively on `RenderQueue` worker when iOS reports memory pressure.
+    /// Drops all cached buffers when iOS reports memory pressure.
     func purgeCachesForMemoryWarning() {
+        stateLock.lock(); defer { stateLock.unlock() }
         rawBuffers.removeAll()
         linearBuffers.removeAll()
         bitmapPreview = nil
     }
 
-    /// Invoked exclusively on `RenderQueue` worker when `IndigoColorMode` changes.
+    /// Clears cached linear buffers when `IndigoColorMode` changes.
     func invalidateLinearCachesForModeSwitch() {
+        stateLock.lock(); defer { stateLock.unlock() }
         linearBuffers.removeAll()
         linearSample = nil
         SourceImageBufferPool.shared.removeLinearEntries(for: self)
@@ -721,9 +723,11 @@ final class SourceImage: @unchecked Sendable {
         SourceImageBufferPool.shared.trackSource(self)
     }
 
-    /// Decode only on the single render worker.
+    /// Thread-safe decode (synchronized per SourceImage so import/thumb/preview lanes never race).
     /// Camera RAW stays on LibRaw, independently of legacy stored settings.
     func makeBuffer(maxEdge: Int, runtime: FilmRuntime, pipeline: RawPipeline, indigoMode: IndigoColorMode = .linear, cancellation: Progress? = nil) throws -> PixelBuffer {
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        stateLock.lock(); defer { stateLock.unlock() }
         if cancellation?.isCancelled == true { throw CancellationError() }
         let longest = max(pixelSize.width, pixelSize.height)
         let edge = max(16, min(maxEdge, longest))
@@ -789,8 +793,10 @@ final class SourceImage: @unchecked Sendable {
                         exifModel: exifModel,
                         exifMake: exifMake
                     )
-                    if let matched = candidates.first(where: {
-                        (try? IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: $0.model, make: $0.make)) == true
+                    if let matched = runtime.engineLock.withLock({
+                        candidates.first(where: {
+                            (try? IosBridgeKt.rawSupportsCamera(engine: runtime.engine, model: $0.model, make: $0.make)) == true
+                        })
                     }) {
                         cameraCache = CameraRawSource(cacheURL: cache, info: info, modelOverride: matched.model, makeOverride: matched.make)
                     } else {

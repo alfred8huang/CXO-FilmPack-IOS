@@ -245,3 +245,163 @@ final class MetalBufferCache: @unchecked Sendable {
         "grain|\(resolvedGrainID)|\(intensity)|\(format)|\(manualSize.bitPattern)|\(seed)|\(width)x\(height)|\(filmToken)|\(byteSize)"
     }
 }
+
+/// Thread-safe, memory-bounded LRU reuse pool for `.storageModeShared` `MTLTexture`s
+/// used by tiled GPU passes (`PortraitRetouch`, `LensBokeh`), eliminating per-tile texture churn
+/// and automatically purging on iOS memory warnings.
+final class MetalTexturePool: @unchecked Sendable {
+    static let shared = MetalTexturePool()
+
+    private struct Key: Hashable {
+        let deviceID: ObjectIdentifier
+        let pixelFormat: UInt
+        let width: Int
+        let height: Int
+        let usage: UInt
+    }
+
+    private struct Entry {
+        let key: Key
+        let texture: MTLTexture
+        let bytes: Int
+        var lastUsed: UInt64
+    }
+
+    private static var maxPooledBytes: Int {
+        RuntimeEnvironment.isLiveContainer ? 32 * 1024 * 1024 : 64 * 1024 * 1024
+    }
+    private static let maxSingleTextureBytes = 32 * 1024 * 1024
+    private static let maxTexturesPerBucket = 4
+
+    private let lock = NSLock()
+    private var buckets: [Key: [Entry]] = [:]
+    private var totalBytes = 0
+    private var tick: UInt64 = 0
+    private var memoryWarningPausedUntil: CFAbsoluteTime = 0
+    private var observer: NSObjectProtocol?
+
+    init() {
+        #if canImport(UIKit)
+        observer = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.purgeAll(pauseSeconds: 15.0)
+        }
+        #endif
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    static func estimatedBytes(pixelFormat: MTLPixelFormat, width: Int, height: Int) -> Int {
+        let bpp: Int
+        switch pixelFormat {
+        case .rgba32Float: bpp = 16
+        case .rgba16Float, .rgba16Unorm: bpp = 8
+        case .rgba8Unorm, .bgra8Unorm, .r32Float: bpp = 4
+        case .r16Float, .r16Unorm: bpp = 2
+        case .r8Unorm: bpp = 1
+        default: bpp = 4
+        }
+        return max(0, width) * max(0, height) * bpp
+    }
+
+    func checkout(
+        device: MTLDevice,
+        pixelFormat: MTLPixelFormat,
+        width: Int,
+        height: Int,
+        usage: MTLTextureUsage
+    ) -> MTLTexture? {
+        guard width > 0, height > 0 else { return nil }
+        let key = Key(
+            deviceID: ObjectIdentifier(device),
+            pixelFormat: pixelFormat.rawValue,
+            width: width,
+            height: height,
+            usage: usage.rawValue
+        )
+        lock.lock()
+        if var list = buckets[key], let entry = list.popLast() {
+            if list.isEmpty { buckets.removeValue(forKey: key) } else { buckets[key] = list }
+            totalBytes = max(0, totalBytes - entry.bytes)
+            lock.unlock()
+            return entry.texture
+        }
+        lock.unlock()
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = usage
+        desc.storageMode = .shared
+        return device.makeTexture(descriptor: desc)
+    }
+
+    /// Returns a completed (not in-flight on GPU) texture to the reuse pool.
+    func checkin(_ texture: MTLTexture) {
+        let bytes = Self.estimatedBytes(
+            pixelFormat: texture.pixelFormat,
+            width: texture.width,
+            height: texture.height
+        )
+        guard bytes > 0, bytes <= Self.maxSingleTextureBytes else { return }
+        let cap = Self.maxPooledBytes
+        guard bytes <= cap else { return }
+
+        let key = Key(
+            deviceID: ObjectIdentifier(texture.device),
+            pixelFormat: texture.pixelFormat.rawValue,
+            width: texture.width,
+            height: texture.height,
+            usage: texture.usage.rawValue
+        )
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard CFAbsoluteTimeGetCurrent() >= memoryWarningPausedUntil else { return }
+        if let existing = buckets[key], existing.count >= Self.maxTexturesPerBucket {
+            return
+        }
+        while totalBytes + bytes > cap {
+            guard evictOldestLocked() else { return }
+        }
+        tick &+= 1
+        buckets[key, default: []].append(Entry(key: key, texture: texture, bytes: bytes, lastUsed: tick))
+        totalBytes += bytes
+    }
+
+    func purgeAll(pauseSeconds: TimeInterval = 0) {
+        lock.lock()
+        if pauseSeconds > 0 {
+            memoryWarningPausedUntil = max(memoryWarningPausedUntil, CFAbsoluteTimeGetCurrent() + pauseSeconds)
+        }
+        buckets.removeAll()
+        totalBytes = 0
+        lock.unlock()
+    }
+
+    private func evictOldestLocked() -> Bool {
+        var bestKey: Key?
+        var bestIndex = -1
+        var bestTick = UInt64.max
+        for (k, list) in buckets {
+            for (idx, entry) in list.enumerated() where entry.lastUsed < bestTick {
+                bestTick = entry.lastUsed
+                bestKey = k
+                bestIndex = idx
+            }
+        }
+        guard let k = bestKey, bestIndex >= 0, var list = buckets[k] else { return false }
+        let removed = list.remove(at: bestIndex)
+        if list.isEmpty { buckets.removeValue(forKey: k) } else { buckets[k] = list }
+        totalBytes = max(0, totalBytes - removed.bytes)
+        return true
+    }
+}

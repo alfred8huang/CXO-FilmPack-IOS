@@ -7,6 +7,9 @@ import ImageIO
 import Metal
 import Vision
 import simd
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum DepthSourceKind: String, Equatable, Sendable {
   case hardwareDisparity
@@ -70,6 +73,32 @@ final class DepthModelCache: @unchecked Sendable {
   private var loadedPath: String?
   private var loadedModel: MLModel?
   private var tempCompiledURL: URL?
+  #if canImport(UIKit)
+  private var memoryWarningObserver: NSObjectProtocol?
+  #endif
+
+  init() {
+    #if canImport(UIKit)
+    memoryWarningObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didReceiveMemoryWarningNotification,
+      object: nil,
+      queue: nil
+    ) { [weak self] _ in
+      self?.invalidate()
+    }
+    #endif
+  }
+
+  deinit {
+    #if canImport(UIKit)
+    if let memoryWarningObserver {
+      NotificationCenter.default.removeObserver(memoryWarningObserver)
+    }
+    #endif
+    if let tempCompiledURL {
+      try? FileManager.default.removeItem(at: tempCompiledURL)
+    }
+  }
 
   func invalidate() {
     lock.lock()
@@ -754,6 +783,8 @@ enum LensBokeh {
             mipmapLevel: 0
           )
         }
+        MetalTexturePool.shared.checkin(srcTex)
+        MetalTexturePool.shared.checkin(dstTex)
 
         for y in 0..<curH {
           let dnRow = y * frame.w * 4
@@ -891,6 +922,10 @@ enum LensBokeh {
     fullData.withUnsafeMutableBytes { raw in
       fullDstTex.getBytes(raw.baseAddress!, bytesPerRow: frame.w * 16, from: MTLRegionMake2D(0, 0, frame.w, frame.h), mipmapLevel: 0)
     }
+    MetalTexturePool.shared.checkin(fullSrcTex)
+    MetalTexturePool.shared.checkin(halfSrcTex)
+    MetalTexturePool.shared.checkin(halfDstTex)
+    MetalTexturePool.shared.checkin(fullDstTex)
 
     let dst = try LinearFrame(frame.w, frame.h)
     for i in 0..<(frame.w * frame.h) {
@@ -1060,11 +1095,12 @@ enum LensBokeh {
   }
 
   private static func makeRGBA32FTexture(device: MTLDevice, width: Int, height: Int, usage: MTLTextureUsage) -> MTLTexture? {
-    let desc = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false
+    MetalTexturePool.shared.checkout(
+      device: device,
+      pixelFormat: .rgba32Float,
+      width: width,
+      height: height,
+      usage: usage
     )
-    desc.usage = usage
-    desc.storageMode = .shared
-    return device.makeTexture(descriptor: desc)
   }
 }

@@ -126,6 +126,31 @@ struct ColorSection: View {
     }
 }
 
+private struct OriginalCompareButton: View {
+    @Environment(EditorModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: model.showOriginal ? "eye.fill" : "eye")
+                .font(.caption)
+            Text(UIDevice.current.userInterfaceIdiom == .pad ? "对比" : "长按对比")
+                .font(.caption2.weight(.medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
+        .padding(.horizontal, 8)
+        .frame(minHeight: 44)
+        .fixedSize(horizontal: true, vertical: false)
+        .background(model.showOriginal ? Color.accentColor : Color.white.opacity(0.08), in: Capsule())
+        .contentShape(Capsule())
+        .accessibilityLabel("长按对比")
+        .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
+            model.showOriginal = $0
+        })
+    }
+}
+
 struct DenoiseSection: View {
     @Environment(EditorModel.self) private var model
     @State private var showSigmaControls = false
@@ -282,23 +307,7 @@ struct DenoiseSection: View {
 
                         Spacer(minLength: 0)
 
-                        HStack(spacing: 4) {
-                            Image(systemName: model.showOriginal ? "eye.fill" : "eye")
-                                .font(.caption)
-                            Text("长按对比")
-                                .font(.caption2.weight(.medium))
-                        }
-                        .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
-                            in: Capsule()
-                        )
-                        .contentShape(Capsule())
-                        .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
-                            model.showOriginal = $0
-                        })
+                        OriginalCompareButton()
                     }
 
                     if m.look.denoise.enabled {
@@ -419,29 +428,15 @@ struct PortraitSection: View {
 
                 Spacer(minLength: 0)
 
-                HStack(spacing: 4) {
-                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
-                        .font(.caption)
-                    Text("长按对比")
-                        .font(.caption2.weight(.medium))
-                }
-                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-                .background(
-                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
-                    in: Capsule()
-                )
-                .contentShape(Capsule())
-                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
-                    model.showOriginal = $0
-                })
+                OriginalCompareButton()
 
                 Button("重置本组") {
                     resetCurrentGroup()
                 }
                 .font(.footnote)
                 .frame(minHeight: 44)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(!currentGroupHasChanges)
             }
 
@@ -832,23 +827,7 @@ struct BokehSection: View {
 
                 Spacer(minLength: 0)
 
-                HStack(spacing: 4) {
-                    Image(systemName: model.showOriginal ? "eye.fill" : "eye")
-                        .font(.caption)
-                    Text("长按对比")
-                        .font(.caption2.weight(.medium))
-                }
-                .foregroundStyle(model.showOriginal ? Color.black : Color.primary)
-                .padding(.horizontal, 9)
-                .frame(minHeight: 32)
-                .background(
-                    model.showOriginal ? Color.accentColor : Color.white.opacity(0.08),
-                    in: Capsule()
-                )
-                .contentShape(Capsule())
-                .onLongPressGesture(minimumDuration: .infinity, maximumDistance: 50, perform: {}, onPressingChanged: {
-                    model.showOriginal = $0
-                })
+                OriginalCompareButton()
 
                 Button("重置") {
                     model.look.resetBokeh()
@@ -1458,8 +1437,9 @@ struct ExportView: View {
             }
             if photo.ready { Text("预览解码  \(photo.source.isIndigoDNG ? "Indigo" : route)") }
             let baseEst = source.estimatedSize(maxEdge: edge)
-            if photo.look.superRes.enabled && model.isSuperResModelAvailable {
-                let eff = model.estimatedPostCropSize(for: photo, maxEdge: edge)
+            let superResActive = photo.look.superRes.enabled && model.isSuperResModelAvailable
+            if superResActive {
+                let eff = model.estimatedPostCropSize(for: photo, maxEdge: 0)
                 let srPlan = SuperRes.plan(width: eff.width, height: eff.height)
                 if srPlan.bypassedBecauseAlreadyHighRes {
                     Text("预计输出  \(dimensions((srPlan.outputWidth, srPlan.outputHeight)))")
@@ -1472,7 +1452,11 @@ struct ExportView: View {
                 Text("预计输出  \(dimensions(baseEst))")
             }
             if edge > 0 {
-                Text("长边限制为 \(edge) px，需要全像素请选择「原尺寸」。").foregroundStyle(.orange)
+                if superResActive {
+                    Text("已开启 AI 超分：导出时将自动忽略 \(edge) px 长边限制，按超分原尺寸输出。").foregroundStyle(.secondary)
+                } else {
+                    Text("长边限制为 \(edge) px，需要全像素请选择「原尺寸」。").foregroundStyle(.orange)
+                }
             }
             if photo.look.perspective.appliesGeometry || model.exportOptions.style != .none {
                 Text("估算未计入透视裁切和边框。")
@@ -1501,7 +1485,7 @@ struct ExportView: View {
                 targetIDs = model.photos.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
             }
         }
-        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(model.indigoColorMode.rawValue)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)"
+        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(model.indigoColorMode.rawValue)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)|\(o.stripGPS)"
     }
 
     var body: some View {
@@ -1621,12 +1605,23 @@ struct ExportView: View {
                         range: 50...100, defaultValue: 98)
                 }
                 if mode == .single {
+                    let currentSuperResActive = (effectiveScope == .current)
+                        && (m.currentPhoto?.look.superRes.enabled == true)
+                        && m.isSuperResModelAvailable
                     if let photo = m.currentPhoto { sourceDetails(photo) }
                     Picker("长边", selection: $m.exportOptions.maxEdge) {
                         Text("原尺寸").tag(0)
                         ForEach([4096, 3072, 2048, 1080], id: \.self) { Text("\($0) px").tag($0) }
                     }
                     .pickerStyle(.menu)
+                    .disabled(currentSuperResActive)
+                    if currentSuperResActive {
+                        Text("AI 超分已开启，已自动锁定原尺寸输出。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Toggle("移除位置信息（GPS）", isOn: $m.exportOptions.stripGPS)
                 }
             }
 

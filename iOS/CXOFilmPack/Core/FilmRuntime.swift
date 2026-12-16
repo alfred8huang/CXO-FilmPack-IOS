@@ -40,6 +40,7 @@ final class FilmRuntime: @unchecked Sendable {
     let grainIdentifiers: [String]
     let edgeDefects: [EdgeDefectChoice]
     let queue = DispatchQueue(label: "cxo.engine")
+    let engineLock = NSLock()
 
     init() throws {
         guard let resources = Bundle.main.resourcePath else { throw AppError.message("找不到应用资源") }

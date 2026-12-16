@@ -117,7 +117,7 @@
 | `skin_retouch_512.mlpackage` | 人像祛痘 | ModelScope 肤质精修，采用 48MP 低频残差回填保护原始毛孔 | `tools/convert_skin_retouch_coreml.py` |
 | `sr_x2_512.mlpackage` | AI 超分 | Real-ESRGAN 2×/4× 导出超分（上限 5000 万像素防 OOM，自动旁路 ≥50MP 原图） | `tools/convert_realesrgan_x2_coreml.py` |
 
-> 如需在真机直装或 TrollStore 环境下将 `Assets/` 内模型全部打入单一 IPA，可执行 `CXO_EMBED_AI_MODELS=1 ./build-ipa.command`。
+> Xcode 和 IPA 构建均排除外置模型。旧版祛痘包输出的是调节图，请重新导出并替换 Documents/Models/skin_retouch_512.mlpackage。
 
 ---
 

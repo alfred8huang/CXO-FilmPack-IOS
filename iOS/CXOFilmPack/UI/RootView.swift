@@ -83,6 +83,7 @@ struct RootView: View {
                 if model.hasUnsavedSessionChanges {
                     model.retryPendingSessionSave()
                 }
+                model.recoverStuckRenderIfNeeded()
             } else if phase == .inactive || phase == .background {
                 model.saveSessionNow(reason: .lifecycle)
             }

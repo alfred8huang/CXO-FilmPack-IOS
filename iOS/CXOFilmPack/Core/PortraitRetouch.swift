@@ -5,6 +5,9 @@ import Foundation
 import Metal
 import Vision
 import simd
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Geometry fingerprint so cached Vision face/body landmarks stay valid across color/portrait/bokeh edits
 /// and automatically invalidate if the user changes rotation, crop, or perspective warp.
@@ -209,33 +212,82 @@ enum PortraitRetouch {
     private let lock = NSLock()
     private var cachedURL: URL?
     private var cachedModel: MLModel?
+    private var tempCompiledURL: URL?
+    #if canImport(UIKit)
+    private var memoryWarningObserver: NSObjectProtocol?
+    #endif
+
+    init() {
+      #if canImport(UIKit)
+      memoryWarningObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        self?.invalidate()
+      }
+      #endif
+    }
+
+    deinit {
+      #if canImport(UIKit)
+      if let memoryWarningObserver {
+        NotificationCenter.default.removeObserver(memoryWarningObserver)
+      }
+      #endif
+      if let tempCompiledURL {
+        try? FileManager.default.removeItem(at: tempCompiledURL)
+      }
+    }
 
     func loadModel() -> MLModel? {
-      guard let resolved = ModelSpec.resolve(file: "face_parsing_512.mlpackage") else { return nil }
+      guard let resolved = ModelSpec.resolve(file: "face_parsing_512.mlpackage") else {
+        invalidate()
+        return nil
+      }
       lock.lock()
-      defer { lock.unlock() }
       if cachedURL == resolved.url, let model = cachedModel {
+        lock.unlock()
         return model
       }
+      lock.unlock()
+
       let cfg = MLModelConfiguration()
       cfg.computeUnits = .all
       let compiledURL: URL
+      let ownsCompiled: URL?
       if resolved.url.pathExtension.lowercased() == "mlmodelc" {
         compiledURL = resolved.url
+        ownsCompiled = nil
       } else {
         guard let tmp = try? MLModel.compileModel(at: resolved.url) else { return nil }
         compiledURL = tmp
+        ownsCompiled = tmp
       }
-      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else { return nil }
+      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else {
+        if let ownsCompiled { try? FileManager.default.removeItem(at: ownsCompiled) }
+        return nil
+      }
+      lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = resolved.url
       cachedModel = model
+      tempCompiledURL = ownsCompiled
+      lock.unlock()
+      if let oldTemp, oldTemp != ownsCompiled {
+        try? FileManager.default.removeItem(at: oldTemp)
+      }
       return model
     }
+
     func invalidate() {
       lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = nil
       cachedModel = nil
+      tempCompiledURL = nil
       lock.unlock()
+      if let oldTemp { try? FileManager.default.removeItem(at: oldTemp) }
     }
   }
 
@@ -247,34 +299,82 @@ enum PortraitRetouch {
     private let lock = NSLock()
     private var cachedURL: URL?
     private var cachedModel: MLModel?
+    private var tempCompiledURL: URL?
+    #if canImport(UIKit)
+    private var memoryWarningObserver: NSObjectProtocol?
+    #endif
+
+    init() {
+      #if canImport(UIKit)
+      memoryWarningObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        self?.invalidate()
+      }
+      #endif
+    }
+
+    deinit {
+      #if canImport(UIKit)
+      if let memoryWarningObserver {
+        NotificationCenter.default.removeObserver(memoryWarningObserver)
+      }
+      #endif
+      if let tempCompiledURL {
+        try? FileManager.default.removeItem(at: tempCompiledURL)
+      }
+    }
 
     func loadModel() -> MLModel? {
-      guard let resolved = ModelSpec.resolve(file: "skin_retouch_512.mlpackage") else { return nil }
+      guard let resolved = ModelSpec.resolve(file: "skin_retouch_512.mlpackage") else {
+        invalidate()
+        return nil
+      }
       lock.lock()
-      defer { lock.unlock() }
       if cachedURL == resolved.url, let model = cachedModel {
+        lock.unlock()
         return model
       }
+      lock.unlock()
+
       let cfg = MLModelConfiguration()
       cfg.computeUnits = .all
       let compiledURL: URL
+      let ownsCompiled: URL?
       if resolved.url.pathExtension.lowercased() == "mlmodelc" {
         compiledURL = resolved.url
+        ownsCompiled = nil
       } else {
         guard let tmp = try? MLModel.compileModel(at: resolved.url) else { return nil }
         compiledURL = tmp
+        ownsCompiled = tmp
       }
-      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else { return nil }
+      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else {
+        if let ownsCompiled { try? FileManager.default.removeItem(at: ownsCompiled) }
+        return nil
+      }
+      lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = resolved.url
       cachedModel = model
+      tempCompiledURL = ownsCompiled
+      lock.unlock()
+      if let oldTemp, oldTemp != ownsCompiled {
+        try? FileManager.default.removeItem(at: oldTemp)
+      }
       return model
     }
 
     func invalidate() {
       lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = nil
       cachedModel = nil
+      tempCompiledURL = nil
       lock.unlock()
+      if let oldTemp { try? FileManager.default.removeItem(at: oldTemp) }
     }
   }
 
@@ -739,6 +839,11 @@ enum PortraitRetouch {
           let maskBTex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskBBytes),
           let maskCTex = makeRGBA8Texture(device: state.device, width: mw, height: mh, bytes: maskCBytes)
     else { return frame }
+    defer {
+      MetalTexturePool.shared.checkin(maskATex)
+      MetalTexturePool.shared.checkin(maskBTex)
+      MetalTexturePool.shared.checkin(maskCTex)
+    }
 
     // Prepare control point buffers for Pass 1 (blemish spots), Pass 3 (face warp), Pass 4 (body warp).
     let aspect = Float(frame.w) / max(1, Float(frame.h))
@@ -949,7 +1054,11 @@ enum PortraitRetouch {
 
             downloadSlice(tex: currentTex, yOffset: tileTop - srcTop, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
           }
-          _ = keepAlive
+          MetalTexturePool.shared.checkin(srcTex)
+          MetalTexturePool.shared.checkin(dstTex)
+          for tex in keepAlive {
+            MetalTexturePool.shared.checkin(tex)
+          }
         }
         tileIdx += 1
       }
@@ -1042,6 +1151,9 @@ enum PortraitRetouch {
           guard cmd.status == .completed else { throw HookError.storage }
 
           downloadSlice(tex: dstTex, yOffset: 0, width: working.w, curH: curH, tileTop: tileTop, scratch: &rowDownload, into: dst)
+          MetalTexturePool.shared.checkin(srcTex)
+          MetalTexturePool.shared.checkin(bgTex)
+          MetalTexturePool.shared.checkin(dstTex)
         }
         tileIdx += 1
       }
@@ -1936,12 +2048,13 @@ enum PortraitRetouch {
   }
 
   private static func makeRGBA8Texture(device: MTLDevice, width: Int, height: Int, bytes: [UInt8]) -> MTLTexture? {
-    let desc = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
-    )
-    desc.usage = [.shaderRead]
-    desc.storageMode = .shared
-    guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+    guard let tex = MetalTexturePool.shared.checkout(
+      device: device,
+      pixelFormat: .rgba8Unorm,
+      width: width,
+      height: height,
+      usage: [.shaderRead]
+    ) else { return nil }
     bytes.withUnsafeBytes { raw in
       tex.replace(
         region: MTLRegionMake2D(0, 0, width, height),
@@ -1954,12 +2067,13 @@ enum PortraitRetouch {
   }
 
   private static func makeRGBA32FTexture(device: MTLDevice, width: Int, height: Int, usage: MTLTextureUsage) -> MTLTexture? {
-    let desc = MTLTextureDescriptor.texture2DDescriptor(
-      pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false
+    MetalTexturePool.shared.checkout(
+      device: device,
+      pixelFormat: .rgba32Float,
+      width: width,
+      height: height,
+      usage: usage
     )
-    desc.usage = usage
-    desc.storageMode = .shared
-    return device.makeTexture(descriptor: desc)
   }
 
   // MARK: - Optional External AI Skin Retouch (48MP Sharpness-Preserving Low-Frequency Residual)
@@ -1976,7 +2090,12 @@ enum PortraitRetouch {
     acneStrength: Float,
     model: MLModel
   ) throws -> LinearFrame {
-    guard let inputDesc = model.modelDescription.inputDescriptionsByName.first else { return frame }
+    // The old exporter exposed a neutral-gray adjustment map as if it were a photo.
+    let description = model.modelDescription
+    guard description.metadata[.description] as? String != "ModelScope cv_unet_skin-retouching FP16 512x512 for CXO-FilmPack-iOS",
+          description.inputDescriptionsByName.count == 1,
+          description.outputDescriptionsByName.count == 1,
+          let inputDesc = description.inputDescriptionsByName.first else { return frame }
     let inputName = inputDesc.key
     let inputSize = 512
     let planeCount = inputSize * inputSize
@@ -2035,15 +2154,17 @@ enum PortraitRetouch {
         // Build CoreML input supporting both MLMultiArray [1, 3, 512, 512] and CVPixelBuffer image input.
         let provider: MLFeatureProvider
         if inputDesc.value.type == .multiArray {
-          guard let arr = try? MLMultiArray(
-            shape: [1, 3, NSNumber(value: inputSize), NSNumber(value: inputSize)],
-            dataType: .float32
-          ) else { return }
-          let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
-          for i in 0..<planeCount {
-            ptr[i] = aiInput[i * 3]
-            ptr[planeCount + i] = aiInput[i * 3 + 1]
-            ptr[planeCount * 2 + i] = aiInput[i * 3 + 2]
+          guard let constraint = inputDesc.value.multiArrayConstraint,
+                let arr = try? MLMultiArray(shape: constraint.shape, dataType: constraint.dataType),
+                let layout = RGBLayout(arr, size: inputSize) else { return }
+          func write<T: BinaryFloatingPoint>(_ type: T.Type) {
+            let ptr = arr.dataPointer.assumingMemoryBound(to: T.self)
+            layout.forEach { packed, offset in ptr[offset] = T(aiInput[packed]) }
+          }
+          switch arr.dataType {
+          case .float16: write(Float16.self)
+          case .float32: write(Float.self)
+          default: return
           }
           guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: arr)]) else {
             return
@@ -2057,8 +2178,10 @@ enum PortraitRetouch {
             &pb
           )
           guard status == kCVReturnSuccess, let pixelBuffer = pb else { return }
-          CVPixelBufferLockBaseAddress(pixelBuffer, [])
-          if let dstBase = CVPixelBufferGetBaseAddress(pixelBuffer) {
+          guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else { return }
+          do {
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+            guard let dstBase = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
             let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
             let dst = dstBase.assumingMemoryBound(to: UInt8.self)
             for y in 0..<inputSize {
@@ -2072,7 +2195,6 @@ enum PortraitRetouch {
               }
             }
           }
-          CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
           guard let p = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: pixelBuffer)]) else {
             return
           }
@@ -2086,9 +2208,28 @@ enum PortraitRetouch {
 
         // Compute low-frequency residual delta = aiClean - aiInput at 512×512.
         var rawDelta = [Float](repeating: 0, count: planeCount * 3)
-        for i in 0..<(planeCount * 3) {
-          rawDelta[i] = aiClean[i] - aiInput[i]
+        // Measure in display RGB before filtering or scaling by the slider.
+        var total = 0.0, error = 0.0, inputContrast = 0.0, outputContrast = 0.0
+        for y in 0..<inputSize {
+          let sy = Float(y0) + (Float(y) + 0.5) * Float(roiH) / Float(inputSize)
+          let my = min(maskH - 1, Int(sy * Float(maskH) / Float(h)))
+          for x in 0..<inputSize {
+            let sx = Float(x0) + (Float(x) + 0.5) * Float(roiW) / Float(inputSize)
+            let mx = min(maskW - 1, Int(sx * Float(maskW) / Float(w)))
+            let weight = Double(maskABytes[(my * maskW + mx) * 4])
+            total += weight * 3
+            for c in 0..<3 {
+              let i = (y * inputSize + x) * 3 + c
+              guard aiClean[i].isFinite, (0...1).contains(aiClean[i]) else { return }
+              rawDelta[i] = aiClean[i] - aiInput[i]
+              error += weight * Double(abs(rawDelta[i]))
+              inputContrast += weight * Double(abs(aiInput[i] - 0.5))
+              outputContrast += weight * Double(abs(aiClean[i] - 0.5))
+            }
+          }
         }
+        // A midtone face can collapse to neutral gray even below the MAE threshold.
+        guard total > 0, error <= 0.22 * total, outputContrast >= 0.25 * inputContrast else { return }
 
         // Smooth delta with a 3×3 tent kernel to guarantee artifact-free upsampling back to 48MP.
         var delta = [Float](repeating: 0, count: planeCount * 3)
@@ -2127,11 +2268,15 @@ enum PortraitRetouch {
         guard let dst = outputFrame else { return }
 
         // Upsample residual back to full-res ROI, gated by skinMask + ROI edge feather.
-        // Only suppress local HF where residual magnitude indicates a real blemish; healthy skin keeps 100% pores.
-        let featherBand = max(4.0, Float(min(roiW, roiH)) * 0.08)
+        func feather(_ length: Int) -> [Float] {
+          let band = Float(length) * 0.12
+          return (0..<length).map { i in
+            let t = min(1, Float(min(i, length - 1 - i)) / band)
+            return 0.5 - 0.5 * cos(Float.pi * t)
+          }
+        }
+        let wx = feather(roiW), wy = feather(roiH)
         for y in y0..<y1 {
-          let fyEdge = min(Float(y - y0), Float(y1 - 1 - y)) / featherBand
-          let wy = min(1.0, max(0.0, fyEdge))
           let vNorm = (Float(y - y0) + 0.5) / Float(roiH)
           let dy = vNorm * Float(inputSize) - 0.5
           let dy0 = min(inputSize - 1, max(0, Int(floor(dy))))
@@ -2139,17 +2284,12 @@ enum PortraitRetouch {
           let ty = max(0, min(1, dy - Float(dy0)))
 
           let my = min(maskH - 1, max(0, Int(((Float(y) + 0.5) / Float(h)) * Float(maskH))))
-          let ym = max(0, y - 1)
-          let yp = min(h - 1, y + 1)
-
           for x in x0..<x1 {
             let mx = min(maskW - 1, max(0, Int(((Float(x) + 0.5) / Float(w)) * Float(maskW))))
             let skinM = Float(maskABytes[(my * maskW + mx) * 4]) / 255.0
             if skinM <= 0.004 { continue }
 
-            let fxEdge = min(Float(x - x0), Float(x1 - 1 - x)) / featherBand
-            let wx = min(1.0, max(0.0, fxEdge))
-            let weight = skinM * min(wx, wy) * acneStrength
+            let weight = skinM * wx[x - x0] * wy[y - y0] * acneStrength
             if weight <= 0.001 { continue }
 
             let uNorm = (Float(x - x0) + 0.5) / Float(roiW)
@@ -2170,22 +2310,7 @@ enum PortraitRetouch {
             let dB = (delta[i00 + 2] + (delta[i10 + 2] - delta[i00 + 2]) * tx) * (1 - ty)
                    + (delta[i01 + 2] + (delta[i11 + 2] - delta[i01 + 2]) * tx) * ty
 
-            let resMag = sqrt(dR * dR + dG * dG + dB * dB)
-            let orig = srcRef[y * w + x]
-            var baseCol = orig
-
-            // Only suppress local high-frequency texture where residual magnitude is large (real blemish),
-            // leaving healthy pores 100% untouched (hfSuppress == 0 when resMag <= 0.025).
-            if resMag > 0.025 {
-              let t = min(1.0, max(0.0, (resMag - 0.025) / (0.11 - 0.025)))
-              let smoothT = t * t * (3.0 - 2.0 * t)
-              let hfSuppress = smoothT * 0.38 * weight
-              let xm = max(0, x - 1)
-              let xp = min(w - 1, x + 1)
-              let localAvg = (srcRef[ym * w + x] + srcRef[yp * w + x] + srcRef[y * w + xm] + srcRef[y * w + xp]) * 0.25
-              baseCol = orig + (localAvg - orig) * hfSuppress
-            }
-
+            let baseCol = srcRef[y * w + x]
             let outCol = RGB(
               min(1, max(0, baseCol.x + dR * weight)),
               min(1, max(0, baseCol.y + dG * weight)),
@@ -2200,63 +2325,49 @@ enum PortraitRetouch {
     return outputFrame ?? frame
   }
 
-  /// Extracts a 512×512 HWC float RGB [0, 1] buffer from either an MLMultiArray or CVPixelBuffer model output.
+  private struct RGBLayout {
+    let size, channel, row, column: Int
+
+    init?(_ array: MLMultiArray, size: Int) {
+      self.size = size
+      let shape = array.shape.map(\.intValue)
+      let strides = array.strides.map(\.intValue)
+      if shape == [1, 3, size, size] {
+        (channel, row, column) = (strides[1], strides[2], strides[3])
+      } else if shape == [1, size, size, 3] {
+        (channel, row, column) = (strides[3], strides[1], strides[2])
+      } else { return nil }
+    }
+
+    func forEach(_ visit: (Int, Int) -> Void) {
+      for y in 0..<size {
+        for x in 0..<size {
+          let packed = (y * size + x) * 3
+          let offset = y * row + x * column
+          for c in 0..<3 { visit(packed + c, offset + c * channel) }
+        }
+      }
+    }
+  }
+
   private static func extractRGB512(from out: MLFeatureProvider, expectedSize: Int) -> [Float]? {
     let area = expectedSize * expectedSize
     if let arr = out.featureNames.compactMap({ out.featureValue(for: $0)?.multiArrayValue }).first {
-      let shape = arr.shape.map(\.intValue)
+      guard let layout = RGBLayout(arr, size: expectedSize) else { return nil }
       var rgb = [Float](repeating: 0, count: area * 3)
-      if shape.count == 4, shape[1] == 3, shape[2] == expectedSize, shape[3] == expectedSize {
-        let sC = arr.strides[1].intValue
-        let sY = arr.strides[2].intValue
-        let sX = arr.strides[3].intValue
-        if arr.dataType == .float32 {
-          let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
-          var maxVal: Float = 0
-          for y in 0..<expectedSize {
-            for x in 0..<expectedSize {
-              let o = (y * expectedSize + x) * 3
-              let r = ptr[y * sY + x * sX]
-              let g = ptr[sC + y * sY + x * sX]
-              let b = ptr[2 * sC + y * sY + x * sX]
-              maxVal = max(maxVal, max(r, max(g, b)))
-              rgb[o] = r
-              rgb[o + 1] = g
-              rgb[o + 2] = b
-            }
-          }
-          if maxVal > 2.0 {
-            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i] / 255.0)) }
-          } else {
-            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i])) }
-          }
-          return rgb
-        } else {
-          var maxVal: Float = 0
-          for y in 0..<expectedSize {
-            for x in 0..<expectedSize {
-              let o = (y * expectedSize + x) * 3
-              let r = arr[[0, 0, NSNumber(value: y), NSNumber(value: x)]].floatValue
-              let g = arr[[0, 1, NSNumber(value: y), NSNumber(value: x)]].floatValue
-              let b = arr[[0, 2, NSNumber(value: y), NSNumber(value: x)]].floatValue
-              maxVal = max(maxVal, max(r, max(g, b)))
-              rgb[o] = r
-              rgb[o + 1] = g
-              rgb[o + 2] = b
-            }
-          }
-          if maxVal > 2.0 {
-            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i] / 255.0)) }
-          } else {
-            for i in 0..<rgb.count { rgb[i] = min(1, max(0, rgb[i])) }
-          }
-          return rgb
-        }
+      func read<T: BinaryFloatingPoint>(_ type: T.Type) {
+        let ptr = arr.dataPointer.assumingMemoryBound(to: T.self)
+        layout.forEach { packed, offset in rgb[packed] = Float(ptr[offset]) }
       }
-      return nil
+      switch arr.dataType {
+      case .float16: read(Float16.self)
+      case .float32: read(Float.self)
+      default: return nil
+      }
+      return rgb
     }
     if let pb = out.featureNames.compactMap({ out.featureValue(for: $0)?.imageBufferValue }).first {
-      CVPixelBufferLockBaseAddress(pb, .readOnly)
+      guard CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
       defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
       guard let base = CVPixelBufferGetBaseAddress(pb),
             CVPixelBufferGetWidth(pb) == expectedSize,
@@ -2266,6 +2377,7 @@ enum PortraitRetouch {
       let fmt = CVPixelBufferGetPixelFormatType(pb)
       let src = base.assumingMemoryBound(to: UInt8.self)
       var rgb = [Float](repeating: 0, count: area * 3)
+      guard fmt == kCVPixelFormatType_32BGRA || fmt == kCVPixelFormatType_32RGBA else { return nil }
       let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
       for y in 0..<expectedSize {
         for x in 0..<expectedSize {

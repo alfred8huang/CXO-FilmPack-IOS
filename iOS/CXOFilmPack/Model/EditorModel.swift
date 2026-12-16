@@ -296,10 +296,15 @@ final class EditorModel {
     @ObservationIgnored private var exportOptionsEditedByUser = false
     @ObservationIgnored private var sessionState = SessionLifecycleState()
     @ObservationIgnored private var previewBuffer: PixelBuffer?
+    @ObservationIgnored private var previewLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var activePreviewLoadProgress: Progress?
     @ObservationIgnored private var renderTask: Task<Void, Never>?
     @ObservationIgnored private var renderGeneration = 0
-    @ObservationIgnored private let queue = RenderQueue()      // the only place rendering happens
+    @ObservationIgnored private let queue = RenderQueue()      // preview & strip rendering queue
+    @ObservationIgnored private let importQueue = RenderQueue(label: "cxo.import", qos: .userInitiated, handlesMemoryReclaim: false)
+    @ObservationIgnored private let thumbQueue = RenderQueue(label: "cxo.thumb", qos: .utility, handlesMemoryReclaim: false)
     @ObservationIgnored private var thumbs = ThumbLRUCache(maxCount: 120)
+    @ObservationIgnored private var heavyCacheLRU: [UUID] = []
     @ObservationIgnored private var isBackgroundWorkPaused = false
     @ObservationIgnored private var deferredStripIDs: Set<UUID> = []
     @ObservationIgnored private var pendingStripRefreshAfterDecode: Set<UUID> = []
@@ -361,12 +366,28 @@ final class EditorModel {
     func handleMemoryWarning() {
         thumbs.removeAll()
         DepthModelCache.shared.invalidate()
+        PortraitRetouch.invalidateExternalModels()
+        SuperRes.invalidateModelCache()
+        MetalTexturePool.shared.purgeAll(pauseSeconds: 15.0)
         for i in photos.indices where photos[i].id != currentID {
             photos[i].depthMap = nil
             photos[i].portraitAnalysis = nil
         }
+        heavyCacheLRU = currentID.map { [$0] } ?? []
         queue.requestMemoryReclaim()
         MetalBufferCache.shared.handleMemoryWarning()
+    }
+
+    private func touchAndEvictHeavyPhotoCaches(keeping id: UUID) {
+        let maxCached = RuntimeEnvironment.isLiveContainer ? 1 : 2
+        heavyCacheLRU.removeAll { $0 == id }
+        heavyCacheLRU.append(id)
+        let keepSet = Set(heavyCacheLRU.suffix(maxCached))
+        heavyCacheLRU = heavyCacheLRU.filter { keepSet.contains($0) }
+        for i in photos.indices where !keepSet.contains(photos[i].id) {
+            photos[i].depthMap = nil
+            photos[i].portraitAnalysis = nil
+        }
     }
 
     func memoryDiagnostics() -> EditorMemoryDiagnostics {
@@ -392,10 +413,10 @@ final class EditorModel {
 
     private func beginExportBackgroundPause() {
         isBackgroundWorkPaused = true
-        queue.cancel(keyPrefix: "thumb-")
+        thumbQueue.cancel(keyPrefix: "thumb-")
         queue.cancel(keyPrefix: "strip-")
         let activeImportKey = currentID.map { "import-\($0)" }
-        queue.cancel { key in
+        importQueue.cancel { key in
             key.hasPrefix("import-") && key != activeImportKey
         }
     }
@@ -957,13 +978,21 @@ final class EditorModel {
         activeDecodeProgress = nil
         saveSessionTask?.cancel()
         saveSessionTask = nil
+        activePreviewLoadProgress?.cancel()
+        activePreviewLoadProgress = nil
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
         renderTask?.cancel()
+        renderTask = nil
         renderGeneration += 1
+        adjustmentGeneration = nil
+        adjustmentPending = false
         renderStatusTask?.cancel()
         renderIndicatorTask?.cancel()
-        queue.cancel(keyPrefix: "import-")
-        queue.cancel(keyPrefix: "thumb-")
+        importQueue.cancel(keyPrefix: "import-")
+        thumbQueue.cancel(keyPrefix: "thumb-")
         queue.cancel(keyPrefix: "strip-")
+        queue.cancel(keyPrefix: "preview-original")
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
 
@@ -973,6 +1002,7 @@ final class EditorModel {
 
         photos = []
         selection = []
+        heavyCacheLRU.removeAll()
         isPhotoGridMode = false
         lastBatch = nil
         thumbs.removeAll()
@@ -1129,6 +1159,7 @@ final class EditorModel {
         modelDownloadDetail = "正在连接…"
         modelDownloader.start(
             url: url,
+            expectedSHA256: spec.sha256,
             onProgress: { [weak self] fraction, written, expected in
                 Task { @MainActor [weak self] in
                     guard let self, self.downloadingModelID == spec.id else { return }
@@ -1343,6 +1374,7 @@ final class EditorModel {
     private func recordDepthMap(_ depth: DepthMapData, for photoID: UUID) {
         if let i = photos.firstIndex(where: { $0.id == photoID }) {
             photos[i].depthMap = depth
+            touchAndEvictHeavyPhotoCaches(keeping: photoID)
         }
         if currentID == photoID {
             currentDepthSource = depth.source
@@ -1352,6 +1384,7 @@ final class EditorModel {
     private func recordPortraitAnalysis(_ analysis: PortraitFaceAnalysis, for photoID: UUID) {
         if let i = photos.firstIndex(where: { $0.id == photoID }) {
             photos[i].portraitAnalysis = analysis
+            touchAndEvictHeavyPhotoCaches(keeping: photoID)
         }
         if currentID == photoID {
             currentPortraitFaceCount = analysis.faceCount
@@ -1552,7 +1585,15 @@ final class EditorModel {
         // Invalidate queued completions even if the render worker is still draining.
         photoToken += 1
         renderGeneration += 1
+        activePreviewLoadProgress?.cancel()
+        activePreviewLoadProgress = nil
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
         renderTask?.cancel()
+        renderTask = nil
+        adjustmentGeneration = nil
+        adjustmentPending = false
+        queue.cancel(keyPrefix: "preview-original")
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         photos[i].phase = .cancelled
@@ -1564,7 +1605,7 @@ final class EditorModel {
         guard let i = currentIndex, activeDecodePhotoID == photos[i].id,
               case .decoding = photos[i].phase else { return }
         activeDecodeProgress?.cancel()
-        queue.cancel(keyPrefix: "import-\(photos[i].id)")
+        importQueue.cancel(keyPrefix: "import-\(photos[i].id)")
         photos[i].phase = .cancelled
         renderStatus = .idle
         isRendering = false
@@ -1716,9 +1757,9 @@ final class EditorModel {
             }
             guard !cancellation.isCancelled, photos.contains(where: { $0.id == id }) else { return }
             var route = RawRoute.standard
-            let decoded = await queue.run(priority: currentID == id ? .preview : .strip,
-                                          key: "import-\(id)", runtime: runtime, film: nil, look: Look(),
-                                          input: {
+            let decoded = await importQueue.run(priority: currentID == id ? .preview : .strip,
+                                                key: "import-\(id)", runtime: runtime, film: nil, look: Look(),
+                                                input: {
                 let buffer = try source.makeBuffer(maxEdge: 360, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode, cancellation: cancellation)
                 route = RawRoute(buffer)
                 return buffer
@@ -1747,6 +1788,10 @@ final class EditorModel {
                 if activeDecodeToken == decodeToken, case .decoding = photos[j].phase {
                     photos[j].phase = .placeholder
                 }
+                if currentID == id && renderTask == nil && previewLoadTask == nil {
+                    isRendering = false
+                    if renderStatus == .rendering { renderStatus = .idle }
+                }
                 return
             }
             if currentID == id {
@@ -1762,18 +1807,28 @@ final class EditorModel {
         guard let i = photos.firstIndex(where: { $0.id == id }), let runtime else { return }
         if let activeID = activeDecodePhotoID, activeID != id {
             activeDecodeProgress?.cancel()
-            queue.cancel(keyPrefix: "import-\(activeID)")
+            importQueue.cancel(keyPrefix: "import-\(activeID)")
             if let oldIdx = photos.firstIndex(where: { $0.id == activeID }), case .decoding = photos[oldIdx].phase {
                 photos[oldIdx].phase = .placeholder
             }
         }
         let photo = photos[i]
+        activePreviewLoadProgress?.cancel()
+        activePreviewLoadProgress = nil
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
+        renderTask = nil
         renderGeneration += 1
+        adjustmentGeneration = nil
+        adjustmentPending = false
         renderStatusTask?.cancel()
         renderIndicatorTask?.cancel()
+        queue.cancel(keyPrefix: "preview-original")
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
+        thumbQueue.cancel(keyPrefix: "thumb-")
+        touchAndEvictHeavyPhotoCaches(keeping: id)
         isRendering = true
         renderStatus = .rendering
         isSwitching = true
@@ -1797,7 +1852,13 @@ final class EditorModel {
                 isRendering = false
                 setRenderError(text)
                 message = text
+                return
             }
+            if case .decoding = photos[i].phase, activeDecodePhotoID != id {
+                photos[i].phase = .placeholder
+            }
+            isRendering = false
+            renderStatus = .idle
             decodeNext()
             return
         }
@@ -1807,13 +1868,29 @@ final class EditorModel {
         let pipeline = RawPipeline(rawValue: cameraRawPipeline) ?? .original
         let indigoMode = indigoColorMode
         let modeVersion = indigoModeVersion
-        Task {
+        let previewCancellation = Progress(totalUnitCount: 1)
+        activePreviewLoadProgress = previewCancellation
+        previewLoadTask = Task { [weak self] in
+            var handedOffToRender = false
+            defer {
+                if let self, self.currentID == id, self.photoToken == selectionToken {
+                    if self.activePreviewLoadProgress === previewCancellation {
+                        self.activePreviewLoadProgress = nil
+                    }
+                    self.previewLoadTask = nil
+                    if !handedOffToRender && self.renderTask == nil {
+                        self.isRendering = false
+                        if self.renderStatus == .rendering { self.renderStatus = .idle }
+                    }
+                }
+            }
+            guard let self else { return }
             do {
                 guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
                 var decoded: PixelBuffer?
                 let r = await queue.run(priority: .preview, key: "preview-original", runtime: runtime, film: nil, look: Look(),
                                         input: {
-                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode)
+                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode, cancellation: previewCancellation)
                                             decoded = buffer
                                             return buffer
                                         }, finish: { rendered -> (UIImage?, PixelBuffer) in
@@ -1825,22 +1902,23 @@ final class EditorModel {
                 switch r {
                 case .success(let pair?): display = pair.0; buffer = pair.1
                 case .success(nil):
-                    if currentID == id && photoToken == selectionToken && (!isIndigo || indigoModeVersion == modeVersion) {
+                    if currentID == id && photoToken == selectionToken && (!isIndigo || indigoModeVersion == modeVersion) && renderTask == nil {
                         isRendering = false
-                        renderStatus = .idle
+                        if renderStatus == .rendering { renderStatus = .idle }
                     }
                     return
                 case .failure(let error): throw error
                 }
-                guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
+                guard !Task.isCancelled, currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
                 if let idx = photos.firstIndex(where: { $0.id == id }) {
                     photos[idx].rawRoute = RawRoute(buffer)
                 }
                 previewBuffer = buffer
                 original = display
+                handedOffToRender = true
                 scheduleRender()
             } catch {
-                guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
+                guard !Task.isCancelled, currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
                 isRendering = false
                 setRenderError(error.localizedDescription)
                 message = error.localizedDescription
@@ -1855,10 +1933,11 @@ final class EditorModel {
         let persistedFilename = photos[i].persistedFilename
         if activeDecodePhotoID == id { activeDecodeProgress?.cancel() }
         photos[i].phase = .cancelled
-        queue.cancel(keyPrefix: "import-\(id)")
+        importQueue.cancel(keyPrefix: "import-\(id)")
         photos.remove(at: i)
         selection.remove(id)
-        queue.cancel(keyPrefix: "thumb-\(id)-")
+        heavyCacheLRU.removeAll { $0 == id }
+        thumbQueue.cancel(keyPrefix: "thumb-\(id)-")
         queue.cancel(keyPrefix: "strip-\(id)")
         deferredStripIDs.remove(id)
         pendingStripRefreshAfterDecode.remove(id)
@@ -1869,8 +1948,16 @@ final class EditorModel {
             PhotoLibraryStore.shared.enqueueRemoveMedia(filename: persistedFilename)
         }
         guard wasCurrent else { return }
+        activePreviewLoadProgress?.cancel()
+        activePreviewLoadProgress = nil
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
         renderTask?.cancel()
+        renderTask = nil
         renderGeneration += 1
+        adjustmentGeneration = nil
+        adjustmentPending = false
+        queue.cancel(keyPrefix: "preview-original")
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
@@ -1895,8 +1982,8 @@ final class EditorModel {
             let id = photos[idx].id
             if activeDecodePhotoID == id { activeDecodeProgress?.cancel() }
             photos[idx].phase = .cancelled
-            queue.cancel(keyPrefix: "import-\(id)")
-            queue.cancel(keyPrefix: "thumb-\(id)-")
+            importQueue.cancel(keyPrefix: "import-\(id)")
+            thumbQueue.cancel(keyPrefix: "thumb-\(id)-")
             queue.cancel(keyPrefix: "strip-\(id)")
             deferredStripIDs.remove(id)
             pendingStripRefreshAfterDecode.remove(id)
@@ -1908,6 +1995,7 @@ final class EditorModel {
 
         photos.removeAll { ids.contains($0.id) }
         selection.subtract(ids)
+        heavyCacheLRU.removeAll { ids.contains($0) }
         lastBatch = nil
         if !isExporting { clearExportResult() }
         saveSessionNow()
@@ -1916,8 +2004,13 @@ final class EditorModel {
         }
 
         if wasCurrentRemoved {
+            previewLoadTask?.cancel()
+            previewLoadTask = nil
             renderTask?.cancel()
+            renderTask = nil
             renderGeneration += 1
+            adjustmentGeneration = nil
+            adjustmentPending = false
             renderStatusTask?.cancel()
             renderIndicatorTask?.cancel()
             queue.cancel(keyPrefix: "preview")
@@ -2136,8 +2229,8 @@ final class EditorModel {
             affectedAny = true
             let id = photos[i].id
             let hadStrip = photos[i].stripImage != nil || deferredStripIDs.remove(id) != nil
-            queue.cancel(keyPrefix: "import-\(id)")
-            queue.cancel(keyPrefix: "thumb-\(id)-")
+            importQueue.cancel(keyPrefix: "import-\(id)")
+            thumbQueue.cancel(keyPrefix: "thumb-\(id)-")
             queue.cancel(keyPrefix: "strip-\(id)")
             thumbs.removeValues(withPrefix: "\(id)-")
             if activeDecodePhotoID == id {
@@ -2166,9 +2259,17 @@ final class EditorModel {
         if currentAffected, let id = currentID {
             renderVersion += 1
             backgroundWorkResumeToken += 1
+            activePreviewLoadProgress?.cancel()
+            activePreviewLoadProgress = nil
+            previewLoadTask?.cancel()
+            previewLoadTask = nil
             renderTask?.cancel()
+            renderTask = nil
             renderGeneration += 1
+            adjustmentGeneration = nil
+            adjustmentPending = false
             renderStatusTask?.cancel()
+            queue.cancel(keyPrefix: "preview-original")
             queue.cancel(keyPrefix: "preview")
             queue.cancel(keyPrefix: "photo-preview")
             previewBuffer = nil
@@ -2235,8 +2336,8 @@ final class EditorModel {
         )
         if let cached = thumbs.get(key) { return cached }
         guard !isBackgroundWorkPaused else { return nil }
-        let r = await queue.run(priority: .thumbnail, key: "thumb-\(key)", runtime: runtime, film: film, look: Look(),
-                                input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) }, finish: { $0.uiImage() })
+        let r = await thumbQueue.run(priority: .thumbnail, key: "thumb-\(key)", runtime: runtime, film: film, look: Look(),
+                                     input: { try source.makeBuffer(maxEdge: 180, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode) }, finish: { $0.uiImage() })
         guard case .success(let rendered?) = r, let image = rendered else { return nil }
         guard photos.contains(where: { $0.id == id }), cameraRawPipeline == pipeline, !isIndigo || indigoModeVersion == modeVersion else { return nil }
         thumbs.set(key, image: image)
@@ -2275,8 +2376,40 @@ final class EditorModel {
         }
     }
 
+    func recoverStuckRenderIfNeeded() {
+        guard isRendering || renderStatus == .rendering else { return }
+        guard renderTask == nil, previewLoadTask == nil, !decoding, !copying else { return }
+        renderIndicatorTask?.cancel()
+        adjustmentGeneration = nil
+        adjustmentPending = false
+        isRendering = false
+        if renderStatus == .rendering { renderStatus = .idle }
+        if let id = currentID, let photo = currentPhoto {
+            if !photo.ready {
+                if case .decoding = photo.phase, activeDecodePhotoID != id,
+                   let idx = photos.firstIndex(where: { $0.id == id }) {
+                    photos[idx].phase = .placeholder
+                }
+                decodeNext()
+            } else if previewBuffer == nil || result == nil {
+                selectPhoto(id)
+            }
+        }
+    }
+
+    private func clearIdleRenderingStateIfNoWorkInFlight() {
+        if renderTask == nil && previewLoadTask == nil && !decoding {
+            renderIndicatorTask?.cancel()
+            isRendering = false
+            if renderStatus == .rendering { renderStatus = .idle }
+        }
+    }
+
     func scheduleRender(interactive: Bool = false) {
-        guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else { return }
+        guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else {
+            clearIdleRenderingStateIfNoWorkInFlight()
+            return
+        }
         let rawLook = self.look
         var look = rawLook
         if isCompositionMode {
@@ -2293,13 +2426,21 @@ final class EditorModel {
         let bokehActive = look.bokeh.isActive
         let portraitActive = look.portrait.isActive
         let usePhotoPreview = perspectiveActive || denoiseActive || bokehActive || portraitActive
-        guard usePhotoPreview || previewBuffer != nil else { return }
+        guard usePhotoPreview || previewBuffer != nil else {
+            if previewLoadTask == nil {
+                selectPhoto(photoID)
+            } else {
+                clearIdleRenderingStateIfNoWorkInFlight()
+            }
+            return
+        }
         let buffer = previewBuffer
         settledBokehTask?.cancel()
 
         // Let the current in-flight frame finish and publish to screen; coalesce all newer
         // slider ticks into one immediate trailing render with the latest `self.look`.
         if interactive,
+           renderTask != nil,
            adjustmentGeneration == renderGeneration,
            inFlightPhotoID == photoID,
            inFlightFilmID == film.id,
@@ -2330,6 +2471,7 @@ final class EditorModel {
         renderTask = Task { [weak self] in
             defer {
                 if let self, self.renderGeneration == gen {
+                    self.renderTask = nil
                     self.renderIndicatorTask?.cancel()
                     self.adjustmentGeneration = nil
                     let needsTrailing = !Task.isCancelled
@@ -2339,6 +2481,10 @@ final class EditorModel {
                     if needsTrailing {
                         self.adjustmentPending = false
                         self.scheduleRender(interactive: true)
+                        if self.renderTask == nil && self.previewLoadTask == nil {
+                            self.isRendering = false
+                            if self.renderStatus == .rendering { self.renderStatus = .idle }
+                        }
                     } else if self.isRendering {
                         self.adjustmentPending = false
                         self.isRendering = false
@@ -2663,10 +2809,12 @@ final class EditorModel {
                 .replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: " ", with: "_")
             let stamp = UUID().uuidString
             let route = photo.rawRoute
+            let superResWillRun = photo.look.superRes.isActive && isSuperResModelAvailable
             let usePhotoPipeline = photo.look.perspective.appliesGeometry ||
                 (route == .cameraRaw && photo.look.denoise.enabled) ||
                 photo.look.bokeh.isActive ||
-                photo.look.portrait.isActive
+                photo.look.portrait.isActive ||
+                superResWillRun
             if usePhotoPipeline {
                 let photoOptions = makePhotoOptions(look: photo.look, route: route, photoID: photo.id) { [weak self] stage, fraction in
                     Task { @MainActor [weak self] in
@@ -2693,7 +2841,7 @@ final class EditorModel {
                             let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
                             try autoreleasepool {
                                 let sized: PixelBuffer
-                                if options.maxEdge > 0 && max(rendered.width, rendered.height) > options.maxEdge,
+                                if !superResWillRun && options.maxEdge > 0 && max(rendered.width, rendered.height) > options.maxEdge,
                                    let scaled = rendered.downscaled(maxEdge: options.maxEdge) {
                                     sized = scaled
                                 } else {
@@ -2701,7 +2849,7 @@ final class EditorModel {
                                 }
                                 let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
                                 let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
-                                try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties)
+                                try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties, stripGPS: options.stripGPS)
                             }
                             return url
                         }.value
@@ -2729,7 +2877,7 @@ final class EditorModel {
                     try autoreleasepool {
                         let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
                         let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
-                        try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties)
+                        try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties, stripGPS: options.stripGPS)
                     }
                     return url
                 })

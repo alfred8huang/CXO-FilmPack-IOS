@@ -19,7 +19,7 @@ Usage:
         --output-dir ./build_models
 
 Outputs:
-    <output-dir>/skin_retouch_512.mlpackage       (input: [1, 3, 512, 512] -> output: [1, 3, 512, 512], FP16)
+    <output-dir>/skin_retouch_512.mlpackage       (input: [1, 3, 512, 512] -> output: [1, 3, 512, 512], FP32 I/O, FP16 compute)
     <output-dir>/skin_retouch_512.mlpackage.zip   (ready for GitHub Releases / Files app Documents/Models/)
 """
 
@@ -29,13 +29,14 @@ import zipfile
 from pathlib import Path
 
 import coremltools as ct
+import numpy as np
 import torch
 import torch.nn as nn
 
 
 # ---------------------------------------------------------------------------
 # Standalone ModelScope cv_unet_skin-retouching UNet(3, 3) architecture
-# Input: [-1, 1] normalized RGB; Output: [0, 1] via Sigmoid
+# Input: [-1, 1] normalized RGB; Output: [0, 1] adjustment map (0.5 is neutral), not a photo
 # ---------------------------------------------------------------------------
 
 
@@ -124,8 +125,11 @@ class SkinRetouchUNet(nn.Module):
 class NormalizedWrapper(nn.Module):
     """Wraps a skin-retouching model so CXO-FilmPack-iOS passes [0, 1] RGB and receives [0, 1] RGB."""
 
-    def __init__(self, core: nn.Module, input_range: str = "neg_one_one", output_range: str = "zero_one"):
+    def __init__(self, core: nn.Module, input_range: str = "neg_one_one", output_range: str = "zero_one",
+                 output_kind: str = "map", bgr: bool = False):
         super().__init__()
+        self.output_kind = output_kind
+        self.bgr = bgr
         self.core = core
         self.input_range = input_range
         self.output_range = output_range
@@ -138,7 +142,7 @@ class NormalizedWrapper(nn.Module):
         else:
             inp = x
 
-        out = self.core(inp)
+        out = self.core(inp.flip(1) if self.bgr else inp)
         if isinstance(out, (tuple, list)):
             out = out[0]
 
@@ -146,7 +150,14 @@ class NormalizedWrapper(nn.Module):
             out = (out + 1.0) * 0.5
         elif self.output_range == "0_255":
             out = out / 255.0
-        return torch.clamp(out, 0.0, 1.0)
+        if self.bgr:
+            out = out.flip(1)
+        out = out.clamp(0.0, 1.0)
+        if self.output_kind == "map":
+            # ModelScope SkinRetouchingPipeline.predict_roi, degree=1.
+            # The input is display RGB. A neutral map must reproduce it exactly.
+            out = x + (2.0 * out - 1.0) * x * (1.0 - x)
+        return out.clamp(0.0, 1.0)
 
 
 def zip_mlpackage(mlpackage_path: Path, zip_path: Path) -> None:
@@ -164,10 +175,12 @@ def zip_mlpackage(mlpackage_path: Path, zip_path: Path) -> None:
 def load_source_module(weights_path: Path | None, onnx_path: Path | None, torchscript_path: Path | None) -> nn.Module:
     if weights_path is not None:
         print(f"[1/4] Loading ModelScope UNet weights from {weights_path} ...")
-        ckpt = torch.load(weights_path, map_location="cpu")
+        ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
         state = ckpt["generator"] if isinstance(ckpt, dict) and "generator" in ckpt else ckpt
         model = SkinRetouchUNet(3, 3)
-        model.load_state_dict(state, strict=False)
+        # Ignore only the training-only deep supervision heads.
+        state = {k: v for k, v in state.items() if not k.startswith("dsoutc")}
+        model.load_state_dict(state, strict=True)
         model.eval()
         return model
     if onnx_path is not None:
@@ -209,14 +222,21 @@ def main() -> None:
         default="zero_one",
         help="Model internal output range (ModelScope UNet ends with Sigmoid [0, 1] -> zero_one)",
     )
+    parser.add_argument("--output-kind", choices=["map", "rgb"], default="map",
+                        help="Use rgb only for graphs that already return the composited image")
+    parser.add_argument("--bgr", action="store_true", help="Source graph uses BGR input and output")
     args = parser.parse_args()
+    if args.weights and (args.bgr or args.output_kind != "map" or
+                         args.input_range != "neg_one_one" or args.output_range != "zero_one"):
+        parser.error("ModelScope weights require normalized RGB input and a sigmoid adjustment map")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     mlpackage_path = args.output_dir / f"skin_retouch_{args.size}.mlpackage"
     zip_path = args.output_dir / f"skin_retouch_{args.size}.mlpackage.zip"
 
     core = load_source_module(args.weights, args.onnx, args.torchscript)
-    wrapped = NormalizedWrapper(core, input_range=args.input_range, output_range=args.output_range).eval()
+    wrapped = NormalizedWrapper(core, input_range=args.input_range, output_range=args.output_range,
+                                output_kind=args.output_kind, bgr=args.bgr).eval()
 
     print(f"[2/4] Tracing model at [1, 3, {args.size}, {args.size}] ...")
     dummy = torch.rand(1, 3, args.size, args.size, dtype=torch.float32)
@@ -227,12 +247,12 @@ def main() -> None:
     mlmodel = ct.convert(
         traced,
         convert_to="mlprogram",
-        inputs=[ct.TensorType(name="input", shape=dummy.shape, dtype=float)],
-        outputs=[ct.TensorType(name="output", dtype=float)],
+        inputs=[ct.TensorType(name="input", shape=dummy.shape, dtype=np.float32)],
+        outputs=[ct.TensorType(name="output", dtype=np.float32)],
         compute_precision=ct.precision.FLOAT16,
         minimum_deployment_target=ct.target.iOS17,
     )
-    mlmodel.short_description = "ModelScope cv_unet_skin-retouching FP16 512x512 for CXO-FilmPack-iOS"
+    mlmodel.short_description = "CXO skin retouch: composited sRGB [0,1], NCHW"
     mlmodel.save(str(mlpackage_path))
     print(f"      Saved {mlpackage_path}")
 

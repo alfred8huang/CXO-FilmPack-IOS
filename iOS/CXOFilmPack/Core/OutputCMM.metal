@@ -38,7 +38,9 @@ kernel void cxoOutput(device const float *src [[buffer(0)]],
                       device uchar4 *out [[buffer(2)]],
                       device const uint *grain [[buffer(4)]],
                       constant uint &origin [[buffer(5)]],
+                      constant uint &count [[buffer(6)]],
                       uint id [[thread_position_in_grid]]) {
+    if (id >= count) return;
     float3 q=rint(float3(src[id*3],src[id*3+1],src[id*3+2])*32767.f);
     out[id]=cxoPack(uint3(grainQ15(q,grain,origin+id)),lut);
 }
@@ -50,7 +52,9 @@ kernel void cxoFilm(device const ushort *src [[buffer(0)]],
                     device const float *params [[buffer(3)]],
                     device const uint *grain [[buffer(4)]],
                     constant uint &origin [[buffer(5)]],
+                    constant uint &count [[buffer(6)]],
                     uint id [[thread_position_in_grid]]) {
+    if (id >= count) return;
     float3 codes=float3(src[3*id],src[3*id+1],src[3*id+2]);
     float3 q=params[2]==0.f ? rgbFilmQ15(codes,params) : filmQ15(codes,params);
     out[id]=cxoPack(uint3(grainQ15(q,grain,origin+id)),lut);

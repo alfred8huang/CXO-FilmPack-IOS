@@ -3,6 +3,9 @@ import CoreML
 import CoreVideo
 import Foundation
 import simd
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Planned output dimensions and pass count for 50MP-capped AI Super-Resolution.
 struct SuperResPlan: Equatable, Sendable {
@@ -109,34 +112,85 @@ enum SuperRes {
     private let lock = NSLock()
     private var cachedURL: URL?
     private var cachedModel: MLModel?
+    private var tempCompiledURL: URL?
+    #if canImport(UIKit)
+    private var memoryWarningObserver: NSObjectProtocol?
+    #endif
 
-    func loadModel() -> MLModel? {
-      guard let resolved = ModelSpec.resolve(file: SuperRes.modelFileName) else { return nil }
+    init() {
+      #if canImport(UIKit)
+      memoryWarningObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification,
+        object: nil,
+        queue: nil
+      ) { [weak self] _ in
+        self?.invalidate()
+      }
+      #endif
+    }
+
+    deinit {
+      #if canImport(UIKit)
+      if let memoryWarningObserver {
+        NotificationCenter.default.removeObserver(memoryWarningObserver)
+      }
+      #endif
+      if let tempCompiledURL {
+        try? FileManager.default.removeItem(at: tempCompiledURL)
+      }
+    }
+
+    func loadModel() throws -> MLModel? {
+      guard let resolved = ModelSpec.resolve(file: SuperRes.modelFileName) else {
+        invalidate()
+        return nil
+      }
       lock.lock()
-      defer { lock.unlock() }
       if cachedURL == resolved.url, let model = cachedModel {
+        lock.unlock()
         return model
       }
+      lock.unlock()
+
       let cfg = MLModelConfiguration()
       cfg.computeUnits = .all
       let compiledURL: URL
+      let ownsCompiled: URL?
       if resolved.url.pathExtension.lowercased() == "mlmodelc" {
         compiledURL = resolved.url
+        ownsCompiled = nil
       } else {
-        guard let tmp = try? MLModel.compileModel(at: resolved.url) else { return nil }
+        let tmp = try MLModel.compileModel(at: resolved.url)
         compiledURL = tmp
+        ownsCompiled = tmp
       }
-      guard let model = try? MLModel(contentsOf: compiledURL, configuration: cfg) else { return nil }
+      let model: MLModel
+      do {
+        model = try MLModel(contentsOf: compiledURL, configuration: cfg)
+      } catch {
+        if let ownsCompiled { try? FileManager.default.removeItem(at: ownsCompiled) }
+        throw error
+      }
+      lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = resolved.url
       cachedModel = model
+      tempCompiledURL = ownsCompiled
+      lock.unlock()
+      if let oldTemp, oldTemp != ownsCompiled {
+        try? FileManager.default.removeItem(at: oldTemp)
+      }
       return model
     }
 
     func invalidate() {
       lock.lock()
+      let oldTemp = tempCompiledURL
       cachedURL = nil
       cachedModel = nil
+      tempCompiledURL = nil
       lock.unlock()
+      if let oldTemp { try? FileManager.default.removeItem(at: oldTemp) }
     }
   }
 
@@ -159,7 +213,7 @@ enum SuperRes {
     guard !interactive, config.isActive else { return frame }
     let p = plan(width: frame.w, height: frame.h)
     guard !p.bypassedBecauseAlreadyHighRes, p.passes > 0 else { return frame }
-    guard let model = modelCache.loadModel() else { return frame }
+    guard let model = try modelCache.loadModel() else { return frame }
 
     let (tileSize, overlap) = detectTileGeometry(for: model)
     var current = frame
@@ -404,6 +458,20 @@ enum SuperRes {
             let r = ptr[y * sY + x * sX]
             let g = ptr[sC + y * sY + x * sX]
             let b = ptr[2 * sC + y * sY + x * sX]
+            maxVal = max(maxVal, max(r, max(g, b)))
+            rgb[o] = r
+            rgb[o + 1] = g
+            rgb[o + 2] = b
+          }
+        }
+      } else if arr.dataType == .float16 {
+        let ptr = arr.dataPointer.assumingMemoryBound(to: Float16.self)
+        for y in 0..<expectedSize {
+          for x in 0..<expectedSize {
+            let o = (y * expectedSize + x) * 3
+            let r = Float(ptr[y * sY + x * sX])
+            let g = Float(ptr[sC + y * sY + x * sX])
+            let b = Float(ptr[2 * sC + y * sY + x * sX])
             maxVal = max(maxVal, max(r, max(g, b)))
             rgb[o] = r
             rgb[o + 1] = g

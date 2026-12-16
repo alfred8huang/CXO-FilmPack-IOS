@@ -44,32 +44,34 @@ enum Renderer {
             if ticket?.isCancelled == true { throw HookError.cancelled }
         }
         let root = runtime.assetsRoot
-        switch source.engineInputRoute {
-        case .cameraRaw:
-            guard let raw = source.cameraRaw else { throw AppError.message("缺少相机 RAW 源") }
-            return try IosBridgeKt.prepareRawJob(
-                engine: runtime.engine, path: raw.cacheURL.path, fullW: Int32(raw.width), fullH: Int32(raw.height),
-                model: raw.model, make: raw.make, rawBps: raw.rawBps, maximumAfterProcess: raw.maximumAfterProcess,
-                camMul0: raw.camMul[0], camMul1: raw.camMul[1], camMul2: raw.camMul[2], camMul3: raw.camMul[3],
-                width: Int32(source.width), height: Int32(source.height), film: film?.choice,
-                intensity: Int32(look.strength), grain: grain, post: post,
-                preview: preview, cancelled: { KotlinBoolean(bool: ticket?.isCancelled ?? false) },
-                loadTexture: { path in TextureLoader.load(path: path, root: root) })
-        case .linearRaw:
-            guard let lin = source.linearRaw else { throw AppError.message("缺少线性 RAW 元数据") }
-            return try IosBridgeKt.prepareLinearRawJob(
-                engine: runtime.engine, sourceId: lin.sourceId,
-                width: Int32(source.width), height: Int32(source.height),
-                temperatureKelvin: lin.temperatureKelvin, exposureBiasEv: lin.exposureBiasEv,
-                decoderRecoveryEv: lin.decoderRecoveryEv, sampleRgbaFloat: lin.sampleRgbaFloat, sampleWidth: Int32(lin.sampleWidth), sampleHeight: Int32(lin.sampleHeight),
-                film: film?.choice, intensity: Int32(look.strength), grain: grain, post: post,
-                loadTexture: { path in TextureLoader.load(path: path, root: root) })
-        case .displayRGB:
-            guard let film else { throw AppError.message("缺少胶片") }
-            return try IosBridgeKt.prepareJob(
-                engine: runtime.engine, width: Int32(source.width), height: Int32(source.height), film: film.choice,
-                intensity: Int32(look.strength), grain: grain, post: post,
-                loadTexture: { path in TextureLoader.load(path: path, root: root) })
+        return try runtime.engineLock.withLock {
+            switch source.engineInputRoute {
+            case .cameraRaw:
+                guard let raw = source.cameraRaw else { throw AppError.message("缺少相机 RAW 源") }
+                return try IosBridgeKt.prepareRawJob(
+                    engine: runtime.engine, path: raw.cacheURL.path, fullW: Int32(raw.width), fullH: Int32(raw.height),
+                    model: raw.model, make: raw.make, rawBps: raw.rawBps, maximumAfterProcess: raw.maximumAfterProcess,
+                    camMul0: raw.camMul[0], camMul1: raw.camMul[1], camMul2: raw.camMul[2], camMul3: raw.camMul[3],
+                    width: Int32(source.width), height: Int32(source.height), film: film?.choice,
+                    intensity: Int32(look.strength), grain: grain, post: post,
+                    preview: preview, cancelled: { KotlinBoolean(bool: ticket?.isCancelled ?? false) },
+                    loadTexture: { path in TextureLoader.load(path: path, root: root) })
+            case .linearRaw:
+                guard let lin = source.linearRaw else { throw AppError.message("缺少线性 RAW 元数据") }
+                return try IosBridgeKt.prepareLinearRawJob(
+                    engine: runtime.engine, sourceId: lin.sourceId,
+                    width: Int32(source.width), height: Int32(source.height),
+                    temperatureKelvin: lin.temperatureKelvin, exposureBiasEv: lin.exposureBiasEv,
+                    decoderRecoveryEv: lin.decoderRecoveryEv, sampleRgbaFloat: lin.sampleRgbaFloat, sampleWidth: Int32(lin.sampleWidth), sampleHeight: Int32(lin.sampleHeight),
+                    film: film?.choice, intensity: Int32(look.strength), grain: grain, post: post,
+                    loadTexture: { path in TextureLoader.load(path: path, root: root) })
+            case .displayRGB:
+                guard let film else { throw AppError.message("缺少胶片") }
+                return try IosBridgeKt.prepareJob(
+                    engine: runtime.engine, width: Int32(source.width), height: Int32(source.height), film: film.choice,
+                    intensity: Int32(look.strength), grain: grain, post: post,
+                    loadTexture: { path in TextureLoader.load(path: path, root: root) })
+            }
         }
     }
 }
@@ -814,7 +816,7 @@ final class QueuedJob: @unchecked Sendable {
 }
 
 final class RenderQueue: @unchecked Sendable {
-    private let worker = DispatchQueue(label: "cxo.render", qos: .userInitiated)
+    private let worker: DispatchQueue
     private let lock = NSLock()
     private var pending: [QueuedJob] = []
     private var running = false
@@ -822,14 +824,17 @@ final class RenderQueue: @unchecked Sendable {
     private var memoryReclaimRequested = false
     private var memoryWarningObserver: NSObjectProtocol?
 
-    init() {
+    init(label: String = "cxo.render", qos: DispatchQoS = .userInitiated, handlesMemoryReclaim: Bool = true) {
+        self.worker = DispatchQueue(label: label, qos: qos)
         #if canImport(UIKit)
-        memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.requestMemoryReclaim()
+        if handlesMemoryReclaim {
+            memoryWarningObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.requestMemoryReclaim()
+            }
         }
         #endif
     }

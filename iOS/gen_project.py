@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Regenerates CXOFilmPack.xcodeproj. Run from this directory."""
-import hashlib, os
+import hashlib, json, os
 def uid(s): return hashlib.md5(s.encode()).hexdigest()[:24].upper()
 root = os.path.dirname(os.path.abspath(__file__))
 src = os.path.join(root, 'CXOFilmPack')
@@ -26,7 +26,6 @@ add('PBXFileReference', f'{ids["app"]} = {{isa = PBXFileReference; explicitFileT
 add('PBXFileReference', f'{ids["assets"]} = {{isa = PBXFileReference; lastKnownFileType = folder; name = Assets; path = ../Assets; sourceTree = "<group>"; }};')
 add('PBXFileReference', f'{ids["xcassets"]} = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};')
 add('PBXFileReference', f'{ids["fw"]} = {{isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = CxoShared.xcframework; path = {FW}; sourceTree = "<group>"; }};')
-add('PBXBuildFile', f'{uid("bf:assets")} = {{isa = PBXBuildFile; fileRef = {ids["assets"]}; }};')
 add('PBXBuildFile', f'{uid("bf:xcassets")} = {{isa = PBXBuildFile; fileRef = {ids["xcassets"]}; }};')
 add('PBXBuildFile', f'{uid("bf:fw")} = {{isa = PBXBuildFile; fileRef = {ids["fw"]}; }};')
 add('PBXFileReference', f'{uid("rawfw")} = {{isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = CxoRaw.xcframework; path = ../native/build/CxoRaw.xcframework; sourceTree = "<group>"; }};')
@@ -47,8 +46,13 @@ add('PBXGroup', f'{ids["main"]} = {{isa = PBXGroup; children = ({ids["sources"]}
 # phases
 add('PBXSourcesBuildPhase', f'{ids["ph_src"]} = {{isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = ({", ".join(bf(f) for f in swift)}); runOnlyForDeploymentPostprocessing = 0; }};')
 add('PBXFrameworksBuildPhase', f'{ids["ph_fw"]} = {{isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ({uid("bf:fw")}, {uid("bf:rawfw")}); runOnlyForDeploymentPostprocessing = 0; }};')
-add('PBXResourcesBuildPhase', f'{ids["ph_res"]} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({uid("bf:xcassets")}, {uid("bf:assets")}); runOnlyForDeploymentPostprocessing = 0; }};')
-add('PBXNativeTarget', f'{ids["target"]} = {{isa = PBXNativeTarget; buildConfigurationList = {ids["cl_tgt"]}; buildPhases = ({ids["ph_src"]}, {ids["ph_fw"]}, {ids["ph_res"]}); buildRules = (); dependencies = (); name = CXOFilmPack; productName = CXOFilmPack; productReference = {ids["app"]}; productType = "com.apple.product-type.application"; }};')
+add('PBXResourcesBuildPhase', f'{ids["ph_res"]} = {{isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = ({uid("bf:xcassets")}); runOnlyForDeploymentPostprocessing = 0; }};')
+# Filter the folder before copying, including incremental builds with stale models.
+copy_assets = """set -eu
+/usr/bin/rsync -a --delete --delete-excluded --exclude='*.mlpackage' --exclude='*.mlmodelc' --exclude='*.mlpackage.zip' --exclude='.DS_Store' "$SCRIPT_INPUT_FILE_0/" "$SCRIPT_OUTPUT_FILE_0/"
+"""
+add('PBXShellScriptBuildPhase', f'{uid("copy_assets")} = {{isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); inputPaths = ("$(SRCROOT)/../Assets"); name = "Copy non-model assets"; outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Assets"); runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/sh; shellScript = {json.dumps(copy_assets)}; }};')
+add('PBXNativeTarget', f'{ids["target"]} = {{isa = PBXNativeTarget; buildConfigurationList = {ids["cl_tgt"]}; buildPhases = ({ids["ph_src"]}, {ids["ph_fw"]}, {ids["ph_res"]}, {uid("copy_assets")}); buildRules = (); dependencies = (); name = CXOFilmPack; productName = CXOFilmPack; productReference = {ids["app"]}; productType = "com.apple.product-type.application"; }};')
 add('PBXProject', f'{ids["project"]} = {{isa = PBXProject; attributes = {{BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2600; LastUpgradeCheck = 2600; TargetAttributes = {{{ids["target"]} = {{CreatedOnToolsVersion = 26.0;}};}};}}; buildConfigurationList = {ids["cl_proj"]}; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, "zh-Hans"); mainGroup = {ids["main"]}; productRefGroup = {ids["products"]}; projectDirPath = ""; projectRoot = ""; targets = ({ids["target"]}); }};')
 proj_common = '''ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; ENABLE_STRICT_OBJC_MSGSEND = YES; GCC_C_LANGUAGE_STANDARD = gnu17; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SDKROOT = iphoneos; SWIFT_VERSION = 5.0; MTL_FAST_MATH = NO;'''
 add('XCBuildConfiguration', f'{ids["pd"]} = {{isa = XCBuildConfiguration; buildSettings = {{{proj_common} DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_TESTABILITY = YES; GCC_OPTIMIZATION_LEVEL = 0; ONLY_ACTIVE_ARCH = YES; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; SWIFT_OPTIMIZATION_LEVEL = "-Onone";}}; name = Debug; }};')
@@ -59,7 +63,7 @@ add('XCBuildConfiguration', f'{ids["tr"]} = {{isa = XCBuildConfiguration; buildS
 add('XCConfigurationList', f'{ids["cl_proj"]} = {{isa = XCConfigurationList; buildConfigurations = ({ids["pd"]}, {ids["pr"]}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};')
 add('XCConfigurationList', f'{ids["cl_tgt"]} = {{isa = XCConfigurationList; buildConfigurations = ({ids["td"]}, {ids["tr"]}); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; }};')
 out = '// !$*UTF8*$!\n{\n\tarchiveVersion = 1;\n\tclasses = {\n\t};\n\tobjectVersion = 56;\n\tobjects = {\n'
-for sec in ['PBXBuildFile','PBXFileReference','PBXFrameworksBuildPhase','PBXGroup','PBXNativeTarget','PBXProject','PBXResourcesBuildPhase','PBXSourcesBuildPhase','XCBuildConfiguration','XCConfigurationList']:
+for sec in ['PBXBuildFile','PBXFileReference','PBXFrameworksBuildPhase','PBXGroup','PBXNativeTarget','PBXProject','PBXResourcesBuildPhase','PBXShellScriptBuildPhase','PBXSourcesBuildPhase','XCBuildConfiguration','XCConfigurationList']:
     out += f'\n/* Begin {sec} section */\n' + ''.join(f'\t\t{t}\n' for s, t in O if s == sec) + f'/* End {sec} section */\n'
 out += f'\t}};\n\trootObject = {ids["project"]};\n}}\n'
 d = os.path.join(root, 'CXOFilmPack.xcodeproj'); os.makedirs(d, exist_ok=True)

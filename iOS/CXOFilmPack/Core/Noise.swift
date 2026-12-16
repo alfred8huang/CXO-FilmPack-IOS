@@ -1,5 +1,6 @@
 import Compression
 import CoreML
+import CryptoKit
 import Foundation
 import Metal
 import simd
@@ -86,14 +87,26 @@ struct ModelSpec: Decodable, Equatable, Sendable {
   let channels: Int
   let file: String
   let kind: String?
+  let version: String?
   let url: String?
+  let sha256: String?
 
-  init(id: String, channels: Int, file: String, kind: String? = nil, url: String? = nil) {
+  init(
+    id: String,
+    channels: Int,
+    file: String,
+    kind: String? = nil,
+    version: String? = nil,
+    url: String? = nil,
+    sha256: String? = nil
+  ) {
     self.id = id
     self.channels = channels
     self.file = file
     self.kind = kind
+    self.version = version
     self.url = url
+    self.sha256 = sha256
   }
 
   var downloadURL: URL? {
@@ -230,6 +243,8 @@ enum ModelStoreError: LocalizedError {
   case unsupportedFile(String)
   case invalidArchive(String)
   case noModelFoundInArchive
+  case checksumMismatch(expected: String, actual: String)
+  case archiveTooLarge(UInt64)
 
   var errorDescription: String? {
     switch self {
@@ -241,12 +256,32 @@ enum ModelStoreError: LocalizedError {
       return "压缩包解析失败：\(detail)"
     case .noModelFoundInArchive:
       return "压缩包内未找到有效的 .mlpackage 或 .mlmodelc 模型目录"
+    case .checksumMismatch(let expected, let actual):
+      return "模型校验失败（SHA-256 不匹配：期望 \(expected.prefix(12))…，实际 \(actual.prefix(12))…），已取消安装"
+    case .archiveTooLarge(let limitBytes):
+      let limitText = ByteCountFormatter.string(fromByteCount: Int64(limitBytes), countStyle: .file)
+      return "模型压缩包解压体积超过上限（\(limitText)），已终止解压"
     }
   }
 }
 
 /// Manages user-imported external CoreML models in `Documents/Models/`.
 enum ModelStore {
+  /// Guard against corrupted archives or ZIP bombs (1 GiB total uncompressed limit).
+  private static let maxUncompressedArchiveBytes: UInt64 = 1024 * 1024 * 1024
+
+  /// Computes lowercase hex SHA-256 of a file using streaming 64 KiB reads.
+  static func sha256Hex(of fileURL: URL) throws -> String {
+    let handle = try FileHandle(forReadingFrom: fileURL)
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    while true {
+      guard let chunk = try handle.read(upToCount: 65536), !chunk.isEmpty else { break }
+      hasher.update(data: chunk)
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
   static func importModel(from sourceURL: URL) throws -> [String] {
     let scoped = sourceURL.startAccessingSecurityScopedResource()
     defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
@@ -439,6 +474,7 @@ enum ModelStore {
     }
     let rootURL = URL(fileURLWithPath: rootCanonical, isDirectory: true)
     var cursor = 0
+    var writtenAccumulator: UInt64 = 0
     for _ in 0..<entryCount {
       guard cursor + 46 <= cdData.count, readLE32(cdData, cursor) == 0x02014b50 else {
         throw ModelStoreError.invalidArchive("中央目录条目损坏")
@@ -499,16 +535,16 @@ enum ModelStore {
 
       switch method {
       case 0:
-        try copyStoredStream(from: handle, to: outHandle, byteCount: compSize)
+        try copyStoredStream(from: handle, to: outHandle, byteCount: compSize, totalWritten: &writtenAccumulator, maxBytes: maxUncompressedArchiveBytes)
       case 8:
-        try inflateDeflateStream(from: handle, to: outHandle, compressedBytes: compSize)
+        try inflateDeflateStream(from: handle, to: outHandle, compressedBytes: compSize, totalWritten: &writtenAccumulator, maxBytes: maxUncompressedArchiveBytes)
       default:
         throw ModelStoreError.invalidArchive("不支持的压缩算法（method \(method)）")
       }
     }
   }
 
-  private static func copyStoredStream(from input: FileHandle, to output: FileHandle, byteCount: UInt64) throws {
+  private static func copyStoredStream(from input: FileHandle, to output: FileHandle, byteCount: UInt64, totalWritten: inout UInt64, maxBytes: UInt64) throws {
     var remaining = byteCount
     let chunkSize = 65536
     while remaining > 0 {
@@ -516,12 +552,17 @@ enum ModelStore {
       guard let chunk = try input.read(upToCount: want), !chunk.isEmpty else {
         throw ModelStoreError.invalidArchive("存储数据提前结束")
       }
+      let added = UInt64(chunk.count)
+      if totalWritten > maxBytes || added > maxBytes - totalWritten {
+        throw ModelStoreError.archiveTooLarge(maxBytes)
+      }
+      totalWritten += added
       try output.write(contentsOf: chunk)
-      remaining -= UInt64(chunk.count)
+      remaining -= added
     }
   }
 
-  private static func inflateDeflateStream(from input: FileHandle, to output: FileHandle, compressedBytes: UInt64) throws {
+  private static func inflateDeflateStream(from input: FileHandle, to output: FileHandle, compressedBytes: UInt64, totalWritten: inout UInt64, maxBytes: UInt64) throws {
     let dummySrc = UnsafePointer<UInt8>(bitPattern: 1)!
     let dummyDst = UnsafeMutablePointer<UInt8>(bitPattern: 1)!
     var stream = compression_stream(
@@ -569,6 +610,11 @@ enum ModelStore {
       inOffset += consumed
       let produced = outCap - stream.dst_size
       if produced > 0 {
+        let added = UInt64(produced)
+        if totalWritten > maxBytes || added > maxBytes - totalWritten {
+          throw ModelStoreError.archiveTooLarge(maxBytes)
+        }
+        totalWritten += added
         try output.write(contentsOf: Data(bytesNoCopy: outBuf, count: produced, deallocator: .none))
       }
       switch status {
@@ -593,10 +639,12 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
   private var onProgress: ((Double, Int64, Int64) -> Void)?
   private var onCompletion: ((Result<[String], Error>) -> Void)?
   private var expectedFilename: String = "model.zip"
+  private var expectedSHA256: String?
   private let lock = NSLock()
 
   func start(
     url: URL,
+    expectedSHA256: String? = nil,
     onProgress: @escaping (Double, Int64, Int64) -> Void,
     onCompletion: @escaping (Result<[String], Error>) -> Void
   ) {
@@ -605,6 +653,8 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     self.onProgress = onProgress
     self.onCompletion = onCompletion
     self.expectedFilename = url.lastPathComponent.isEmpty ? "model.zip" : url.lastPathComponent
+    let normalizedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    self.expectedSHA256 = (normalizedHash?.isEmpty == false) ? normalizedHash : nil
     let config = URLSessionConfiguration.default
     config.waitsForConnectivity = true
     config.timeoutIntervalForRequest = 60
@@ -625,6 +675,7 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
     session = nil
     onProgress = nil
     onCompletion = nil
+    expectedSHA256 = nil
     lock.unlock()
     t?.cancel()
     s?.invalidateAndCancel()
@@ -655,11 +706,21 @@ final class ModelDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Se
       finish(.failure(ModelStoreError.invalidArchive("服务器返回 HTTP \(statusCode)，请确认 Release 已上传该模型包")))
       return
     }
+    lock.lock()
+    let filename = expectedFilename
+    let expectedHash = expectedSHA256
+    lock.unlock()
     let fm = FileManager.default
-    let staged = fm.temporaryDirectory.appendingPathComponent("cxo-dl-\(UUID().uuidString)-\(expectedFilename)")
+    let staged = fm.temporaryDirectory.appendingPathComponent("cxo-dl-\(UUID().uuidString)-\(filename)")
     defer { try? fm.removeItem(at: staged) }
     do {
       try fm.moveItem(at: location, to: staged)
+      if let expectedHash {
+        let actualHash = try ModelStore.sha256Hex(of: staged)
+        guard actualHash == expectedHash else {
+          throw ModelStoreError.checksumMismatch(expected: expectedHash, actual: actualHash)
+        }
+      }
       let imported = try ModelStore.importModel(from: staged)
       finish(.success(imported))
     } catch {

@@ -6,14 +6,14 @@ import CoreText
 import UIKit
 
 enum Encoder {
-    static func encode(_ buffer: PixelBuffer, format: OutputFormat, quality: Int, properties: [String: Any]) throws -> Data {
+    static func encode(_ buffer: PixelBuffer, format: OutputFormat, quality: Int, properties: [String: Any], stripGPS: Bool = false) throws -> Data {
         guard let image = buffer.cgImage() else { throw AppError.message("无法生成图片") }
         let type = (format == .jpeg ? UTType.jpeg : UTType.tiff).identifier
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else {
             throw AppError.message("无法创建输出文件")
         }
-        var props = metadata(from: properties)
+        var props = metadata(from: properties, stripGPS: stripGPS)
         if format == .jpeg { props[kCGImageDestinationLossyCompressionQuality as String] = Double(quality) / 100.0 }
         CGImageDestinationAddImage(destination, image, props as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw AppError.message("编码失败") }
@@ -23,7 +23,7 @@ enum Encoder {
     /// Streams encoded image directly to `url` via `CGImageDestinationCreateWithURL` without buffering
     /// the entire output file in RAM (crucial for 48–61MP JPEG/TIFF exports on 8 GB iPads).
     /// Removes any partial/corrupt output file on error.
-    static func encode(_ buffer: PixelBuffer, to url: URL, format: OutputFormat, quality: Int, properties: [String: Any]) throws {
+    static func encode(_ buffer: PixelBuffer, to url: URL, format: OutputFormat, quality: Int, properties: [String: Any], stripGPS: Bool = false) throws {
         var succeeded = false
         defer {
             if !succeeded {
@@ -36,7 +36,7 @@ enum Encoder {
             guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
                 throw AppError.message("无法创建输出文件，请检查存储空间")
             }
-            var props = metadata(from: properties)
+            var props = metadata(from: properties, stripGPS: stripGPS)
             if format == .jpeg { props[kCGImageDestinationLossyCompressionQuality as String] = Double(quality) / 100.0 }
             CGImageDestinationAddImage(destination, image, props as CFDictionary)
             guard CGImageDestinationFinalize(destination) else {
@@ -63,7 +63,7 @@ enum Encoder {
     }
 
     /// Keeps EXIF/GPS/TIFF capture metadata; pixels are already upright, so orientation is reset.
-    private static func metadata(from source: [String: Any]) -> [String: Any] {
+    private static func metadata(from source: [String: Any], stripGPS: Bool = false) -> [String: Any] {
         var out: [String: Any] = [kCGImagePropertyOrientation as String: 1]
         if var exif = source[kCGImagePropertyExifDictionary as String] as? [String: Any] {
             exif.removeValue(forKey: kCGImagePropertyExifPixelXDimension as String)
@@ -74,7 +74,7 @@ enum Encoder {
             tiff.removeValue(forKey: kCGImagePropertyTIFFOrientation as String)
             out[kCGImagePropertyTIFFDictionary as String] = tiff
         }
-        if let gps = source[kCGImagePropertyGPSDictionary as String] { out[kCGImagePropertyGPSDictionary as String] = gps }
+        if !stripGPS, let gps = source[kCGImagePropertyGPSDictionary as String] { out[kCGImagePropertyGPSDictionary as String] = gps }
         return out
     }
 

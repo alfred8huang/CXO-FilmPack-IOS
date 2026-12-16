@@ -107,16 +107,20 @@ struct Proxy {
     var a = [Float]()
     a.reserveCapacity(w * h)
     for y in 0..<h {
+      let j0 = min(f.h - 1, y * f.h / h)
+      let j1 = max(j0 + 1, min(f.h, (y + 1) * f.h / h))
       for x in 0..<w {
+        let i0 = min(f.w - 1, x * f.w / w)
+        let i1 = max(i0 + 1, min(f.w, (x + 1) * f.w / w))
         var sum: Float = 0
         var count: Float = 0
-        for j in y * f.h / h..<(y + 1) * f.h / h {
-          for i in x * f.w / w..<(x + 1) * f.w / w {
+        for j in j0..<j1 {
+          for i in i0..<i1 {
             sum += dot(f[j * f.w + i], RGB(0.2126, 0.7152, 0.0722))
             count += 1
           }
         }
-        a.append(sum / count)
+        a.append(count > 0 ? sum / count : 0)
       }
     }
     pixels = a

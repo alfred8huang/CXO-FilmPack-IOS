@@ -219,6 +219,8 @@ final class MetalOutput: @unchecked Sendable {
         }
         var start = UInt32(origin)
         encoder.setBytes(&start, length: 4, index: 5)
+        var pixelCount = UInt32(count)
+        encoder.setBytes(&pixelCount, length: 4, index: 6)
         encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, pipe.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         encoder.endEncoding()

@@ -856,6 +856,22 @@ struct ExportOptions: Equatable, Codable {
     var format: OutputFormat = .jpeg
     var quality = 98
     var maxEdge = 0                    // 0 = original size
+    var stripGPS = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sheetFormat = try c.decodeIfPresent(SheetFormat.self, forKey: .sheetFormat) ?? .f135
+        sheetColumns = try c.decodeIfPresent(Int.self, forKey: .sheetColumns) ?? 4
+        sheetVertical = try c.decodeIfPresent(Bool.self, forKey: .sheetVertical) ?? false
+        style = try c.decodeIfPresent(WatermarkStyle.self, forKey: .style) ?? .none
+        orientation = try c.decodeIfPresent(StripOrientation.self, forKey: .orientation) ?? .auto
+        format = try c.decodeIfPresent(OutputFormat.self, forKey: .format) ?? .jpeg
+        quality = try c.decodeIfPresent(Int.self, forKey: .quality) ?? 98
+        maxEdge = try c.decodeIfPresent(Int.self, forKey: .maxEdge) ?? 0
+        stripGPS = try c.decodeIfPresent(Bool.self, forKey: .stripGPS) ?? false
+    }
 }
 
 enum RawPipeline: String, CaseIterable, Identifiable {
