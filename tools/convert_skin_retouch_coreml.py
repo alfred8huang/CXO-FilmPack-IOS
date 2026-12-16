@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Convert ModelScope cv_unet_skin-retouching (ONNX or PyTorch) to FP16 CoreML (skin_retouch_512.mlpackage) + zip.
+"""Convert ModelScope cv_unet_skin-retouching (PyTorch weights, ONNX, or TorchScript) to FP16 CoreML + zip.
 
 Usage:
-    pip install torch coremltools onnx onnx2torch numpy
-    # Option A (from ONNX exported from ModelScope damo/cv_unet_skin-retouching):
+    pip install torch coremltools numpy
+    # Option A (recommended — direct from ModelScope damo/cv_unet_skin-retouching pytorch_model.pt):
+    python3 tools/convert_skin_retouch_coreml.py \
+        --weights /path/to/pytorch_model.pt \
+        --output-dir ./build_models
+
+    # Option B (from ONNX):
     python3 tools/convert_skin_retouch_coreml.py \
         --onnx /path/to/skin_retouching.onnx \
         --output-dir ./build_models
 
-    # Option B (from TorchScript .pt / .pth traced at [1, 3, 512, 512]):
+    # Option C (from TorchScript .pt):
     python3 tools/convert_skin_retouch_coreml.py \
         --torchscript /path/to/skin_retouching_traced.pt \
         --output-dir ./build_models
@@ -28,13 +33,102 @@ import torch
 import torch.nn as nn
 
 
+# ---------------------------------------------------------------------------
+# Standalone ModelScope cv_unet_skin-retouching UNet(3, 3) architecture
+# Input: [-1, 1] normalized RGB; Output: [0, 1] via Sigmoid
+# ---------------------------------------------------------------------------
+
+
+class _DoubleConv(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, 3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_ch, out_ch, 3, padding=1),
+            nn.BatchNorm2d(out_ch),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _InConv(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.conv = _DoubleConv(in_ch, out_ch)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class _Down(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.mpconv = nn.Sequential(nn.MaxPool2d(2), _DoubleConv(in_ch, out_ch))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.mpconv(x)
+
+
+class _Up(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
+        self.conv = _DoubleConv(in_ch, out_ch)
+
+    def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
+        x1 = self.up(x1)
+        return self.conv(torch.cat([x2, x1], dim=1))
+
+
+class _OutConv(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(x)
+
+
+class SkinRetouchUNet(nn.Module):
+    def __init__(self, n_channels: int = 3, n_classes: int = 3):
+        super().__init__()
+        self.inc = _InConv(n_channels, 64)
+        self.down1 = _Down(64, 128)
+        self.down2 = _Down(128, 256)
+        self.down3 = _Down(256, 512)
+        self.down4 = _Down(512, 512)
+        self.up1 = _Up(1024, 256)
+        self.up2 = _Up(512, 128)
+        self.up3 = _Up(256, 64)
+        self.up4 = _Up(128, 64)
+        self.outc = _OutConv(64, n_classes)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x1 = self.inc(x)
+        x2 = self.down1(x1)
+        x3 = self.down2(x2)
+        x4 = self.down3(x3)
+        x5 = self.down4(x4)
+        y = self.up1(x5, x4)
+        y = self.up2(y, x3)
+        y = self.up3(y, x2)
+        y = self.up4(y, x1)
+        return self.sigmoid(self.outc(y))
+
+
 class NormalizedWrapper(nn.Module):
     """Wraps a skin-retouching model so CXO-FilmPack-iOS passes [0, 1] RGB and receives [0, 1] RGB."""
 
-    def __init__(self, core: nn.Module, input_range: str = "zero_one"):
+    def __init__(self, core: nn.Module, input_range: str = "neg_one_one", output_range: str = "zero_one"):
         super().__init__()
         self.core = core
         self.input_range = input_range
+        self.output_range = output_range
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.input_range == "neg_one_one":
@@ -48,9 +142,9 @@ class NormalizedWrapper(nn.Module):
         if isinstance(out, (tuple, list)):
             out = out[0]
 
-        if self.input_range == "neg_one_one":
+        if self.output_range == "neg_one_one":
             out = (out + 1.0) * 0.5
-        elif self.input_range == "0_255":
+        elif self.output_range == "0_255":
             out = out / 255.0
         return torch.clamp(out, 0.0, 1.0)
 
@@ -67,7 +161,15 @@ def zip_mlpackage(mlpackage_path: Path, zip_path: Path) -> None:
                 zf.write(full, arcname=str(Path(root_name) / rel))
 
 
-def load_source_module(onnx_path: Path | None, torchscript_path: Path | None) -> nn.Module:
+def load_source_module(weights_path: Path | None, onnx_path: Path | None, torchscript_path: Path | None) -> nn.Module:
+    if weights_path is not None:
+        print(f"[1/4] Loading ModelScope UNet weights from {weights_path} ...")
+        ckpt = torch.load(weights_path, map_location="cpu")
+        state = ckpt["generator"] if isinstance(ckpt, dict) and "generator" in ckpt else ckpt
+        model = SkinRetouchUNet(3, 3)
+        model.load_state_dict(state, strict=False)
+        model.eval()
+        return model
     if onnx_path is not None:
         try:
             import onnx2torch
@@ -82,7 +184,7 @@ def load_source_module(onnx_path: Path | None, torchscript_path: Path | None) ->
         module = torch.jit.load(str(torchscript_path), map_location="cpu")
         module.eval()
         return module
-    raise SystemExit("Provide either --onnx or --torchscript.")
+    raise SystemExit("Provide --weights, --onnx, or --torchscript.")
 
 
 def main() -> None:
@@ -90,6 +192,7 @@ def main() -> None:
         description="Convert ModelScope cv_unet_skin-retouching to FP16 CoreML .mlpackage + .zip"
     )
     src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--weights", type=Path, help="Path to ModelScope pytorch_model.pt checkpoint")
     src.add_argument("--onnx", type=Path, help="Path to exported cv_unet_skin-retouching ONNX file")
     src.add_argument("--torchscript", type=Path, help="Path to TorchScript .pt/.pth file")
     parser.add_argument("--output-dir", default=Path("build_models"), type=Path, help="Output directory")
@@ -98,7 +201,13 @@ def main() -> None:
         "--input-range",
         choices=["zero_one", "neg_one_one", "0_255"],
         default="neg_one_one",
-        help="Model internal I/O normalization (ModelScope cv_unet_skin-retouching uses [-1, 1] -> neg_one_one)",
+        help="Model internal input range (ModelScope UNet expects [-1, 1] -> neg_one_one)",
+    )
+    parser.add_argument(
+        "--output-range",
+        choices=["zero_one", "neg_one_one", "0_255"],
+        default="zero_one",
+        help="Model internal output range (ModelScope UNet ends with Sigmoid [0, 1] -> zero_one)",
     )
     args = parser.parse_args()
 
@@ -106,8 +215,8 @@ def main() -> None:
     mlpackage_path = args.output_dir / f"skin_retouch_{args.size}.mlpackage"
     zip_path = args.output_dir / f"skin_retouch_{args.size}.mlpackage.zip"
 
-    core = load_source_module(args.onnx, args.torchscript)
-    wrapped = NormalizedWrapper(core, input_range=args.input_range).eval()
+    core = load_source_module(args.weights, args.onnx, args.torchscript)
+    wrapped = NormalizedWrapper(core, input_range=args.input_range, output_range=args.output_range).eval()
 
     print(f"[2/4] Tracing model at [1, 3, {args.size}, {args.size}] ...")
     dummy = torch.rand(1, 3, args.size, args.size, dtype=torch.float32)
