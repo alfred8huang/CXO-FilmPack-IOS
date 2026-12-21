@@ -140,6 +140,22 @@ struct EditorMemoryDiagnostics: Sendable {
     let filmThumbCacheBytes: Int
     let metalCacheBytes: Int
     let metalPeakBytes: Int
+    let stageCacheBytes: Int
+    let stageCacheInFlightBytes: Int
+    let stageCachePeakBytes: Int
+    let stageCacheHitCount: Int
+    let stageCacheMissCount: Int
+    let stageCacheEvictionCount: Int
+}
+
+/// Monotonic request identity preventing stale Settled/ROI/Draft completions from overwriting newer edits.
+struct PreviewRequestIdentity: Equatable, Sendable {
+    let photoID: UUID
+    let sourceRevision: UInt64
+    let indigoModeVersion: UInt64
+    let editRevision: UInt64
+    let viewportRevision: UInt64
+    let quality: PreviewQuality
 }
 
 @MainActor @Observable
@@ -155,10 +171,17 @@ final class EditorModel {
     var photoToken = 0
 
     var selectedFilm: FilmEntry? {
-        didSet { if !isSwitching, selectedFilm != oldValue { commit(); scheduleRender() } }
+        didSet { if !isSwitching, selectedFilm != oldValue {
+            editRevision &+= 1
+            lastEditTimestamp = CFAbsoluteTimeGetCurrent()
+            commit()
+            scheduleRender(interactive: false)
+        } }
     }
     var look = Look() {
         didSet { if !isSwitching, look != oldValue {
+            editRevision &+= 1
+            lastEditTimestamp = CFAbsoluteTimeGetCurrent()
             commit()
             scheduleRender(interactive: true)
         } }
@@ -281,7 +304,7 @@ final class EditorModel {
 
     @ObservationIgnored private var messageTask: Task<Void, Never>?
     @ObservationIgnored private var focusIndicatorTask: Task<Void, Never>?
-    @ObservationIgnored private var settledBokehTask: Task<Void, Never>?
+    @ObservationIgnored private var settledRenderTask: Task<Void, Never>?
     @ObservationIgnored private var renderStatusTask: Task<Void, Never>?
     @ObservationIgnored private var renderIndicatorTask: Task<Void, Never>?
     @ObservationIgnored private var saveSessionTask: Task<Void, Never>?
@@ -300,6 +323,18 @@ final class EditorModel {
     @ObservationIgnored private var activePreviewLoadProgress: Progress?
     @ObservationIgnored private var renderTask: Task<Void, Never>?
     @ObservationIgnored private var renderGeneration = 0
+    @ObservationIgnored private var sourceRevision: UInt64 = 0
+    @ObservationIgnored private var modelRevision: UInt64 = 0
+    @ObservationIgnored private var editRevision: UInt64 = 0
+    @ObservationIgnored private var viewportRevision: UInt64 = 0
+    @ObservationIgnored private var isSliderDragging = false
+    @ObservationIgnored private var lastEditTimestamp: CFAbsoluteTime = 0
+    @ObservationIgnored private var lastPublishedQuality: PreviewQuality? = nil
+    @ObservationIgnored private var lastPublishedEditRevision: UInt64 = 0
+    @ObservationIgnored private let previewTier = PreviewTierConfig.current(
+        isLiveContainer: RuntimeEnvironment.isLiveContainer,
+        physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+    )
     @ObservationIgnored private let queue = RenderQueue()      // preview & strip rendering queue
     @ObservationIgnored private let importQueue = RenderQueue(label: "cxo.import", qos: .userInitiated, handlesMemoryReclaim: false)
     @ObservationIgnored private let thumbQueue = RenderQueue(label: "cxo.thumb", qos: .utility, handlesMemoryReclaim: false)
@@ -313,6 +348,9 @@ final class EditorModel {
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
 
     init() {
+        PipelineStageCache.shared.configureBudget(
+            bytes: PipelineStageCache.defaultBudgetBytes(isLiveContainer: RuntimeEnvironment.isLiveContainer)
+        )
         reloadModelInventory()
         look.denoise.model = preferredDenoiseModelID
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -363,7 +401,72 @@ final class EditorModel {
         }
     }
 
+    /// Unified invalidation entry point for preview tasks (Settled/Draft/ROI) and stage caches.
+    func invalidatePreviewPipeline(bumpSourceRevision: Bool) {
+        settledRenderTask?.cancel()
+        settledRenderTask = nil
+        if bumpSourceRevision {
+            sourceRevision &+= 1
+            lastPublishedQuality = nil
+            lastPublishedEditRevision = 0
+            PipelineStageCache.shared.invalidateAll()
+        }
+    }
+
+    /// Called by `ParamSlider` and `CompactParamSlider` via `EnvironmentValues.onSliderEditingChanged`.
+    func setSliderDragging(_ dragging: Bool) {
+        guard isSliderDragging != dragging else { return }
+        isSliderDragging = dragging
+        if dragging {
+            settledRenderTask?.cancel()
+            settledRenderTask = nil
+        } else if RenderPerfConfig.enableDraftSettle,
+                  let photoID = currentID,
+                  lastPublishedQuality == .draft || renderTask != nil {
+            lastEditTimestamp = CFAbsoluteTimeGetCurrent()
+            scheduleSettledUpgrade(for: photoID, expectedEditRevision: editRevision)
+        }
+    }
+
+    private func scheduleSettledUpgrade(for photoID: UUID, expectedEditRevision: UInt64) {
+        guard RenderPerfConfig.enableDraftSettle else { return }
+        let debounceSec = Double(max(0, RenderPerfConfig.settledDebounceMs)) / 1000.0
+        let remainingSec = max(0, (lastEditTimestamp + debounceSec) - CFAbsoluteTimeGetCurrent())
+        let waitNs = UInt64((remainingSec * 1_000_000_000.0).rounded())
+        let expectedSourceRev = sourceRevision
+        let expectedIndigoVer = indigoModeVersion
+        settledRenderTask?.cancel()
+        settledRenderTask = Task { [weak self] in
+            if waitNs > 0 {
+                try? await Task.sleep(nanoseconds: waitNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard !self.isSliderDragging,
+                  self.currentID == photoID,
+                  self.sourceRevision == expectedSourceRev,
+                  self.indigoModeVersion == expectedIndigoVer,
+                  self.editRevision == expectedEditRevision else {
+                RenderTelemetry.shared.recordStaleDrop()
+                return
+            }
+            self.scheduleRender(interactive: false, qualityOverride: .settled)
+        }
+    }
+
+    private func isCurrentPreviewRequest(_ identity: PreviewRequestIdentity) -> Bool {
+        guard currentID == identity.photoID,
+              sourceRevision == identity.sourceRevision,
+              indigoModeVersion == identity.indigoModeVersion,
+              editRevision == identity.editRevision,
+              viewportRevision == identity.viewportRevision else {
+            return false
+        }
+        return true
+    }
+
     func handleMemoryWarning() {
+        invalidatePreviewPipeline(bumpSourceRevision: false)
+        PipelineStageCache.shared.handleMemoryWarning()
         thumbs.removeAll()
         DepthModelCache.shared.invalidate()
         PortraitRetouch.invalidateExternalModels()
@@ -407,7 +510,13 @@ final class EditorModel {
             filmThumbCacheCount: thumbs.count,
             filmThumbCacheBytes: thumbs.estimatedBytes,
             metalCacheBytes: metalSnap.memory.totalBytes,
-            metalPeakBytes: metalSnap.peakTotalBytes
+            metalPeakBytes: metalSnap.peakTotalBytes,
+            stageCacheBytes: metalSnap.stageCache.bytes,
+            stageCacheInFlightBytes: metalSnap.stageCache.inFlightBytes,
+            stageCachePeakBytes: metalSnap.stageCache.peakBytes,
+            stageCacheHitCount: metalSnap.stageCache.hitCount,
+            stageCacheMissCount: metalSnap.stageCache.missCount,
+            stageCacheEvictionCount: metalSnap.stageCache.evictionCount
         )
     }
 
@@ -982,6 +1091,7 @@ final class EditorModel {
         activePreviewLoadProgress = nil
         previewLoadTask?.cancel()
         previewLoadTask = nil
+        invalidatePreviewPipeline(bumpSourceRevision: true)
         renderTask?.cancel()
         renderTask = nil
         renderGeneration += 1
@@ -1181,24 +1291,11 @@ final class EditorModel {
                     self.modelDownloadDetail = ""
                     switch result {
                     case .success:
-                        DepthModelCache.shared.invalidate()
-                        PortraitRetouch.invalidateExternalModels()
-                        SuperRes.invalidateModelCache()
-                        self.reloadModelInventory()
-                        if self.isDepthModelAvailable {
-                            for i in self.photos.indices where self.photos[i].depthMap?.source == .personSegmentation {
-                                self.photos[i].depthMap = nil
-                            }
-                            if self.currentDepthSource == .personSegmentation {
-                                self.currentDepthSource = nil
-                            }
-                        }
-                        if !self.isDenoiseModelAvailable(self.look.denoise.model) && self.hasAnyDenoiseModel {
-                            self.look.denoise.model = self.preferredDenoiseModelID
-                        }
+                        self.handleModelInventoryChanged(affectedSpec: spec)
                         self.message = "已下载并安装：\(self.modelDisplayName(spec.id))"
                         UINotificationFeedbackGenerator().notificationOccurred(.success)
-                        if self.look.bokeh.isActive || self.look.denoise.enabled {
+                        if self.look.bokeh.isActive || self.look.denoise.enabled || self.look.portrait.isActive {
+                            self.editRevision &+= 1
                             self.scheduleRender()
                         }
                     case .failure(HookError.cancelled):
@@ -1210,6 +1307,49 @@ final class EditorModel {
                 }
             }
         )
+    }
+
+    private func handleModelInventoryChanged(affectedSpec: ModelSpec?) {
+        modelRevision &+= 1
+        DepthModelCache.shared.invalidate()
+        PortraitRetouch.invalidateExternalModels()
+        SuperRes.invalidateModelCache()
+        PipelineStageCache.shared.invalidateAll()
+        reloadModelInventory()
+
+        // Depth model change (install, replace, import, or delete): invalidate all non-hardware depth
+        // analyses so replaced AI models or bundled fallbacks never reuse stale depth maps.
+        if affectedSpec == nil || affectedSpec?.isDepthModel == true {
+            for i in photos.indices where photos[i].depthMap != nil && photos[i].depthMap?.source != .hardwareDisparity {
+                photos[i].depthMap = nil
+            }
+            if currentDepthSource != nil && currentDepthSource != .hardwareDisparity {
+                currentDepthSource = nil
+            }
+        }
+
+        // BiSeNet face-parsing model change: invalidate cached portrait analyses so Vision-only
+        // analyses upgrade to BiSeNet after install and stale BiSeNet masks are purged after delete.
+        if affectedSpec == nil || affectedSpec?.isFaceParsingModel == true {
+            for i in photos.indices where photos[i].portraitAnalysis != nil {
+                photos[i].portraitAnalysis = nil
+            }
+            currentPortraitFaceCount = nil
+            currentPortraitBodyCount = nil
+        }
+
+        if (affectedSpec == nil || affectedSpec?.isSuperResModel == true) && !isSuperResModelAvailable {
+            look.superRes.enabled = false
+        }
+        if let spec = affectedSpec, spec.isDenoiseModel, look.denoise.model == spec.id, !isDenoiseModelAvailable(spec.id) {
+            if hasAnyDenoiseModel {
+                look.denoise.model = preferredDenoiseModelID
+            } else {
+                look.denoise.enabled = false
+            }
+        } else if !isDenoiseModelAvailable(look.denoise.model) && hasAnyDenoiseModel {
+            look.denoise.model = preferredDenoiseModelID
+        }
     }
 
     func cancelModelDownload() {
@@ -1230,26 +1370,12 @@ final class EditorModel {
             self.isImportingModel = false
             switch outcome {
             case .success(let names):
-                DepthModelCache.shared.invalidate()
-                PortraitRetouch.invalidateExternalModels()
-                SuperRes.invalidateModelCache()
-                self.reloadModelInventory()
-                if self.isDepthModelAvailable {
-                    // Upgrade any previously estimated person-segmentation fallback caches to AI depth.
-                    for i in self.photos.indices where self.photos[i].depthMap?.source == .personSegmentation {
-                        self.photos[i].depthMap = nil
-                    }
-                    if self.currentDepthSource == .personSegmentation {
-                        self.currentDepthSource = nil
-                    }
-                }
-                if !self.isDenoiseModelAvailable(self.look.denoise.model) && self.hasAnyDenoiseModel {
-                    self.look.denoise.model = self.preferredDenoiseModelID
-                }
+                self.handleModelInventoryChanged(affectedSpec: nil)
                 let joined = names.joined(separator: "、")
                 self.message = "已导入模型：\(joined)"
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                if self.look.bokeh.isActive || self.look.denoise.enabled {
+                if self.look.bokeh.isActive || self.look.denoise.enabled || self.look.portrait.isActive {
+                    self.editRevision &+= 1
                     self.scheduleRender()
                 }
             case .failure(let error):
@@ -1262,29 +1388,12 @@ final class EditorModel {
     func deleteExternalModel(_ spec: ModelSpec) {
         do {
             try ModelStore.deleteExternalModel(for: spec)
-            DepthModelCache.shared.invalidate()
-            PortraitRetouch.invalidateExternalModels()
-            SuperRes.invalidateModelCache()
-            reloadModelInventory()
-            if spec.isSuperResModel && !isSuperResModelAvailable {
-                look.superRes.enabled = false
-            }
-            if spec.isDepthModel && !isDepthModelAvailable {
-                for i in photos.indices where photos[i].depthMap?.source == .aiDepthModel {
-                    photos[i].depthMap = nil
-                }
-                if currentDepthSource == .aiDepthModel {
-                    currentDepthSource = nil
-                }
-            }
-            if spec.isDenoiseModel && look.denoise.model == spec.id && !isDenoiseModelAvailable(spec.id) {
-                if hasAnyDenoiseModel {
-                    look.denoise.model = preferredDenoiseModelID
-                } else {
-                    look.denoise.enabled = false
-                }
-            }
+            handleModelInventoryChanged(affectedSpec: spec)
             message = "已删除外置模型：\(modelDisplayName(spec.id))"
+            if look.bokeh.isActive || look.denoise.enabled || look.portrait.isActive {
+                editRevision &+= 1
+                scheduleRender()
+            }
         } catch {
             message = "删除模型失败：\(error.localizedDescription)"
         }
@@ -1362,7 +1471,25 @@ final class EditorModel {
         }
     }
 
-    private func recordAnalyzedPose(_ pose: Pose, for photoID: UUID) {
+    private func depthQualityRank(_ source: DepthSourceKind) -> Int {
+        switch source {
+        case .personSegmentation: 0
+        case .aiDepthModel: 1
+        case .hardwareDisparity: 2
+        }
+    }
+
+    private func recordAnalyzedPose(
+        _ pose: Pose,
+        for photoID: UUID,
+        expectedSourceRevision: UInt64?,
+        expectedIndigoModeVersion: UInt64,
+        isIndigo: Bool
+    ) {
+        guard !isIndigo || indigoModeVersion == expectedIndigoModeVersion else { return }
+        if let expectedSourceRevision {
+            guard currentID == photoID && sourceRevision == expectedSourceRevision else { return }
+        }
         if let i = photos.firstIndex(where: { $0.id == photoID }) {
             photos[i].analyzedPose = pose
         }
@@ -1371,8 +1498,24 @@ final class EditorModel {
         }
     }
 
-    private func recordDepthMap(_ depth: DepthMapData, for photoID: UUID) {
+    private func recordDepthMap(
+        _ depth: DepthMapData,
+        for photoID: UUID,
+        expectedSourceRevision: UInt64?,
+        expectedIndigoModeVersion: UInt64,
+        expectedModelRevision: UInt64,
+        isIndigo: Bool
+    ) {
+        guard modelRevision == expectedModelRevision else { return }
+        guard !isIndigo || indigoModeVersion == expectedIndigoModeVersion else { return }
+        if let expectedSourceRevision {
+            guard currentID == photoID && sourceRevision == expectedSourceRevision else { return }
+        }
         if let i = photos.firstIndex(where: { $0.id == photoID }) {
+            if let existing = photos[i].depthMap,
+               depthQualityRank(depth.source) < depthQualityRank(existing.source) {
+                return
+            }
             photos[i].depthMap = depth
             touchAndEvictHeavyPhotoCaches(keeping: photoID)
         }
@@ -1381,8 +1524,26 @@ final class EditorModel {
         }
     }
 
-    private func recordPortraitAnalysis(_ analysis: PortraitFaceAnalysis, for photoID: UUID) {
+    private func recordPortraitAnalysis(
+        _ analysis: PortraitFaceAnalysis,
+        for photoID: UUID,
+        expectedSourceRevision: UInt64?,
+        expectedIndigoModeVersion: UInt64,
+        expectedModelRevision: UInt64,
+        isIndigo: Bool
+    ) {
+        guard modelRevision == expectedModelRevision else { return }
+        guard !isIndigo || indigoModeVersion == expectedIndigoModeVersion else { return }
+        if let expectedSourceRevision {
+            guard currentID == photoID && sourceRevision == expectedSourceRevision else { return }
+        }
         if let i = photos.firstIndex(where: { $0.id == photoID }) {
+            if let existing = photos[i].portraitAnalysis, existing.geometryKey == analysis.geometryKey {
+                if existing.usedBiSeNet && !analysis.usedBiSeNet { return }
+                if existing.personMask?.isAccurate == true && analysis.personMask?.isAccurate != true && !analysis.usedBiSeNet {
+                    return
+                }
+            }
             photos[i].portraitAnalysis = analysis
             touchAndEvictHeavyPhotoCaches(keeping: photoID)
         }
@@ -1455,6 +1616,8 @@ final class EditorModel {
         route: RawRoute,
         photoID: UUID,
         interactiveQuality: Bool = false,
+        stageContext: StageSourceContext? = nil,
+        allowAnalysisWriteback: Bool = true,
         onProgress: ((String, Double) -> Void)? = nil
     ) -> PhotoOptions {
         var o = PhotoOptions()
@@ -1464,8 +1627,13 @@ final class EditorModel {
         o.portrait = look.portrait
         o.superRes = look.superRes
         o.interactiveQuality = interactiveQuality
+        o.stageContext = stageContext
         o.models = modelsDirectory
         let targetPhoto = photos.first(where: { $0.id == photoID })
+        let isIndigo = targetPhoto?.source.isIndigoDNG == true
+        let expectedSourceRev: UInt64? = stageContext?.sourceRevision ?? (currentID == photoID ? sourceRevision : nil)
+        let expectedIndigoVer = stageContext?.indigoModeVersion ?? indigoModeVersion
+        let expectedModelRev = modelRevision
         o.cachedPose = targetPhoto?.analyzedPose
         if let cachedDepth = targetPhoto?.depthMap {
             // If user installed the AI depth model after a fallback estimate, re-estimate to upgrade quality.
@@ -1477,19 +1645,41 @@ final class EditorModel {
         }
         o.cachedPortraitAnalysis = targetPhoto?.portraitAnalysis
         o.progress = onProgress
-        o.analyzed = { [weak self] pose in
-            Task { @MainActor [weak self] in
-                self?.recordAnalyzedPose(pose, for: photoID)
+        if allowAnalysisWriteback {
+            o.analyzed = { [weak self] pose in
+                Task { @MainActor [weak self] in
+                    self?.recordAnalyzedPose(
+                        pose,
+                        for: photoID,
+                        expectedSourceRevision: expectedSourceRev,
+                        expectedIndigoModeVersion: expectedIndigoVer,
+                        isIndigo: isIndigo
+                    )
+                }
             }
-        }
-        o.onDepthEstimated = { [weak self] depth in
-            Task { @MainActor [weak self] in
-                self?.recordDepthMap(depth, for: photoID)
+            o.onDepthEstimated = { [weak self] depth in
+                Task { @MainActor [weak self] in
+                    self?.recordDepthMap(
+                        depth,
+                        for: photoID,
+                        expectedSourceRevision: expectedSourceRev,
+                        expectedIndigoModeVersion: expectedIndigoVer,
+                        expectedModelRevision: expectedModelRev,
+                        isIndigo: isIndigo
+                    )
+                }
             }
-        }
-        o.onPortraitAnalyzed = { [weak self] analysis in
-            Task { @MainActor [weak self] in
-                self?.recordPortraitAnalysis(analysis, for: photoID)
+            o.onPortraitAnalyzed = { [weak self] analysis in
+                Task { @MainActor [weak self] in
+                    self?.recordPortraitAnalysis(
+                        analysis,
+                        for: photoID,
+                        expectedSourceRevision: expectedSourceRev,
+                        expectedIndigoModeVersion: expectedIndigoVer,
+                        expectedModelRevision: expectedModelRev,
+                        isIndigo: isIndigo
+                    )
+                }
             }
         }
         return o
@@ -1585,6 +1775,7 @@ final class EditorModel {
         // Invalidate queued completions even if the render worker is still draining.
         photoToken += 1
         renderGeneration += 1
+        invalidatePreviewPipeline(bumpSourceRevision: false)
         activePreviewLoadProgress?.cancel()
         activePreviewLoadProgress = nil
         previewLoadTask?.cancel()
@@ -1817,6 +2008,7 @@ final class EditorModel {
         activePreviewLoadProgress = nil
         previewLoadTask?.cancel()
         previewLoadTask = nil
+        invalidatePreviewPipeline(bumpSourceRevision: true)
         renderTask?.cancel()                    // drop any preview still queued for the previous photo
         renderTask = nil
         renderGeneration += 1
@@ -1887,10 +2079,11 @@ final class EditorModel {
             guard let self else { return }
             do {
                 guard currentID == id, photoToken == selectionToken, !isIndigo || indigoModeVersion == modeVersion else { return }
+                let basePreviewEdge = RenderPerfConfig.enableDraftSettle ? self.previewTier.settledEdge : 2000
                 var decoded: PixelBuffer?
                 let r = await queue.run(priority: .preview, key: "preview-original", runtime: runtime, film: nil, look: Look(),
                                         input: {
-                                            let buffer = try photo.source.makeBuffer(maxEdge: 2000, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode, cancellation: previewCancellation)
+                                            let buffer = try photo.source.makeBuffer(maxEdge: basePreviewEdge, runtime: runtime, pipeline: pipeline, indigoMode: indigoMode, cancellation: previewCancellation)
                                             decoded = buffer
                                             return buffer
                                         }, finish: { rendered -> (UIImage?, PixelBuffer) in
@@ -1952,6 +2145,7 @@ final class EditorModel {
         activePreviewLoadProgress = nil
         previewLoadTask?.cancel()
         previewLoadTask = nil
+        invalidatePreviewPipeline(bumpSourceRevision: true)
         renderTask?.cancel()
         renderTask = nil
         renderGeneration += 1
@@ -2004,8 +2198,11 @@ final class EditorModel {
         }
 
         if wasCurrentRemoved {
+            activePreviewLoadProgress?.cancel()
+            activePreviewLoadProgress = nil
             previewLoadTask?.cancel()
             previewLoadTask = nil
+            invalidatePreviewPipeline(bumpSourceRevision: true)
             renderTask?.cancel()
             renderTask = nil
             renderGeneration += 1
@@ -2180,7 +2377,7 @@ final class EditorModel {
         guard photo.look.perspective.appliesGeometry || photo.look.bokeh.isActive || photo.look.portrait.isActive else {
             return nil
         }
-        var options = makePhotoOptions(look: photo.look, route: photo.rawRoute, photoID: photo.id, interactiveQuality: true)
+        var options = makePhotoOptions(look: photo.look, route: photo.rawRoute, photoID: photo.id, interactiveQuality: true, allowAnalysisWriteback: false)
         options.denoise = DenoiseConfig()
         options.readExif(photo.source)
         return options
@@ -2243,6 +2440,9 @@ final class EditorModel {
             photos[i].thumb = nil
             photos[i].originalThumb = nil
             photos[i].stripImage = nil
+            photos[i].depthMap = nil
+            photos[i].analyzedPose = nil
+            photos[i].portraitAnalysis = nil
             photos[i].rawRoute = .standard
             if case .cancelled = photos[i].phase {
                 // Keep cancelled photos inactive.
@@ -2255,6 +2455,9 @@ final class EditorModel {
                 pendingStripRefreshAfterDecode.insert(id)
             }
         }
+        if affectedAny {
+            PipelineStageCache.shared.invalidateAll()
+        }
 
         if currentAffected, let id = currentID {
             renderVersion += 1
@@ -2263,6 +2466,7 @@ final class EditorModel {
             activePreviewLoadProgress = nil
             previewLoadTask?.cancel()
             previewLoadTask = nil
+            invalidatePreviewPipeline(bumpSourceRevision: true)
             renderTask?.cancel()
             renderTask = nil
             renderGeneration += 1
@@ -2275,6 +2479,10 @@ final class EditorModel {
             previewBuffer = nil
             original = nil
             result = nil
+            currentPose = nil
+            currentDepthSource = nil
+            currentPortraitFaceCount = nil
+            currentPortraitBodyCount = nil
             selectPhoto(id)
         } else if affectedAny {
             decodeNext()
@@ -2405,7 +2613,7 @@ final class EditorModel {
         }
     }
 
-    func scheduleRender(interactive: Bool = false) {
+    func scheduleRender(interactive: Bool = false, qualityOverride: PreviewQuality? = nil) {
         guard let runtime, let film = selectedFilm, let photo = currentPhoto, photo.ready, let photoID = currentID else {
             clearIdleRenderingStateIfNoWorkInFlight()
             return
@@ -2435,11 +2643,15 @@ final class EditorModel {
             return
         }
         let buffer = previewBuffer
-        settledBokehTask?.cancel()
+        let targetQuality: PreviewQuality = qualityOverride
+            ?? ((RenderPerfConfig.enableDraftSettle && (interactive || isSliderDragging)) ? .draft : .settled)
+        let isDraft = (targetQuality == .draft)
+        settledRenderTask?.cancel()
+        settledRenderTask = nil
 
-        // Let the current in-flight frame finish and publish to screen; coalesce all newer
+        // Let the current in-flight Draft frame finish and publish to screen; coalesce all newer
         // slider ticks into one immediate trailing render with the latest `self.look`.
-        if interactive,
+        if isDraft,
            renderTask != nil,
            adjustmentGeneration == renderGeneration,
            inFlightPhotoID == photoID,
@@ -2454,7 +2666,7 @@ final class EditorModel {
         renderIndicatorTask?.cancel()
         renderGeneration += 1
         let gen = renderGeneration
-        adjustmentGeneration = interactive ? gen : nil
+        adjustmentGeneration = isDraft ? gen : nil
         inFlightPhotoID = photoID
         inFlightFilmID = film.id
         inFlightUsePhotoPreview = usePhotoPreview
@@ -2462,6 +2674,17 @@ final class EditorModel {
         let isIndigo = photo.source.isIndigoDNG
         let indigoMode = indigoColorMode
         let modeVersion = indigoModeVersion
+        let requestIdentity = PreviewRequestIdentity(
+            photoID: photoID,
+            sourceRevision: sourceRevision,
+            indigoModeVersion: modeVersion,
+            editRevision: editRevision,
+            viewportRevision: viewportRevision,
+            quality: targetQuality
+        )
+        let photoPreviewEdge = RenderPerfConfig.enableDraftSettle
+            ? (isDraft ? previewTier.draftEdge : previewTier.settledEdge)
+            : 1024
         isRendering = true
         // Delay showing the "正在渲染…" pill by 180ms so fast Metal frames never flicker or feel stuck.
         if renderStatus != .rendering {
@@ -2476,11 +2699,12 @@ final class EditorModel {
                     self.adjustmentGeneration = nil
                     let needsTrailing = !Task.isCancelled
                         && self.currentID == photoID
+                        && self.sourceRevision == requestIdentity.sourceRevision
                         && (!isIndigo || self.indigoModeVersion == modeVersion)
-                        && (self.adjustmentPending || (interactive && self.look != rawLook))
+                        && (self.adjustmentPending || (isDraft && (self.editRevision != requestIdentity.editRevision || self.look != rawLook)))
                     if needsTrailing {
                         self.adjustmentPending = false
-                        self.scheduleRender(interactive: true)
+                        self.scheduleRender(interactive: true, qualityOverride: .draft)
                         if self.renderTask == nil && self.previewLoadTask == nil {
                             self.isRendering = false
                             if self.renderStatus == .rendering { self.renderStatus = .idle }
@@ -2492,63 +2716,89 @@ final class EditorModel {
                     }
                 }
             }
-            // Heavy CoreML/perspective pipeline gets a short debounce; normal Metal previews run immediately.
-            if usePhotoPreview && interactive {
-                try? await Task.sleep(nanoseconds: 75_000_000)
-            } else if !interactive {
+            // Heavy CoreML/perspective pipeline gets a short debounce during drag; fast Metal previews run immediately.
+            if usePhotoPreview && isDraft {
+                try? await Task.sleep(nanoseconds: 55_000_000)
+            } else if !isDraft && qualityOverride == nil {
                 try? await Task.sleep(nanoseconds: 30_000_000)
             }
             if Task.isCancelled { return }
-            guard let self, !isIndigo || self.indigoModeVersion == modeVersion else { return }
+            guard let self else { return }
+            // Pre-execution stale check: never start a Settled pass if newer edits already arrived.
+            if !isDraft && !self.isCurrentPreviewRequest(requestIdentity) {
+                RenderTelemetry.shared.recordStaleDrop()
+                return
+            }
+            guard self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
+                RenderTelemetry.shared.recordStaleDrop()
+                return
+            }
             let trace = OSSignpostID(log: rawLog)
             os_signpost(.begin, log: rawLog, name: "FilmPreview", signpostID: trace)
             defer { os_signpost(.end, log: rawLog, name: "FilmPreview", signpostID: trace) }
             if usePhotoPreview {
+                let stageCtx = StageSourceContext(
+                    photoID: photoID,
+                    sourceRevision: requestIdentity.sourceRevision,
+                    indigoModeVersion: modeVersion,
+                    indigoModeRaw: indigoMode.rawValue,
+                    quality: targetQuality
+                )
                 let o = self.makePhotoOptions(
                     look: look,
                     route: route,
                     photoID: photoID,
-                    interactiveQuality: interactive && bokehActive
+                    interactiveQuality: isDraft,
+                    stageContext: stageCtx
                 )
+                // Note: `previewEdge` is always non-nil here, so `PhotoBackend.render` receives `interactive: true`
+                // and export-only SuperRes is strictly bypassed even for `.settled` high-quality previews.
                 let r = await self.queue.photo(
                     source: photo.source,
                     runtime: runtime,
                     film: film,
                     look: look,
                     options: o,
-                    previewEdge: 1024,
+                    previewEdge: photoPreviewEdge,
                     key: "photo-preview-\(photoID)",
                     indigoMode: indigoMode
                 )
-                guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
+                guard !Task.isCancelled, self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
+                    RenderTelemetry.shared.recordStaleDrop()
+                    return
+                }
                 switch r {
                 case .success(let rendered?):
+                    // Draft frames skip 360px strip thumbnail generation to minimize per-frame CPU overhead.
                     let pair: (UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
-                        (rendered.uiImage(), rendered.downscaled(maxEdge: 360)?.uiImage())
+                        (rendered.uiImage(), isDraft ? nil : rendered.downscaled(maxEdge: 360)?.uiImage())
                     }.value
-                    guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
+                    guard !Task.isCancelled, self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
+                        RenderTelemetry.shared.recordStaleDrop()
+                        return
+                    }
+                    // Stale guard: never allow an older edit or slower Settled pass to overwrite a newer edit.
+                    if requestIdentity.editRevision < self.lastPublishedEditRevision
+                        || (!isDraft && !self.isCurrentPreviewRequest(requestIdentity)) {
+                        RenderTelemetry.shared.recordStaleDrop()
+                        return
+                    }
                     self.result = pair.0
                     self.renderVersion += 1
-                    if self.adjustmentPending || self.look != rawLook { return }
+                    self.lastPublishedQuality = targetQuality
+                    self.lastPublishedEditRevision = requestIdentity.editRevision
+                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    RenderTelemetry.shared.recordPreviewCompletion(quality: targetQuality, durationSec: elapsed)
+                    if self.adjustmentPending || self.editRevision != requestIdentity.editRevision || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
-                    self.publishPreview(pair.1)
+                    if let strip = pair.1 { self.publishPreview(strip) }
                     self.isRendering = false
-                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                     if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
                     else if self.renderStatus == .rendering { self.renderStatus = .idle }
-                    // After interactive half-res bokeh finishes, schedule a settled 56-tap high-precision pass.
-                    if interactive && bokehActive {
-                        let settledGen = gen
-                        self.settledBokehTask?.cancel()
-                        self.settledBokehTask = Task { [weak self] in
-                            try? await Task.sleep(nanoseconds: 280_000_000)
-                            guard !Task.isCancelled, let self,
-                                  self.renderGeneration == settledGen,
-                                  self.currentID == photoID,
-                                  self.look.bokeh.isActive else { return }
-                            self.scheduleRender(interactive: false)
-                        }
+                    // Upgrade Draft -> Settled after debounce once the user is not actively dragging.
+                    if isDraft && RenderPerfConfig.enableDraftSettle && !self.isSliderDragging {
+                        self.scheduleSettledUpgrade(for: photoID, expectedEditRevision: requestIdentity.editRevision)
                     }
                 case _ where self.adjustmentPending:
                     return
@@ -2565,24 +2815,45 @@ final class EditorModel {
                     self.setRenderError(text)
                 }
             } else if let buffer {
+                let draftEdge = self.previewTier.draftEdge
+                let rawMode = RawPipeline(rawValue: self.cameraRawPipeline) ?? .original
                 let r = await self.queue.run(priority: .preview, key: "preview", runtime: runtime, film: film, look: look,
-                                             input: { buffer },
+                                             input: {
+                                                 if isDraft && RenderPerfConfig.enableDraftSettle && max(buffer.width, buffer.height) > draftEdge {
+                                                     return try photo.source.makeBuffer(maxEdge: draftEdge, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode)
+                                                 }
+                                                 return buffer
+                                             },
                                              finish: { (full: PixelBuffer) -> (UIImage?, UIImage?) in
-                                                 (full.uiImage(), full.downscaled(maxEdge: 360)?.uiImage())
+                                                 (full.uiImage(), isDraft ? nil : full.downscaled(maxEdge: 360)?.uiImage())
                                              })
-                guard !Task.isCancelled, self.currentID == photoID, !isIndigo || self.indigoModeVersion == modeVersion else { return }
+                guard !Task.isCancelled, self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
+                    RenderTelemetry.shared.recordStaleDrop()
+                    return
+                }
                 switch r {
                 case .success(let pair?):
+                    if requestIdentity.editRevision < self.lastPublishedEditRevision
+                        || (!isDraft && !self.isCurrentPreviewRequest(requestIdentity)) {
+                        RenderTelemetry.shared.recordStaleDrop()
+                        return
+                    }
                     self.result = pair.0
                     self.renderVersion += 1
-                    if self.adjustmentPending || self.look != rawLook { return }
+                    self.lastPublishedQuality = targetQuality
+                    self.lastPublishedEditRevision = requestIdentity.editRevision
+                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+                    RenderTelemetry.shared.recordPreviewCompletion(quality: targetQuality, durationSec: elapsed)
+                    if self.adjustmentPending || self.editRevision != requestIdentity.editRevision || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
-                    self.publishPreview(pair.1)
+                    if let strip = pair.1 { self.publishPreview(strip) }
                     self.isRendering = false
-                    let elapsed = CFAbsoluteTimeGetCurrent() - startTime
                     if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
                     else if self.renderStatus == .rendering { self.renderStatus = .idle }
+                    if isDraft && RenderPerfConfig.enableDraftSettle && !self.isSliderDragging {
+                        self.scheduleSettledUpgrade(for: photoID, expectedEditRevision: requestIdentity.editRevision)
+                    }
                 case _ where self.adjustmentPending:
                     return
                 case .success(nil):

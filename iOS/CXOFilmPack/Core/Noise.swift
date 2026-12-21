@@ -56,6 +56,20 @@ final class LinearFrame {
     }
   }
   deinit { if bytes < 64 * 1024 * 1024 { data.deallocate() } else { munmap(data, bytes) } }
+  var byteCount: Int { bytes }
+
+  /// Allocates an independent mutable `LinearFrame` containing an exact copy of this frame's pixels.
+  func makeMutableCopy() throws -> LinearFrame {
+    let copy = try LinearFrame(w, h)
+    memcpy(copy.data, data, w * h * 12)
+    return copy
+  }
+
+  /// Publishes an immutable, read-only snapshot suitable for stage caching without sharing mutable pointers.
+  func snapshot() throws -> FrozenLinearFrame {
+    try FrozenLinearFrame(copying: self)
+  }
+
   subscript(i: Int) -> RGB {
     get { RGB(data[i * 3], data[i * 3 + 1], data[i * 3 + 2]) }
     set {
@@ -63,6 +77,69 @@ final class LinearFrame {
       data[i * 3 + 1] = newValue.y
       data[i * 3 + 2] = newValue.z
     }
+  }
+}
+
+/// Immutable, read-only snapshot of a `LinearFrame` for stage caching.
+/// Never exposes an `UnsafeMutablePointer` so downstream in-place writes cannot pollute cached stages.
+final class FrozenLinearFrame: @unchecked Sendable {
+  let w: Int
+  let h: Int
+  let byteCount: Int
+  private let storage: UnsafePointer<Float>
+  private let isMapped: Bool
+
+  init(copying frame: LinearFrame) throws {
+    let pixelBytes = frame.w * frame.h * 12
+    let page = Int(getpagesize())
+    let allocBytes = pixelBytes < 64 * 1024 * 1024 ? pixelBytes : ((pixelBytes + page - 1) / page) * page
+    let rawPtr: UnsafeMutablePointer<Float>
+    let mapped: Bool
+    if allocBytes < 64 * 1024 * 1024 {
+      rawPtr = .allocate(capacity: frame.w * frame.h * 3)
+      mapped = false
+    } else {
+      var path = (NSTemporaryDirectory() + "cxo-stage-XXXXXX").utf8CString
+      let fd = path.withUnsafeMutableBufferPointer { mkstemp($0.baseAddress!) }
+      guard fd >= 0 else { throw HookError.storage }
+      _ = path.withUnsafeBufferPointer { unlink($0.baseAddress!) }
+      defer { close(fd) }
+      var reservation = fstore_t(
+        fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE, fst_offset: 0,
+        fst_length: off_t(allocBytes), fst_bytesalloc: 0)
+      guard fcntl(fd, F_PREALLOCATE, &reservation) == 0, ftruncate(fd, off_t(allocBytes)) == 0,
+        let p = mmap(nil, allocBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), p != MAP_FAILED
+      else { throw HookError.storage }
+      rawPtr = p.bindMemory(to: Float.self, capacity: frame.w * frame.h * 3)
+      mapped = true
+    }
+    memcpy(rawPtr, frame.data, pixelBytes)
+    self.w = frame.w
+    self.h = frame.h
+    self.byteCount = allocBytes
+    self.storage = UnsafePointer(rawPtr)
+    self.isMapped = mapped
+  }
+
+  deinit {
+    let mutable = UnsafeMutablePointer(mutating: storage)
+    if isMapped {
+      munmap(mutable, byteCount)
+    } else {
+      mutable.deallocate()
+    }
+  }
+
+  /// Creates an independent writable `LinearFrame` from this read-only snapshot.
+  func makeMutableCopy() throws -> LinearFrame {
+    let copy = try LinearFrame(w, h)
+    memcpy(copy.data, storage, w * h * 12)
+    return copy
+  }
+
+  /// Read-only indexed pixel access for verification and diagnostics.
+  subscript(i: Int) -> RGB {
+    RGB(storage[i * 3], storage[i * 3 + 1], storage[i * 3 + 2])
   }
 }
 

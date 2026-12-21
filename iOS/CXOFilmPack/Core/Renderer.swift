@@ -947,6 +947,7 @@ final class RenderQueue: @unchecked Sendable {
             if consumeMemoryReclaimRequested() {
                 autoreleasepool {
                     SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
+                    PipelineStageCache.shared.handleMemoryWarning()
                 }
             }
             let (job, dead) = next()
@@ -961,6 +962,7 @@ final class RenderQueue: @unchecked Sendable {
                 if consumeMemoryReclaimRequested() {
                     autoreleasepool {
                         SourceImageBufferPool.shared.reclaimAllForMemoryWarning()
+                        PipelineStageCache.shared.handleMemoryWarning()
                     }
                 }
                 return

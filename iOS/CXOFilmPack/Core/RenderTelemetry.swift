@@ -49,6 +49,34 @@ enum RenderPerfConfig {
     nonisolated(unsafe) static var injectGPUExecutionErrorCode: Int? = nil
     /// Test hook: force Metal unavailable (serial CPU baseline comparison).
     nonisolated(unsafe) static var forceCPUOnly: Bool = false
+    /// PR 1: enable unified Draft -> Settled preview state machine.
+    nonisolated(unsafe) static var enableDraftSettle: Bool = true
+    /// PR 1: debounce interval (ms) after interaction ends before upgrading to Settled preview.
+    nonisolated(unsafe) static var settledDebounceMs: Int = 180
+    /// PR 2: enable dynamic stage pixel cache in `PhotoBackend` for previews (never used by exports).
+    nonisolated(unsafe) static var enableStageCache: Bool = true
+}
+
+/// Preview quality tier for Draft -> Settled state machine and stage-cache keys.
+enum PreviewQuality: String, Hashable, Sendable {
+    case draft
+    case settled
+}
+
+/// Device-aware preview edge tiers (LiveContainer / standard <= 8 GB / high-memory >= 12 GB).
+struct PreviewTierConfig: Equatable, Sendable {
+    let draftEdge: Int
+    let settledEdge: Int
+
+    static func current(isLiveContainer: Bool, physicalMemoryBytes: UInt64) -> PreviewTierConfig {
+        if isLiveContainer {
+            return PreviewTierConfig(draftEdge: 640, settledEdge: 1280)
+        }
+        if physicalMemoryBytes >= 12 * 1024 * 1024 * 1024 {
+            return PreviewTierConfig(draftEdge: 768, settledEdge: 2048)
+        }
+        return PreviewTierConfig(draftEdge: 768, settledEdge: 1600)
+    }
 }
 
 /// Phase 1: Full-coverage read-only telemetry for Metal execution, fallback classification,
@@ -89,6 +117,44 @@ final class RenderTelemetry: @unchecked Sendable {
         case grain
     }
 
+    /// PR 0: Per-stage timing and invocation counters for `PhotoBackend`.
+    enum PhotoStage: String, CaseIterable, Hashable, Sendable {
+        case capture
+        case denoise
+        case depth
+        case bokeh
+        case film
+        case analysis
+        case geometry
+        case portraitDetect = "portrait_detect"
+        case portrait
+        case superRes = "super_res"
+        case output
+    }
+
+    struct StageTimingStats: Equatable, Sendable {
+        var count: Int = 0
+        var totalMs: Double = 0
+        var maxMs: Double = 0
+    }
+
+    struct StageCacheStats: Equatable, Sendable {
+        var bytes: Int = 0
+        var inFlightBytes: Int = 0
+        var peakBytes: Int = 0
+        var hitCount: Int = 0
+        var missCount: Int = 0
+        var evictionCount: Int = 0
+    }
+
+    struct PreviewStats: Equatable, Sendable {
+        var draftFrames: Int = 0
+        var settledFrames: Int = 0
+        var staleDrops: Int = 0
+        var totalDraftMs: Double = 0
+        var totalSettledMs: Double = 0
+    }
+
     struct LayerStats {
         var hits: Int = 0
         var misses: Int = 0
@@ -122,6 +188,9 @@ final class RenderTelemetry: @unchecked Sendable {
         var memory: MemorySnapshot
         var peakTotalBytes: Int
         var memoryWarnings: Int
+        var photoStages: [PhotoStage: StageTimingStats]
+        var stageCache: StageCacheStats
+        var preview: PreviewStats
     }
 
     private let lock = NSLock()
@@ -148,6 +217,9 @@ final class RenderTelemetry: @unchecked Sendable {
     private var cpuWorkspaceBytes = 0
     private var peakTotalBytes = 0
     private var memoryWarnings = 0
+    private var photoStages: [PhotoStage: StageTimingStats] = [:]
+    private var stageCacheStats = StageCacheStats()
+    private var previewStats = PreviewStats()
 
     static let totalPeakBudgetBytes = 64 * 1024 * 1024
 
@@ -166,6 +238,9 @@ final class RenderTelemetry: @unchecked Sendable {
         cacheStats = [.rgbLut: LayerStats(), .hsvParams: LayerStats(), .grain: LayerStats()]
         peakTotalBytes = currentMemoryLocked().totalBytes
         memoryWarnings = 0
+        photoStages = [:]
+        stageCacheStats = StageCacheStats()
+        previewStats = PreviewStats()
     }
 
     func recordExecutionMode(_ mode: ExecutionMode) {
@@ -227,6 +302,39 @@ final class RenderTelemetry: @unchecked Sendable {
     func recordMemoryWarning() {
         lock.lock(); defer { lock.unlock() }
         memoryWarnings += 1
+    }
+
+    func recordPhotoStage(_ stage: PhotoStage, durationSec: Double) {
+        lock.lock(); defer { lock.unlock() }
+        let ms = max(0, durationSec * 1000.0)
+        var s = photoStages[stage] ?? StageTimingStats()
+        s.count += 1
+        s.totalMs += ms
+        if ms > s.maxMs { s.maxMs = ms }
+        photoStages[stage] = s
+    }
+
+    func recordPreviewCompletion(quality: PreviewQuality, durationSec: Double) {
+        lock.lock(); defer { lock.unlock() }
+        let ms = max(0, durationSec * 1000.0)
+        switch quality {
+        case .draft:
+            previewStats.draftFrames += 1
+            previewStats.totalDraftMs += ms
+        case .settled:
+            previewStats.settledFrames += 1
+            previewStats.totalSettledMs += ms
+        }
+    }
+
+    func recordStaleDrop() {
+        lock.lock(); defer { lock.unlock() }
+        previewStats.staleDrops += 1
+    }
+
+    func updateStageCacheStats(_ stats: StageCacheStats) {
+        lock.lock(); defer { lock.unlock() }
+        stageCacheStats = stats
     }
 
     // MARK: - Deduplicated Memory Budget Tracking
@@ -327,7 +435,10 @@ final class RenderTelemetry: @unchecked Sendable {
             cache: cacheStats,
             memory: currentMemoryLocked(),
             peakTotalBytes: peakTotalBytes,
-            memoryWarnings: memoryWarnings
+            memoryWarnings: memoryWarnings,
+            photoStages: photoStages,
+            stageCache: stageCacheStats,
+            preview: previewStats
         )
     }
 }

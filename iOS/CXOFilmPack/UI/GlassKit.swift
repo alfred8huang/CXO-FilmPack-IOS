@@ -127,7 +127,19 @@ struct GlassTextButton: View {
     }
 }
 
+private struct SliderEditingChangedKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (Bool) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var onSliderEditingChanged: (@MainActor (Bool) -> Void)? {
+        get { self[SliderEditingChangedKey.self] }
+        set { self[SliderEditingChangedKey.self] = newValue }
+    }
+}
+
 struct ParamSlider: View {
+    @Environment(\.onSliderEditingChanged) private var onSliderEditingChanged
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -151,13 +163,16 @@ struct ParamSlider: View {
                 .disabled(abs(value - defaultValue) <= 0.0001)
             }
             .font(.footnote)
-            Slider(value: $value, in: range, step: step)
+            Slider(value: $value, in: range, step: step, onEditingChanged: { editing in
+                onSliderEditingChanged?(editing)
+            })
                 .frame(minHeight: 44)   // comfortable finger target
         }
     }
 }
 
 struct CompactParamSlider: View {
+    @Environment(\.onSliderEditingChanged) private var onSliderEditingChanged
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -196,7 +211,9 @@ struct CompactParamSlider: View {
                     value = newValue
                     onModify?()
                 }
-            ), in: range, step: step)
+            ), in: range, step: step, onEditingChanged: { editing in
+                onSliderEditingChanged?(editing)
+            })
             .controlSize(.small)
             .frame(height: 26)
         }

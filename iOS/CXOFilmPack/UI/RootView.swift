@@ -61,6 +61,9 @@ struct RootView: View {
                 model.message = "无法打开文件选择器，请关闭当前弹窗后重试"
             }
         })
+        .environment(\.onSliderEditingChanged) { editing in
+            model.setSliderDragging(editing)
+        }
         .task { _ = Self.ensureAppDocumentsFolder() }
         .onOpenURL { url in
             guard url.isFileURL else { return }

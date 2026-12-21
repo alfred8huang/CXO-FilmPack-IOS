@@ -27,6 +27,7 @@ enum DepthSourceKind: String, Equatable, Sendable {
 
 /// Normalized [0, 1] depth map cached on `Photo` (1.0 = nearest foreground, 0.0 = farthest background).
 struct DepthMapData: Sendable {
+  let analysisID: UUID = UUID()
   let width: Int
   let height: Int
   let values: [Float]

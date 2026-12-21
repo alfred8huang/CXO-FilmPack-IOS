@@ -235,6 +235,8 @@ final class SourceImageBufferPool: @unchecked Sendable {
     struct Stats: Equatable, Sendable {
         var largeBufferBytes: Int = 0
         var largeBufferCount: Int = 0
+        var draftBufferBytes: Int = 0
+        var draftBufferCount: Int = 0
         var rawLargeBytes: Int = 0
         var linearLargeBytes: Int = 0
         var bitmapLargeBytes: Int = 0
@@ -269,10 +271,25 @@ final class SourceImageBufferPool: @unchecked Sendable {
         return (128 * 1024 * 1024, 2)
     }
 
+    /// Bounded LRU budget for Draft preview buffers (`640px` / `768px`) so switching across many
+    /// photos cannot accumulate hundreds of MiB of RGBA Float / 16-bit draft buffers.
+    static var defaultDraftBudget: (maxBytes: Int, maxCount: Int) {
+        if RuntimeEnvironment.isLiveContainer {
+            return (12 * 1024 * 1024, 1)
+        }
+        if ProcessInfo.processInfo.physicalMemory >= 12 * 1024 * 1024 * 1024 {
+            return (36 * 1024 * 1024, 3)
+        }
+        return (24 * 1024 * 1024, 2)
+    }
+
     private let lock = NSLock()
     private var maxBytes: Int
     private var maxCount: Int
+    private var draftMaxBytes: Int
+    private var draftMaxCount: Int
     private var entries: [EntryKey: Entry] = [:]
+    private var draftEntries: [EntryKey: Entry] = [:]
     private var trackedSources: [ObjectIdentifier: WeakSource] = [:]
     private var smallBytesBySource: [ObjectIdentifier: Int] = [:]
     private var sampleBytesBySource: [ObjectIdentifier: Int] = [:]
@@ -280,10 +297,13 @@ final class SourceImageBufferPool: @unchecked Sendable {
     private var evictions = 0
     private var memoryReclaims = 0
 
-    init(maxBytes: Int? = nil, maxCount: Int? = nil) {
+    init(maxBytes: Int? = nil, maxCount: Int? = nil, draftMaxBytes: Int? = nil, draftMaxCount: Int? = nil) {
         let d = Self.defaultBudget
+        let dd = Self.defaultDraftBudget
         self.maxBytes = maxBytes ?? d.maxBytes
         self.maxCount = maxCount ?? d.maxCount
+        self.draftMaxBytes = draftMaxBytes ?? dd.maxBytes
+        self.draftMaxCount = draftMaxCount ?? dd.maxCount
     }
 
     func configureBudget(maxBytes: Int, maxCount: Int) {
@@ -293,9 +313,18 @@ final class SourceImageBufferPool: @unchecked Sendable {
         lock.unlock()
     }
 
+    func configureDraftBudget(maxBytes: Int, maxCount: Int) {
+        lock.lock()
+        self.draftMaxBytes = max(0, maxBytes)
+        self.draftMaxCount = max(0, maxCount)
+        lock.unlock()
+    }
+
     func resetDefaultBudget() {
         let d = Self.defaultBudget
+        let dd = Self.defaultDraftBudget
         configureBudget(maxBytes: d.maxBytes, maxCount: d.maxCount)
+        configureDraftBudget(maxBytes: dd.maxBytes, maxCount: dd.maxCount)
     }
 
     func trackSource(_ source: SourceImage) {
@@ -313,6 +342,9 @@ final class SourceImageBufferPool: @unchecked Sendable {
         sampleBytesBySource.removeValue(forKey: id)
         for key in entries.keys where key.sourceID == id {
             entries.removeValue(forKey: key)
+        }
+        for key in draftEntries.keys where key.sourceID == id {
+            draftEntries.removeValue(forKey: key)
         }
         lock.unlock()
     }
@@ -338,6 +370,11 @@ final class SourceImageBufferPool: @unchecked Sendable {
         return bytes > 0 && bytes <= maxBytes && maxCount > 0
     }
 
+    func canCacheDraft(bytes: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return bytes > 0 && bytes <= draftMaxBytes && draftMaxCount > 0
+    }
+
     func touch(source: SourceImage, kind: BufferKind, edge: Int) {
         let key = EntryKey(sourceID: ObjectIdentifier(source), kind: kind, edge: edge)
         lock.lock()
@@ -345,6 +382,17 @@ final class SourceImageBufferPool: @unchecked Sendable {
             tick &+= 1
             entry.lastUsed = tick
             entries[key] = entry
+        }
+        lock.unlock()
+    }
+
+    func touchDraft(source: SourceImage, kind: BufferKind, edge: Int) {
+        let key = EntryKey(sourceID: ObjectIdentifier(source), kind: kind, edge: edge)
+        lock.lock()
+        if var entry = draftEntries[key] {
+            tick &+= 1
+            entry.lastUsed = tick
+            draftEntries[key] = entry
         }
         lock.unlock()
     }
@@ -381,6 +429,40 @@ final class SourceImageBufferPool: @unchecked Sendable {
         }
     }
 
+    /// Bounded LRU eviction for Draft (`640px` / `768px`) buffers across all open `SourceImage`s.
+    func evictDraftBeforeInsert(incomingBytes: Int, source: SourceImage, kind: BufferKind, edge: Int) {
+        let sourceID = ObjectIdentifier(source)
+        let incomingKey = EntryKey(sourceID: sourceID, kind: kind, edge: edge)
+        var victims: [(SourceImage, EntryKey)] = []
+
+        lock.lock()
+        for (k, v) in draftEntries where v.owner == nil {
+            draftEntries.removeValue(forKey: k)
+        }
+        // Keep at most one draft edge per (source, kind) and avoid double-counting replacement.
+        for (k, v) in draftEntries where k.sourceID == sourceID && k.kind == kind {
+            draftEntries.removeValue(forKey: k)
+            if k != incomingKey, let owner = v.owner {
+                victims.append((owner, k))
+            }
+        }
+        var currentBytes = draftEntries.values.reduce(0) { $0 + $1.bytes }
+        while (currentBytes + incomingBytes > draftMaxBytes || draftEntries.count >= draftMaxCount),
+              let oldest = draftEntries.values.min(by: { $0.lastUsed < $1.lastUsed }) {
+            draftEntries.removeValue(forKey: oldest.key)
+            currentBytes -= oldest.bytes
+            evictions += 1
+            if let owner = oldest.owner {
+                victims.append((owner, oldest.key))
+            }
+        }
+        lock.unlock()
+
+        for (owner, key) in victims {
+            owner.evictCachedBufferFromPool(kind: key.kind, edge: key.edge)
+        }
+    }
+
     func register(source: SourceImage, kind: BufferKind, edge: Int, bytes: Int) {
         let id = ObjectIdentifier(source)
         let key = EntryKey(sourceID: id, kind: kind, edge: edge)
@@ -391,13 +473,26 @@ final class SourceImageBufferPool: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Removes all cached `.linear` large buffers and resets linear sample bookkeeping for one source
+    func registerDraft(source: SourceImage, kind: BufferKind, edge: Int, bytes: Int) {
+        let id = ObjectIdentifier(source)
+        let key = EntryKey(sourceID: id, kind: kind, edge: edge)
+        lock.lock()
+        trackedSources[id] = WeakSource(value: source)
+        tick &+= 1
+        draftEntries[key] = Entry(key: key, owner: source, bytes: bytes, lastUsed: tick)
+        lock.unlock()
+    }
+
+    /// Removes all cached `.linear` large & draft buffers and resets linear sample bookkeeping for one source
     /// (e.g. when `IndigoColorMode` switches). Must run on `RenderQueue` worker.
     func removeLinearEntries(for source: SourceImage) {
         let id = ObjectIdentifier(source)
         lock.lock()
         for key in entries.keys where key.sourceID == id && key.kind == .linear {
             entries.removeValue(forKey: key)
+        }
+        for key in draftEntries.keys where key.sourceID == id && key.kind == .linear {
+            draftEntries.removeValue(forKey: key)
         }
         sampleBytesBySource.removeValue(forKey: id)
         lock.unlock()
@@ -417,8 +512,9 @@ final class SourceImageBufferPool: @unchecked Sendable {
                 sampleBytesBySource.removeValue(forKey: id)
             }
         }
-        evictions += entries.count
+        evictions += entries.count + draftEntries.count
         entries.removeAll()
+        draftEntries.removeAll()
         smallBytesBySource.removeAll()
         memoryReclaims += 1
         lock.unlock()
@@ -440,6 +536,10 @@ final class SourceImageBufferPool: @unchecked Sendable {
             case .linear: s.linearLargeBytes += entry.bytes
             case .bitmap: s.bitmapLargeBytes += entry.bytes
             }
+        }
+        for entry in draftEntries.values where entry.owner != nil {
+            s.draftBufferBytes += entry.bytes
+            s.draftBufferCount += 1
         }
         for (id, bytes) in smallBytesBySource where trackedSources[id]?.value != nil {
             s.smallBufferBytes += bytes
@@ -501,8 +601,13 @@ final class SourceImage: @unchecked Sendable {
     let pixelSize: (width: Int, height: Int)
     /// Optional test-only hook invoked on each `CIRAWFilter` version attempt; returning `false` simulates `outputImage == nil`, throwing simulates a render failure.
     nonisolated(unsafe) static var testDecoderAttemptHook: ((CIRAWDecoderVersion) throws -> Bool)? = nil
+    /// Allowed preview/thumbnail edge tiers for `SourceImage` decoded buffer caching
+    /// (180/360 strips, 640/768 Draft tiers, 1024/1280/1600/2000/2048 Settled tiers).
+    static let cacheablePreviewEdges: Set<Int> = [180, 360, 640, 768, 1024, 1280, 1600, 2000, 2048]
+    private static let draftPreviewEdges: Set<Int> = [640, 768]
+
     private let stateLock = NSRecursiveLock()
-    private var bitmapPreview: PixelBuffer?
+    private var bitmapBuffers: [Int: PixelBuffer] = [:]
     private var cameraCache: CameraRawSource?
     private var rawBuffers: [Int: PixelBuffer] = [:]
     private var linearBuffers: [Int: PixelBuffer] = [:]
@@ -527,7 +632,7 @@ final class SourceImage: @unchecked Sendable {
         case .linear:
             linearBuffers.removeValue(forKey: edge)
         case .bitmap:
-            if edge == 1024 { bitmapPreview = nil }
+            bitmapBuffers.removeValue(forKey: edge)
         }
     }
 
@@ -536,7 +641,7 @@ final class SourceImage: @unchecked Sendable {
         stateLock.lock(); defer { stateLock.unlock() }
         rawBuffers.removeAll()
         linearBuffers.removeAll()
-        bitmapPreview = nil
+        bitmapBuffers.removeAll()
     }
 
     /// Clears cached linear buffers when `IndigoColorMode` changes.
@@ -555,19 +660,25 @@ final class SourceImage: @unchecked Sendable {
 
     private func reportSmallBufferBytes() {
         var total = 0
-        for (edge, buf) in rawBuffers where edge < 1024 { total += buf.data.count }
-        for (edge, buf) in linearBuffers where edge < 1024 { total += buf.data.count }
+        for (edge, buf) in rawBuffers where edge < 640 { total += buf.data.count }
+        for (edge, buf) in linearBuffers where edge < 640 { total += buf.data.count }
+        for (edge, buf) in bitmapBuffers where edge < 640 { total += buf.data.count }
         SourceImageBufferPool.shared.updateSmallBytes(for: self, bytes: total)
     }
 
     private func storeRawBuffer(_ buffer: PixelBuffer, edge: Int) {
-        guard edge == 180 || edge == 360 || edge == 1024 || edge == 2000 else { return }
+        guard Self.cacheablePreviewEdges.contains(edge) else { return }
+        let bytes = buffer.data.count
         if edge >= 1024 {
-            let bytes = buffer.data.count
             guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
             SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .raw, edge: edge)
             rawBuffers[edge] = buffer
             SourceImageBufferPool.shared.register(source: self, kind: .raw, edge: edge, bytes: bytes)
+        } else if Self.draftPreviewEdges.contains(edge) {
+            guard SourceImageBufferPool.shared.canCacheDraft(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictDraftBeforeInsert(incomingBytes: bytes, source: self, kind: .raw, edge: edge)
+            rawBuffers[edge] = buffer
+            SourceImageBufferPool.shared.registerDraft(source: self, kind: .raw, edge: edge, bytes: bytes)
         } else {
             rawBuffers[edge] = buffer
             reportSmallBufferBytes()
@@ -575,25 +686,41 @@ final class SourceImage: @unchecked Sendable {
     }
 
     private func storeLinearBuffer(_ buffer: PixelBuffer, edge: Int) {
-        guard edge == 180 || edge == 360 || edge == 1024 || edge == 2000 else { return }
+        guard Self.cacheablePreviewEdges.contains(edge) else { return }
+        let bytes = buffer.data.count
         if edge >= 1024 {
-            let bytes = buffer.data.count
             guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
             SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .linear, edge: edge)
             linearBuffers[edge] = buffer
             SourceImageBufferPool.shared.register(source: self, kind: .linear, edge: edge, bytes: bytes)
+        } else if Self.draftPreviewEdges.contains(edge) {
+            guard SourceImageBufferPool.shared.canCacheDraft(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictDraftBeforeInsert(incomingBytes: bytes, source: self, kind: .linear, edge: edge)
+            linearBuffers[edge] = buffer
+            SourceImageBufferPool.shared.registerDraft(source: self, kind: .linear, edge: edge, bytes: bytes)
         } else {
             linearBuffers[edge] = buffer
             reportSmallBufferBytes()
         }
     }
 
-    private func storeBitmapPreview(_ buffer: PixelBuffer) {
+    private func storeBitmapBuffer(_ buffer: PixelBuffer, edge: Int) {
+        guard Self.cacheablePreviewEdges.contains(edge) else { return }
         let bytes = buffer.data.count
-        guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
-        SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .bitmap, edge: 1024)
-        bitmapPreview = buffer
-        SourceImageBufferPool.shared.register(source: self, kind: .bitmap, edge: 1024, bytes: bytes)
+        if edge >= 1024 {
+            guard SourceImageBufferPool.shared.canCacheLarge(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictBeforeInsert(incomingBytes: bytes, source: self, kind: .bitmap, edge: edge)
+            bitmapBuffers[edge] = buffer
+            SourceImageBufferPool.shared.register(source: self, kind: .bitmap, edge: edge, bytes: bytes)
+        } else if Self.draftPreviewEdges.contains(edge) {
+            guard SourceImageBufferPool.shared.canCacheDraft(bytes: bytes) else { return }
+            SourceImageBufferPool.shared.evictDraftBeforeInsert(incomingBytes: bytes, source: self, kind: .bitmap, edge: edge)
+            bitmapBuffers[edge] = buffer
+            SourceImageBufferPool.shared.registerDraft(source: self, kind: .bitmap, edge: edge, bytes: bytes)
+        } else {
+            bitmapBuffers[edge] = buffer
+            reportSmallBufferBytes()
+        }
     }
 
 #if canImport(UIKit)
@@ -815,6 +942,7 @@ final class SourceImage: @unchecked Sendable {
                 }
                 if let cached = rawBuffers[maxEdge] {
                     if maxEdge >= 1024 { SourceImageBufferPool.shared.touch(source: self, kind: .raw, edge: maxEdge) }
+                    else if Self.draftPreviewEdges.contains(maxEdge) { SourceImageBufferPool.shared.touchDraft(source: self, kind: .raw, edge: maxEdge) }
                     return cached
                 }
                 var w: Int32 = 0, h: Int32 = 0
@@ -848,12 +976,13 @@ final class SourceImage: @unchecked Sendable {
             }
             throw AppError.message("LibRaw 不支持该格式或缺少机身标定")
         }
-        if maxEdge == 1024, let bitmapPreview {
-            SourceImageBufferPool.shared.touch(source: self, kind: .bitmap, edge: 1024)
-            return bitmapPreview
+        if Self.cacheablePreviewEdges.contains(maxEdge), let cached = bitmapBuffers[maxEdge] {
+            if maxEdge >= 1024 { SourceImageBufferPool.shared.touch(source: self, kind: .bitmap, edge: maxEdge) }
+            else if Self.draftPreviewEdges.contains(maxEdge) { SourceImageBufferPool.shared.touchDraft(source: self, kind: .bitmap, edge: maxEdge) }
+            return cached
         }
         let bitmap = try bitmapBuffer(edge: edge)
-        if maxEdge == 1024 { storeBitmapPreview(bitmap) }
+        if Self.cacheablePreviewEdges.contains(maxEdge) { storeBitmapBuffer(bitmap, edge: maxEdge) }
         return bitmap
     }
 
@@ -955,11 +1084,12 @@ final class SourceImage: @unchecked Sendable {
 
         if let cached = linearBuffers[edge] {
             if edge >= 1024 { SourceImageBufferPool.shared.touch(source: self, kind: .linear, edge: edge) }
+            else if Self.draftPreviewEdges.contains(edge) { SourceImageBufferPool.shared.touchDraft(source: self, kind: .linear, edge: edge) }
             return cached
         }
-        // Phase 3 (B4): If a larger cached buffer (e.g. 2000px or 1024px) of the same mode is already
+        // Phase 3 (B4): If a larger cached buffer (e.g. 2048px/1600px/1280px) of the same mode is already
         // resident on this SourceImage, downsample it directly instead of re-running CIRAWFilter (scaleFactor = 1.0).
-        if edge < 2000 {
+        if edge <= 2048 {
             if useAdobeSDR,
                let donorEntry = linearBuffers
                 .filter({ $0.key > edge && max($0.value.width, $0.value.height) >= edge && $0.value.is16 && !$0.value.isFloat && $0.value.linearRaw == nil })
@@ -1060,7 +1190,7 @@ final class SourceImage: @unchecked Sendable {
                     // directly entering FilmEngine display RGB path (bypassing RawEngine.transformLinear).
                     guard let image = buildImage(targetEdge: targetEdge),
                           let buffer = try renderSRGB16(image) else { return nil }
-                    if edge < longest || edge <= 2000 {
+                    if edge < longest || edge <= 2048 {
                         storeLinearBuffer(buffer, edge: edge)
                     }
                     return buffer
@@ -1102,7 +1232,7 @@ final class SourceImage: @unchecked Sendable {
                     sampleHeight: sample?.height ?? 0
                 )
                 // Full-resolution exports (`edge >= longest` when larger than preview) are never cached.
-                if edge < longest || edge <= 2000 {
+                if edge < longest || edge <= 2048 {
                     storeLinearBuffer(buffer, edge: edge)
                 }
                 return buffer

@@ -91,6 +91,7 @@ struct PortraitMaskPlane: Sendable {
 
 /// Cached Vision face + body + person segmentation + optional BiSeNet analysis stored on `Photo`.
 struct PortraitFaceAnalysis: Sendable {
+  let analysisID: UUID = UUID()
   let faces: [PortraitFaceGeometry]
   let bodies: [PortraitBodyGeometry]
   let personMask: PortraitMaskPlane?
