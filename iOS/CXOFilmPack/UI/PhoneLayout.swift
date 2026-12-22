@@ -4,6 +4,7 @@ struct PhoneLayout: View {
     @Environment(EditorModel.self) private var model
     @State private var activeModule: PhoneModule? = nil
     @State private var showPhotoStrip = false
+    @State private var sliderFocus = PhoneSliderFocusCoordinator()
 
     private var showHistogram: Bool {
         model.alwaysShowHistogram || activeModule == .adjust
@@ -26,6 +27,8 @@ struct PhoneLayout: View {
     }
 
     var body: some View {
+        let isSliding = sliderFocus.isActive
+
         GeometryReader { geo in
             let topPad = LayoutSafeClearance.top(safeAreaTop: geo.safeAreaInsets.top, isPad: false, breathingRoom: 6)
             let bottomPad = LayoutSafeClearance.bottom(safeAreaBottom: geo.safeAreaInsets.bottom, isPad: false, defaultPadding: 6)
@@ -39,6 +42,7 @@ struct PhoneLayout: View {
                 VStack(spacing: 0) {
                     topBar
                         .padding(.top, topPad)
+                        .hideWhileSliding(isSliding)
 
                     if showPhotoStrip {
                         PhotoStrip(height: 52)
@@ -46,6 +50,7 @@ struct PhoneLayout: View {
                             .glass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                             .padding(.top, 8)
                             .transition(.move(edge: .top).combined(with: .opacity))
+                            .hideWhileSliding(isSliding)
                     }
 
                     HStack(alignment: .top, spacing: 8) {
@@ -56,18 +61,22 @@ struct PhoneLayout: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.top, 8)
+                    .hideWhileSliding(isSliding)
 
                     if model.importProgress != nil || !suppressMessageToast {
                         MessageToast()
                             .padding(.top, 6)
+                            .hideWhileSliding(isSliding)
                     }
 
                     Spacer(minLength: 0)
 
                     RenderStatusBar()
                         .padding(.bottom, 8)
+                        .hideWhileSliding(isSliding)
 
                     PhoneWorkbench(activeModule: $activeModule)
+                        .environment(\.phoneSliderFocus, sliderFocus)
                         .padding(.bottom, bottomPad)
                 }
                 .padding(.horizontal, 12)
@@ -75,6 +84,12 @@ struct PhoneLayout: View {
         }
         .animation(.smooth(duration: 0.22), value: showPhotoStrip)
         .animation(.smooth(duration: 0.22), value: showHistogram)
+        .onChange(of: activeModule) { _, _ in
+            sliderFocus.activeID = nil
+        }
+        .onDisappear {
+            sliderFocus.activeID = nil
+        }
     }
 
     // MARK: - Compact Single-Row Top Bar
@@ -85,6 +100,11 @@ struct PhoneLayout: View {
                 OpenMenu(size: 38)
 
                 titlePill
+
+                GlassIconButton(systemName: "crop.rotate", active: model.look.hasPerspectiveChanges, size: 38) {
+                    activeModule = nil
+                    model.enterCompositionMode()
+                }
 
                 CompareButton(size: 38)
 
@@ -148,6 +168,7 @@ struct PhoneLayout: View {
                     Button("仅复制胶片与强度") { model.copySettings(from: currentID, modules: .film) }
                     Button("仅复制颗粒") { model.copySettings(from: currentID, modules: .grain) }
                     Button("仅复制调色与边缘") { model.copySettings(from: currentID, modules: .adjustAndEdge) }
+                    Button("仅复制装裱") { model.copySettings(from: currentID, modules: .watermark) }
                 }
 
                 if let clip = model.clipboard {
@@ -173,6 +194,7 @@ struct PhoneLayout: View {
                         Button("仅同步胶片与强度") { model.syncAll(from: currentID, modules: .film) }
                         Button("仅同步颗粒") { model.syncAll(from: currentID, modules: .grain) }
                         Button("仅同步调色与边缘") { model.syncAll(from: currentID, modules: .adjustAndEdge) }
+                        Button("仅同步装裱") { model.syncAll(from: currentID, modules: .watermark) }
                     }
                 }
 

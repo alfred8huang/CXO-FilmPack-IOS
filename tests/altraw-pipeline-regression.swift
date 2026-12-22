@@ -347,10 +347,117 @@ struct AltRawPipelineRegression {
             check(cacheMulti.stats().inFlightBytes == 0, "Cancelling concurrent reservations must clear inFlightBytes")
         }
 
+        // 9. PR 3: Stage 0 PreFilmKey isolation (filmID/strength/lightOn/colorOn/dev/pipeline/indigo) & preFilmRgb16 shared budget
+        do {
+            let pid = UUID()
+            let ctx = StageSourceContext(
+                photoID: pid,
+                sourceRevision: 3,
+                indigoModeVersion: 1,
+                indigoModeRaw: "linear",
+                quality: .settled
+            )
+            func makeKey(
+                source: StageSourceContext = ctx,
+                pipelineID: String = "cameraRaw",
+                inputToken: String = "raw.bin",
+                filmID: String = "kodak_portra_400",
+                strength: Int = 80,
+                lightOn: Bool = true,
+                exposure: Double = 0.25,
+                contrast: Int = 10,
+                colorOn: Bool = true,
+                temperature: Int = 5
+            ) -> PreFilmKey {
+                PreFilmKey(
+                    source: source,
+                    width: 64,
+                    height: 32,
+                    pipelineID: pipelineID,
+                    inputToken: inputToken,
+                    isFloat: false,
+                    is16: true,
+                    bytesPerPixel: 6,
+                    cacheBacked: true,
+                    filmID: filmID,
+                    strength: strength,
+                    lightOn: lightOn,
+                    exposure: exposure,
+                    brightness: 0,
+                    contrast: contrast,
+                    highlights: 0,
+                    shadows: 0,
+                    whites: 0,
+                    blacks: 0,
+                    curve: 0,
+                    colorOn: colorOn,
+                    temperature: temperature,
+                    tint: 0,
+                    hue: 0,
+                    saturation: 0,
+                    vibrance: 0
+                )
+            }
+
+            let base = makeKey()
+            check(base.cacheKey.stage == .stage0PreFilm, "PreFilmKey stage must be .stage0PreFilm")
+
+            // Sensitivity to filmID, strength, development sliders, pipelineID, inputToken, and indigoModeVersion
+            check(makeKey(filmID: "fuji_pro400h").cacheKey != base.cacheKey, "Different filmID must produce distinct PreFilmKey")
+            check(makeKey(strength: 0).cacheKey != base.cacheKey, "strength == 0 must produce distinct PreFilmKey")
+            check(makeKey(exposure: 0.5).cacheKey != base.cacheKey, "Exposure change must invalidate PreFilmKey")
+            check(makeKey(temperature: -5).cacheKey != base.cacheKey, "Temperature change must invalidate PreFilmKey")
+            check(makeKey(pipelineID: "linearRaw").cacheKey != base.cacheKey, "Pipeline route change must invalidate PreFilmKey")
+            check(makeKey(inputToken: "raw2.bin").cacheKey != base.cacheKey, "Input token change must invalidate PreFilmKey")
+            let ctxIndigo2 = StageSourceContext(photoID: pid, sourceRevision: 3, indigoModeVersion: 2, indigoModeRaw: "linear", quality: .settled)
+            check(makeKey(source: ctxIndigo2).cacheKey != base.cacheKey, "indigoModeVersion bump must invalidate PreFilmKey")
+
+            // Normalization when lightOn/colorOn are disabled (matches Renderer.prepare)
+            let lightOffA = makeKey(lightOn: false, exposure: 1.5, contrast: 40)
+            let lightOffB = makeKey(lightOn: false, exposure: -0.5, contrast: -20)
+            check(lightOffA.cacheKey == lightOffB.cacheKey, "Disabled lightOn must normalize light parameters identically")
+            let colorOffA = makeKey(colorOn: false, temperature: 30)
+            let colorOffB = makeKey(colorOn: false, temperature: -30)
+            check(colorOffA.cacheKey == colorOffB.cacheKey, "Disabled colorOn must normalize color parameters identically")
+
+            // Negative zero exposure normalization
+            check(makeKey(exposure: -0.0).cacheKey == makeKey(exposure: 0.0).cacheKey, "-0.0 and +0.0 exposure must normalize identically")
+
+            // Stage 0 preFilmRgb16 payload shares PipelineStageCache strict budget & lease tracking
+            let s0Cache = PipelineStageCache(budgetBytes: 20_000)
+            let ep = s0Cache.currentEpoch
+            let byteCount = 64 * 32 * 6 // 12,288 bytes
+            let res = s0Cache.reserve(key: base.cacheKey, byteCount: byteCount, expectedEpoch: ep)
+            check(res != nil, "Stage 0 reserve should succeed within 20,000 budget")
+            let s0Data = Data(repeating: 0x5A, count: byteCount)
+            let payload = FrozenPixelData(width: 64, height: 32, is16: true, bytesPerPixel: 6, data: s0Data)
+            check(s0Cache.commit(res!, payload: .preFilmRgb16(payload)), "Stage 0 preFilmRgb16 commit should succeed")
+            if let hit = s0Cache.checkout(key: base.cacheKey) {
+                if case .preFilmRgb16(let px) = hit.payload {
+                    check(px.width == 64 && px.height == 32 && px.bytesPerPixel == 6 && px.data.count == byteCount && px.data[0] == 0x5A,
+                          "Stage 0 preFilmRgb16 checkout payload mismatch")
+                } else {
+                    check(false, "Expected .preFilmRgb16 payload")
+                }
+                // While Stage 0 lease is held, a 12,288-byte Stage 1 reservation cannot exceed 20,000 budget
+                let s1Key = StageCacheKey(stage: .stage1PreFilm, signature: "s0-budget-guard")
+                check(s0Cache.reserve(key: s1Key, byteCount: 12_288, expectedEpoch: ep) == nil,
+                      "Pinned Stage 0 lease must enforce shared budget against Stage 1")
+                hit.lease.release()
+                // After releasing Stage 0 lease, Stage 1 reservation evicts Stage 0 and succeeds
+                let s1Res = s0Cache.reserve(key: s1Key, byteCount: 12_288, expectedEpoch: ep)
+                check(s1Res != nil, "Stage 1 reservation should succeed after Stage 0 lease release")
+                check(s0Cache.checkout(key: base.cacheKey) == nil, "Stage 0 entry should be evicted by LRU on Stage 1 reserve")
+                s1Res?.cancel()
+            } else {
+                check(false, "Expected Stage 0 hit")
+            }
+        }
+
         if failures > 0 {
             fputs("AltRaw pipeline regression FAILED (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("AltRaw pipeline regression PASSED (PR 0 + PR 1 + PR 2 + PR 2.1.1 checks)")
+        print("AltRaw pipeline regression PASSED (PR 0 + PR 1 + PR 2 + PR 2.1.1 + PR 3 checks)")
     }
 }

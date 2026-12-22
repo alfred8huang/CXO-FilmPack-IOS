@@ -4,7 +4,7 @@ import SwiftUI
 /// RGB histogram + render status bar on the canvas, collapsible bottom photo strip, and slim top bar.
 struct PadLayout: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case films = "胶片", tone = "影调", portraitOptics = "人像与光学", photos = "照片"
+        case films = "胶片", tone = "影调", portraitOptics = "人像与光学", framing = "装裱", photos = "照片"
         var id: String { rawValue }
     }
 
@@ -194,6 +194,7 @@ struct PadLayout: View {
                     Button("仅复制胶片与强度") { model.copySettings(from: currentID, modules: .film) }
                     Button("仅复制颗粒") { model.copySettings(from: currentID, modules: .grain) }
                     Button("仅复制调色与边缘") { model.copySettings(from: currentID, modules: .adjustAndEdge) }
+                    Button("仅复制装裱") { model.copySettings(from: currentID, modules: .watermark) }
                 }
 
                 if let clip = model.clipboard {
@@ -219,6 +220,7 @@ struct PadLayout: View {
                         Button("仅同步胶片与强度") { model.syncAll(from: currentID, modules: .film) }
                         Button("仅同步颗粒") { model.syncAll(from: currentID, modules: .grain) }
                         Button("仅同步调色与边缘") { model.syncAll(from: currentID, modules: .adjustAndEdge) }
+                        Button("仅同步装裱") { model.syncAll(from: currentID, modules: .watermark) }
                     }
                 }
 
@@ -347,7 +349,6 @@ struct PadLayout: View {
                     VStack(spacing: 12) {
                         LightSection()
                         ColorSection()
-                        FrameSection()
                     }
                     .padding(.bottom, 12)
                 }
@@ -390,6 +391,8 @@ struct PadLayout: View {
                     .padding(.bottom, 12)
                 }
                 .scrollIndicators(.hidden)
+            case .framing:
+                CXOWatermarkPanel(isPadSidebar: true)
             case .photos:
                 PhotoGridPanel(
                     minTile: 88,

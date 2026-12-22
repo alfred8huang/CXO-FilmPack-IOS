@@ -71,6 +71,7 @@ struct DepthMapData: Sendable {
 final class DepthModelCache: @unchecked Sendable {
   static let shared = DepthModelCache()
   private let lock = NSLock()
+  private var generation: UInt64 = 0
   private var loadedPath: String?
   private var loadedModel: MLModel?
   private var tempCompiledURL: URL?
@@ -101,8 +102,14 @@ final class DepthModelCache: @unchecked Sendable {
     }
   }
 
-  func invalidate() {
+  func invalidate(ifGeneration expected: UInt64? = nil) {
     lock.lock()
+    // A stale lookup that found no model must not evict a newer installation.
+    if let expected, expected != generation {
+      lock.unlock()
+      return
+    }
+    generation &+= 1
     let oldTemp = tempCompiledURL
     loadedPath = nil
     loadedModel = nil
@@ -112,16 +119,24 @@ final class DepthModelCache: @unchecked Sendable {
   }
 
   func model(bundledRoot: URL) -> MLModel? {
+    lock.lock()
+    let loadGen = generation
+    lock.unlock()
+
     let resolved = ModelSpec.resolve(
       file: "DepthAnythingV2SmallF16.mlpackage",
       externalRoot: ModelSpec.externalModelsDirectory,
       bundledRoot: bundledRoot
     )
     guard let resolved else {
-      invalidate()
+      invalidate(ifGeneration: loadGen)
       return nil
     }
     lock.lock()
+    guard generation == loadGen else {
+      lock.unlock()
+      return nil
+    }
     if loadedPath == resolved.url.path, let model = loadedModel {
       lock.unlock()
       return model
@@ -148,6 +163,11 @@ final class DepthModelCache: @unchecked Sendable {
     }
 
     lock.lock()
+    guard generation == loadGen else {
+      lock.unlock()
+      if let ownsCompiled { try? FileManager.default.removeItem(at: ownsCompiled) }
+      return nil
+    }
     let oldTemp = tempCompiledURL
     loadedPath = resolved.url.path
     loadedModel = mlModel

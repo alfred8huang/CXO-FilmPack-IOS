@@ -10,8 +10,10 @@ struct StageSourceContext: Hashable, Sendable {
     let quality: PreviewQuality
 }
 
-/// Cacheable checkpoints inside `PhotoBackend.render`.
+/// Cacheable checkpoints inside `Renderer` (Stage 0) and `PhotoBackend.render` (Stages 1–3).
 enum PipelineStageID: String, Hashable, Sendable {
+    /// Metal pre-film 6-byte/px RGB16 input (post-development/RAW-decode, pre-film-LUT & pre-grain).
+    case stage0PreFilm
     /// Post-capture + AI denoise + optical bokeh, pre-film.
     case stage1PreFilm
     /// Post-film (and post-materialized-warp when applicable), pre-portrait.
@@ -20,7 +22,8 @@ enum PipelineStageID: String, Hashable, Sendable {
     case stage3PreOutput
 }
 
-/// Immutable wrapper around encoded DisplayRGB bytes (8-bit or 16-bit sRGB after linear bokeh re-quantization).
+/// Immutable wrapper around encoded DisplayRGB bytes (8-bit or 16-bit sRGB after linear bokeh re-quantization)
+/// or 6-byte/px RGB16 Stage 0 pre-film tile data.
 struct FrozenPixelData: Sendable {
     let width: Int
     let height: Int
@@ -31,18 +34,110 @@ struct FrozenPixelData: Sendable {
     var byteCount: Int { data.count }
 }
 
-/// Domain-tagged read-only stage payload preventing RAW linear vs DisplayRGB encoded confusion.
+/// Domain-tagged read-only stage payload preventing RAW linear, DisplayRGB encoded, and Stage 0 RGB16 confusion.
 enum StagePayload: Sendable {
+    case preFilmRgb16(FrozenPixelData)
     case rawLinear(FrozenLinearFrame)
     case displayEncoded(FrozenPixelData)
     case postFilmEncoded(FrozenLinearFrame)
 
     var byteCount: Int {
         switch self {
+        case .preFilmRgb16(let pixels): pixels.byteCount
         case .rawLinear(let frame): frame.byteCount
         case .displayEncoded(let pixels): pixels.byteCount
         case .postFilmEncoded(let frame): frame.byteCount
         }
+    }
+}
+
+/// Canonical Stage 0 (`preFilm` 6-byte/px RGB16) cache key for Metal previews.
+/// Depends on source identity, dimensions, input route, filmID, strength, and normalized
+/// light/color development parameters — and is strictly invariant to grain settings.
+struct PreFilmKey: Hashable, Sendable {
+    let source: StageSourceContext
+    let width: Int
+    let height: Int
+    let pipelineID: String
+    let inputToken: String
+    let isFloat: Bool
+    let is16: Bool
+    let bytesPerPixel: Int
+    let cacheBacked: Bool
+    let filmID: String
+    let strength: Int
+    let exposureBits: UInt64
+    let brightness: Int
+    let contrast: Int
+    let highlights: Int
+    let shadows: Int
+    let whites: Int
+    let blacks: Int
+    let curve: Int
+    let temperature: Int
+    let tint: Int
+    let hue: Int
+    let saturation: Int
+    let vibrance: Int
+
+    init(
+        source: StageSourceContext,
+        width: Int,
+        height: Int,
+        pipelineID: String,
+        inputToken: String,
+        isFloat: Bool,
+        is16: Bool,
+        bytesPerPixel: Int,
+        cacheBacked: Bool,
+        filmID: String,
+        strength: Int,
+        lightOn: Bool,
+        exposure: Double,
+        brightness: Int,
+        contrast: Int,
+        highlights: Int,
+        shadows: Int,
+        whites: Int,
+        blacks: Int,
+        curve: Int,
+        colorOn: Bool,
+        temperature: Int,
+        tint: Int,
+        hue: Int,
+        saturation: Int,
+        vibrance: Int
+    ) {
+        self.source = source
+        self.width = width
+        self.height = height
+        self.pipelineID = pipelineID
+        self.inputToken = inputToken
+        self.isFloat = isFloat
+        self.is16 = is16
+        self.bytesPerPixel = bytesPerPixel
+        self.cacheBacked = cacheBacked
+        self.filmID = filmID
+        self.strength = strength
+        let effExp = lightOn ? (exposure == 0 ? 0.0 : exposure) : 0.0
+        self.exposureBits = effExp.bitPattern
+        self.brightness = lightOn ? brightness : 0
+        self.contrast = lightOn ? contrast : 0
+        self.highlights = lightOn ? highlights : 0
+        self.shadows = lightOn ? shadows : 0
+        self.whites = lightOn ? whites : 0
+        self.blacks = lightOn ? blacks : 0
+        self.curve = lightOn ? curve : 0
+        self.temperature = colorOn ? temperature : 0
+        self.tint = colorOn ? tint : 0
+        self.hue = colorOn ? hue : 0
+        self.saturation = colorOn ? saturation : 0
+        self.vibrance = colorOn ? vibrance : 0
+    }
+
+    var cacheKey: StageCacheKey {
+        let sig = "s0|\(source.photoID.uuidString)|r\(source.sourceRevision)|im\(source.indigoModeVersion)|\(source.indigoModeRaw)|\(source.quality.rawValue)|\(width)x\(height)|\(pipelineID)|\(inputToken)|f\(isFloat ? 1 : 0)|b16:\(is16 ? 1 : 0)|bpp\(bytesPerPixel)|cb\(cacheBacked ? 1 : 0)|film:\(filmID)|str:\(strength)|exp:\(exposureBits)|br:\(brightness)|co:\(contrast)|hi:\(highlights)|sh:\(shadows)|wh:\(whites)|bl:\(blacks)|cu:\(curve)|te:\(temperature)|ti:\(tint)|hu:\(hue)|sa:\(saturation)|vi:\(vibrance)"
+        return StageCacheKey(stage: .stage0PreFilm, signature: sig)
     }
 }
 

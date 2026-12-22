@@ -4,8 +4,8 @@
     "channels": 3,
     "file": "nafnet_rgb_512.mlpackage",
     "kind": "denoise",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/nafnet_rgb_512.mlpackage.zip",
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/nafnet_rgb_512.mlpackage.zip",
     "sha256": "ad6e4380b5202db15b8c1aa52fc2df63b73b7f0d3cb5d172822d4f1cb992f1ee"
   },
   {
@@ -13,8 +13,8 @@
     "channels": 4,
     "file": "drunet_rgb_512.mlpackage",
     "kind": "denoise",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/drunet_rgb_512.mlpackage.zip",
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/drunet_rgb_512.mlpackage.zip",
     "sha256": "68f48db623b12ca2e9b6570fb0c23fbe6e077d86fedf84844a3d47b439ef110c"
   },
   {
@@ -22,8 +22,8 @@
     "channels": 3,
     "file": "DepthAnythingV2SmallF16.mlpackage",
     "kind": "depth",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/DepthAnythingV2SmallF16.mlpackage.zip",
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/DepthAnythingV2SmallF16.mlpackage.zip",
     "sha256": "92ab662abaaef2f5b3eb29daf50ecb08a49ef47e84ffcc9e765d06730d9be255"
   },
   {
@@ -31,8 +31,8 @@
     "channels": 3,
     "file": "face_parsing_512.mlpackage",
     "kind": "face_parsing",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/face_parsing_512.mlpackage.zip",
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/face_parsing_512.mlpackage.zip",
     "sha256": "e64e50c377f0f5eeed6202fc084c1304dc6734572d56e6d6c61b4be11af81bbc"
   },
   {
@@ -40,16 +40,17 @@
     "channels": 3,
     "file": "skin_retouch_512.mlpackage",
     "kind": "skin_retouch",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/skin_retouch_512.mlpackage.zip",
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/skin_retouch_512.mlpackage.zip",
     "sha256": "e1087725162c35a9111914082c42659affc438f2aa3d5191fbb231098e10ee27"
   },
   {
-    "id": "sr_x2_512",
+    "id": "purephoto_span_x4",
     "channels": 3,
-    "file": "sr_x2_512.mlpackage",
+    "file": "PurePhoto_SPAN_x4.mlpackage",
     "kind": "super_res",
-    "version": "v1.1.4",
-    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.1.4/sr_x2_512.mlpackage.zip"
+    "version": "v1.2.0",
+    "url": "https://github.com/alfred8huang/CXO-FilmPack-IOS/releases/download/v1.2.0/PurePhoto_SPAN_x4.mlpackage.zip",
+    "sha256": "8574be3987936f746d6fdf69dc0c340d560c7499170021ebe4812f3d63ca3f92"
   }
 ]

@@ -70,6 +70,7 @@ struct Photo: Identifiable {
     var portraitAnalysis: PortraitFaceAnalysis? // cached Vision face landmarks for portrait retouch
     var sheetVertical = false        // contact sheet: stay upright (centre-cropped) instead of turning into the window
     var sheetCrop = SheetCrop()      // contact sheet: the user's framing
+    var added: Date = Date()         // fallback date for watermarks when EXIF capture date is absent
 
     var rawRoute: RawRoute = .standard
 }
@@ -169,6 +170,12 @@ final class EditorModel {
     var original: UIImage?
     var result: UIImage?
     var photoToken = 0
+    var watermarkStyleThumbs: [WatermarkStyle: UIImage] = [:]
+    var isWatermarkDragging = false
+    @ObservationIgnored private var preWatermarkResult: UIImage?
+    @ObservationIgnored private var watermarkTask: Task<Void, Never>?
+    @ObservationIgnored private var watermarkThumbsTask: Task<Void, Never>?
+    @ObservationIgnored private var watermarkThumbsPhotoToken = -1
 
     var selectedFilm: FilmEntry? {
         didSet { if !isSwitching, selectedFilm != oldValue {
@@ -183,14 +190,33 @@ final class EditorModel {
             editRevision &+= 1
             lastEditTimestamp = CFAbsoluteTimeGetCurrent()
             commit()
-            scheduleRender(interactive: true)
+            var a = look, b = oldValue
+            a.watermark = nil; b.watermark = nil
+            if a == b, preWatermarkResult != nil, !isCompositionMode {
+                applyWatermarkToCurrentPreview()
+            } else {
+                scheduleRender(interactive: true)
+            }
         } }
     }
 
     var isRendering = false {
-        didSet { if !isRendering && oldValue { decodeNext() } }
+        didSet {
+            if !isRendering && oldValue {
+                resetRenderProgress()
+                decodeNext()
+            }
+        }
     }
-    var renderStatus: RenderStatus = .idle
+    var renderStatus: RenderStatus = .idle {
+        didSet {
+            if renderStatus != .rendering {
+                resetRenderProgress()
+            }
+        }
+    }
+    var renderStageLabel = ""
+    var renderStageFraction: Double? = nil
     var renderVersion = 0
     var message: String? = nil { didSet { scheduleMessageDismiss() } }
     var importProgress: String?
@@ -1123,6 +1149,10 @@ final class EditorModel {
         decoding = false
         currentID = nil
         previewBuffer = nil
+        preWatermarkResult = nil
+        watermarkTask?.cancel(); watermarkTask = nil
+        watermarkThumbsTask?.cancel(); watermarkThumbsTask = nil
+        watermarkStyleThumbs = [:]
         original = nil
         result = nil
         currentPose = nil
@@ -1194,6 +1224,14 @@ final class EditorModel {
         modelSpecs.first(where: \.isSuperResModel)
     }
 
+    var downloadableSuperResSpec: ModelSpec? {
+        modelSpecs.first(where: { $0.isSuperResModel && $0.downloadURL != nil })
+    }
+
+    var activeSuperResModelName: String {
+        SuperRes.activeModelDisplayName
+    }
+
     var preferredDenoiseModelID: String {
         if modelInventory["drunet_rgb_512"] == true { return "drunet_rgb_512" }
         if let first = denoiseModelSpecs.first(where: { modelInventory[$0.id] == true }) { return first.id }
@@ -1213,7 +1251,7 @@ final class EditorModel {
     }
 
     var isSuperResModelAvailable: Bool {
-        superResModelSpec.map { modelInventory[$0.id] == true } ?? false
+        SuperRes.isModelAvailable
     }
 
     func estimatedPostCropSize(for photo: Photo, maxEdge: Int = 0) -> (width: Int, height: Int) {
@@ -1253,7 +1291,7 @@ final class EditorModel {
         case "depth_anything_v2_small": "Depth Anything V2 Small"
         case "face_parsing_512": "BiSeNet 人脸分割 512"
         case "skin_retouch_512": "AI 祛痘精修 512"
-        case "sr_x2_512": "AI 超分 2×（Real-ESRGAN）"
+        case "purephoto_span_x4": "PurePhoto-SPAN 4×（16-bit P3）"
         default: id
         }
     }
@@ -1583,6 +1621,9 @@ final class EditorModel {
         isCompositionMode = true
         if hadCrop {
             scheduleRender()
+        } else if look.watermark != nil, let base = preWatermarkResult {
+            watermarkTask?.cancel()
+            result = base
         }
     }
 
@@ -1596,6 +1637,8 @@ final class EditorModel {
             look.perspective = snapshot
             if same && hadCrop {
                 scheduleRender()
+            } else if same && look.watermark != nil {
+                applyWatermarkToCurrentPreview()
             }
         }
         compositionSnapshot = nil
@@ -2021,6 +2064,8 @@ final class EditorModel {
         queue.cancel(keyPrefix: "photo-preview")
         thumbQueue.cancel(keyPrefix: "thumb-")
         touchAndEvictHeavyPhotoCaches(keeping: id)
+        resetRenderProgress()
+        renderStageLabel = photo.source.isRaw ? "读取 RAW…" : "准备预览…"
         isRendering = true
         renderStatus = .rendering
         isSwitching = true
@@ -2035,6 +2080,10 @@ final class EditorModel {
         selectedFilm = runtime.films.first { $0.id == photo.filmID } ?? runtime.films.first
         isSwitching = false
         previewBuffer = nil
+        preWatermarkResult = nil
+        watermarkTask?.cancel(); watermarkTask = nil
+        watermarkThumbsTask?.cancel(); watermarkThumbsTask = nil
+        watermarkStyleThumbs = [:]
         result = photo.stripImage
         original = photo.originalThumb
         photoToken += 1
@@ -2155,7 +2204,7 @@ final class EditorModel {
         queue.cancel(keyPrefix: "preview")
         queue.cancel(keyPrefix: "photo-preview")
         if photos.isEmpty {
-            currentID = nil; previewBuffer = nil; original = nil; result = nil; currentPose = nil; currentDepthSource = nil; currentPortraitFaceCount = nil; currentPortraitBodyCount = nil; isBlemishSpotTapActive = false; isRendering = false; renderStatus = .idle
+            currentID = nil; previewBuffer = nil; preWatermarkResult = nil; watermarkTask?.cancel(); watermarkThumbsTask?.cancel(); watermarkStyleThumbs = [:]; original = nil; result = nil; currentPose = nil; currentDepthSource = nil; currentPortraitFaceCount = nil; currentPortraitBodyCount = nil; isBlemishSpotTapActive = false; isRendering = false; renderStatus = .idle
         } else {
             selectPhoto(photos[min(i, photos.count - 1)].id)
         }
@@ -2215,6 +2264,10 @@ final class EditorModel {
             if photos.isEmpty {
                 currentID = nil
                 previewBuffer = nil
+                preWatermarkResult = nil
+                watermarkTask?.cancel(); watermarkTask = nil
+                watermarkThumbsTask?.cancel(); watermarkThumbsTask = nil
+                watermarkStyleThumbs = [:]
                 original = nil
                 result = nil
                 currentPose = nil
@@ -2477,6 +2530,10 @@ final class EditorModel {
             queue.cancel(keyPrefix: "preview")
             queue.cancel(keyPrefix: "photo-preview")
             previewBuffer = nil
+            preWatermarkResult = nil
+            watermarkTask?.cancel(); watermarkTask = nil
+            watermarkThumbsTask?.cancel(); watermarkThumbsTask = nil
+            watermarkStyleThumbs = [:]
             original = nil
             result = nil
             currentPose = nil
@@ -2572,6 +2629,19 @@ final class EditorModel {
     @ObservationIgnored private var inFlightPhotoID: UUID?
     @ObservationIgnored private var inFlightFilmID: String?
     @ObservationIgnored private var inFlightUsePhotoPreview = false
+
+    private func resetRenderProgress() {
+        renderStageLabel = ""
+        renderStageFraction = nil
+    }
+
+    private func updateRenderStage(gen: Int, stage: String, fraction: Double) {
+        guard renderGeneration == gen, isRendering else { return }
+        let clamped = min(1, max(0, fraction))
+        let pct = Int((clamped * 100).rounded())
+        renderStageLabel = "\(stageDisplayName(stage)) \(pct)%"
+        renderStageFraction = clamped
+    }
 
     private func scheduleDelayedRenderingIndicator(for gen: Int) {
         renderIndicatorTask?.cancel()
@@ -2685,11 +2755,14 @@ final class EditorModel {
         let photoPreviewEdge = RenderPerfConfig.enableDraftSettle
             ? (isDraft ? previewTier.draftEdge : previewTier.settledEdge)
             : 1024
+        resetRenderProgress()
         isRendering = true
         // Delay showing the "正在渲染…" pill by 180ms so fast Metal frames never flicker or feel stuck.
         if renderStatus != .rendering {
             scheduleDelayedRenderingIndicator(for: gen)
         }
+        let activeWatermark: Watermark? = isCompositionMode ? nil : rawLook.watermark
+        let wmInfo = watermarkInfo(for: photo, index: currentIndex ?? 0, film: film)
         let startTime = CFAbsoluteTimeGetCurrent()
         renderTask = Task { [weak self] in
             defer {
@@ -2749,7 +2822,12 @@ final class EditorModel {
                     route: route,
                     photoID: photoID,
                     interactiveQuality: isDraft,
-                    stageContext: stageCtx
+                    stageContext: stageCtx,
+                    onProgress: { [weak self] stage, fraction in
+                        Task { @MainActor [weak self] in
+                            self?.updateRenderStage(gen: gen, stage: stage, fraction: fraction)
+                        }
+                    }
                 )
                 // Note: `previewEdge` is always non-nil here, so `PhotoBackend.render` receives `interactive: true`
                 // and export-only SuperRes is strictly bypassed even for `.settled` high-quality previews.
@@ -2770,8 +2848,16 @@ final class EditorModel {
                 switch r {
                 case .success(let rendered?):
                     // Draft frames skip 360px strip thumbnail generation to minimize per-frame CPU overhead.
-                    let pair: (UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
-                        (rendered.uiImage(), isDraft ? nil : rendered.downscaled(maxEdge: 360)?.uiImage())
+                    let triple: (UIImage?, UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
+                        let baseUI = rendered.uiImage()
+                        let displayUI: UIImage?
+                        if let wm = activeWatermark, let base = baseUI {
+                            displayUI = Watermarker.apply(base, wm: wm, info: wmInfo)
+                        } else {
+                            displayUI = baseUI
+                        }
+                        let stripUI = isDraft ? nil : rendered.downscaled(maxEdge: 360)?.uiImage()
+                        return (baseUI, displayUI, stripUI)
                     }.value
                     guard !Task.isCancelled, self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
                         RenderTelemetry.shared.recordStaleDrop()
@@ -2783,7 +2869,8 @@ final class EditorModel {
                         RenderTelemetry.shared.recordStaleDrop()
                         return
                     }
-                    self.result = pair.0
+                    self.preWatermarkResult = triple.0
+                    self.result = triple.1
                     self.renderVersion += 1
                     self.lastPublishedQuality = targetQuality
                     self.lastPublishedEditRevision = requestIdentity.editRevision
@@ -2792,7 +2879,7 @@ final class EditorModel {
                     if self.adjustmentPending || self.editRevision != requestIdentity.editRevision || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
-                    if let strip = pair.1 { self.publishPreview(strip) }
+                    if let strip = triple.2 { self.publishPreview(strip) }
                     self.isRendering = false
                     if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
                     else if self.renderStatus == .rendering { self.renderStatus = .idle }
@@ -2817,28 +2904,45 @@ final class EditorModel {
             } else if let buffer {
                 let draftEdge = self.previewTier.draftEdge
                 let rawMode = RawPipeline(rawValue: self.cameraRawPipeline) ?? .original
+                let stageCtx = StageSourceContext(
+                    photoID: photoID,
+                    sourceRevision: requestIdentity.sourceRevision,
+                    indigoModeVersion: modeVersion,
+                    indigoModeRaw: indigoMode.rawValue,
+                    quality: targetQuality
+                )
                 let r = await self.queue.run(priority: .preview, key: "preview", runtime: runtime, film: film, look: look,
+                                             stageContext: stageCtx,
                                              input: {
                                                  if isDraft && RenderPerfConfig.enableDraftSettle && max(buffer.width, buffer.height) > draftEdge {
                                                      return try photo.source.makeBuffer(maxEdge: draftEdge, runtime: runtime, pipeline: rawMode, indigoMode: indigoMode)
                                                  }
                                                  return buffer
                                              },
-                                             finish: { (full: PixelBuffer) -> (UIImage?, UIImage?) in
-                                                 (full.uiImage(), isDraft ? nil : full.downscaled(maxEdge: 360)?.uiImage())
+                                             finish: { (full: PixelBuffer) -> (UIImage?, UIImage?, UIImage?) in
+                                                 let baseUI = full.uiImage()
+                                                 let displayUI: UIImage?
+                                                 if let wm = activeWatermark, let base = baseUI {
+                                                     displayUI = Watermarker.apply(base, wm: wm, info: wmInfo)
+                                                 } else {
+                                                     displayUI = baseUI
+                                                 }
+                                                 let stripUI = isDraft ? nil : full.downscaled(maxEdge: 360)?.uiImage()
+                                                 return (baseUI, displayUI, stripUI)
                                              })
                 guard !Task.isCancelled, self.currentID == photoID, self.sourceRevision == requestIdentity.sourceRevision, !isIndigo || self.indigoModeVersion == modeVersion else {
                     RenderTelemetry.shared.recordStaleDrop()
                     return
                 }
                 switch r {
-                case .success(let pair?):
+                case .success(let triple?):
                     if requestIdentity.editRevision < self.lastPublishedEditRevision
                         || (!isDraft && !self.isCurrentPreviewRequest(requestIdentity)) {
                         RenderTelemetry.shared.recordStaleDrop()
                         return
                     }
-                    self.result = pair.0
+                    self.preWatermarkResult = triple.0
+                    self.result = triple.1
                     self.renderVersion += 1
                     self.lastPublishedQuality = targetQuality
                     self.lastPublishedEditRevision = requestIdentity.editRevision
@@ -2847,7 +2951,7 @@ final class EditorModel {
                     if self.adjustmentPending || self.editRevision != requestIdentity.editRevision || self.look != rawLook { return }
                     self.adjustmentPending = false
                     self.message = nil
-                    if let strip = pair.1 { self.publishPreview(strip) }
+                    if let strip = triple.2 { self.publishPreview(strip) }
                     self.isRendering = false
                     if elapsed >= 0.25 { self.setRenderReady(duration: elapsed) }
                     else if self.renderStatus == .rendering { self.renderStatus = .idle }
@@ -2866,6 +2970,107 @@ final class EditorModel {
                     self.setRenderError(text)
                 }
             }
+        }
+    }
+
+    // MARK: Watermark / Framing
+
+    func watermarkInfo(for photo: Photo, index: Int, film: FilmEntry? = nil) -> WatermarkInfo {
+        let resolvedFilm = film ?? runtime?.films.first(where: { $0.id == photo.filmID })
+        return WatermarkInfo(
+            properties: photo.source.properties,
+            film: resolvedFilm?.name ?? "",
+            category: resolvedFilm?.category ?? "",
+            strength: photo.look.strength,
+            number: index + 1,
+            fallbackDate: photo.added
+        )
+    }
+
+    func setWatermark(_ wm: Watermark?) {
+        guard look.watermark != wm else { return }
+        look.watermark = wm
+    }
+
+    func updateWatermark(_ mutate: (inout Watermark) -> Void) {
+        var next = look.watermark ?? Watermark()
+        mutate(&next)
+        look.watermark = next
+    }
+
+    func applyWatermarkToCurrentPreview() {
+        guard let base = preWatermarkResult, let photo = currentPhoto, let photoID = currentID else {
+            scheduleRender(interactive: true)
+            return
+        }
+        let wm = isCompositionMode ? nil : look.watermark
+        watermarkTask?.cancel()
+        guard let wm else {
+            result = base
+            renderVersion += 1
+            return
+        }
+        let info = watermarkInfo(for: photo, index: currentIndex ?? 0, film: selectedFilm)
+        let expectedEdit = editRevision
+        watermarkTask = Task { [weak self] in
+            let composed: UIImage = await Task.detached(priority: .userInitiated) {
+                Watermarker.apply(base, wm: wm, info: info)
+            }.value
+            guard !Task.isCancelled, let self, self.currentID == photoID, self.editRevision == expectedEdit else { return }
+            self.result = composed
+            self.renderVersion += 1
+        }
+    }
+
+    func applyWatermarkToAllPhotos() {
+        guard let id = currentID else { return }
+        syncAll(from: id, modules: .watermark)
+    }
+
+    func refreshWatermarkStyleThumbs(force: Bool = false) {
+        guard let photo = currentPhoto, let photoID = currentID else { return }
+        if !force && watermarkThumbsPhotoToken == photoToken && watermarkStyleThumbs.count >= WatermarkStyle.allCases.count {
+            return
+        }
+        let baseCG: CGImage? = preWatermarkResult?.cgImage
+            ?? photo.stripImage?.cgImage
+            ?? photo.originalThumb?.cgImage
+            ?? photo.thumb?.cgImage()
+        guard let srcCG = baseCG else { return }
+        let token = photoToken
+        let info = watermarkInfo(for: photo, index: currentIndex ?? 0, film: selectedFilm)
+        let currentWM = look.watermark
+        watermarkThumbsTask?.cancel()
+        watermarkThumbsPhotoToken = token
+        watermarkThumbsTask = Task { [weak self] in
+            let rendered: [WatermarkStyle: UIImage] = await Task.detached(priority: .utility) {
+                let maxSide = 220.0
+                let sw = Double(srcCG.width), sh = Double(srcCG.height)
+                let scale = min(1.0, maxSide / max(1.0, max(sw, sh)))
+                let tw = max(1, Int((sw * scale).rounded())), th = max(1, Int((sh * scale).rounded()))
+                let thumbCG: CGImage
+                if scale < 0.99,
+                   let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                   let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                    ctx.interpolationQuality = .high
+                    ctx.draw(srcCG, in: CGRect(x: 0, y: 0, width: tw, height: th))
+                    thumbCG = ctx.makeImage() ?? srcCG
+                } else {
+                    thumbCG = srcCG
+                }
+                var out: [WatermarkStyle: UIImage] = [:]
+                for style in WatermarkStyle.allCases {
+                    if Task.isCancelled { break }
+                    var sample = currentWM ?? Watermark(style: style)
+                    sample.selectStyle(style)
+                    if let cg = Watermarker.apply(thumbCG, wm: sample, info: info, p3: false, tenBit: false) {
+                        out[style] = UIImage(cgImage: cg, scale: 1, orientation: .up)
+                    }
+                }
+                return out
+            }.value
+            guard !Task.isCancelled, let self, self.currentID == photoID, self.photoToken == token else { return }
+            self.watermarkStyleThumbs = rendered
         }
     }
 
@@ -3118,8 +3323,8 @@ final class EditorModel {
                                 } else {
                                     sized = rendered
                                 }
-                                let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
-                                let framed = Encoder.watermarked(sized, style: options.style, info: info, orientation: options.orientation)
+                                let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1, fallbackDate: photo.added)
+                                let framed = Encoder.watermarked(sized, wm: photo.look.watermark, info: info)
                                 try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties, stripGPS: options.stripGPS)
                             }
                             return url
@@ -3146,8 +3351,8 @@ final class EditorModel {
                                         finish: { (rendered: PixelBuffer) -> URL in
                     let url = FileManager.default.temporaryDirectory.appendingPathComponent("cxo-export-\(base)-\(stamp)-\(n).\(options.format.fileExtension)")
                     try autoreleasepool {
-                        let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1)
-                        let framed = Encoder.watermarked(rendered, style: options.style, info: info, orientation: options.orientation)
+                        let info = WatermarkInfo(properties: source.properties, film: film.name, category: film.category, strength: photo.look.strength, number: n + 1, fallbackDate: photo.added)
+                        let framed = Encoder.watermarked(rendered, wm: photo.look.watermark, info: info)
                         try Encoder.encode(framed, to: url, format: options.format, quality: options.quality, properties: source.properties, stripGPS: options.stripGPS)
                     }
                     return url
@@ -3193,15 +3398,15 @@ final class EditorModel {
         guard let runtime else { return nil }
         switch mode {
         case .single:
-            guard let i = currentIndex, let cg = result?.cgImage,
+            guard let i = currentIndex, let cg = (preWatermarkResult ?? result)?.cgImage,
                   photos[i].ready, let film = runtime.films.first(where: { $0.id == photos[i].filmID }) else { return nil }
             let info = WatermarkInfo(properties: photos[i].source.properties, film: film.name, category: film.category,
-                                     strength: photos[i].look.strength, number: i + 1)
-            let style = options.style, orientation = options.orientation
+                                     strength: photos[i].look.strength, number: i + 1, fallbackDate: photos[i].added)
+            let wm = photos[i].look.watermark
             return await Task.detached(priority: .utility) { () -> UIImage? in
                 guard var buffer = PixelBuffer.from(cgImage: cg) else { return nil }
                 if let small = buffer.downscaled(maxEdge: 1400) { buffer = small }
-                return Encoder.watermarked(buffer, style: style, info: info, orientation: orientation).uiImage()
+                return Encoder.watermarked(buffer, wm: wm, info: info).uiImage()
             }.value
         case .sheet:
             var frames: [(buffer: PixelBuffer, name: String, category: String, params: String, vertical: Bool, crop: SheetCrop)] = []
@@ -3347,6 +3552,53 @@ final class EditorModel {
         } catch {
             exportStatus = ExportStatus(text: "存入相册失败：\(error.localizedDescription)", ok: false)
             UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+    }
+
+    // MARK: Super-Resolution Patch Sample
+
+    func srSample(
+        center: CGPoint,
+        scale: SuperResScale,
+        progress: (@MainActor (Double) -> Void)? = nil,
+        completion: @escaping @MainActor (UIImage?, UIImage?, CGSize?, String?, String?) -> Void
+    ) {
+        guard let srcCG = (preWatermarkResult ?? result ?? original)?.cgImage else {
+            completion(nil, nil, nil, nil, "当前照片预览尚未就绪")
+            return
+        }
+        let detail = look.superRes.detail
+        let imgW = srcCG.width
+        let imgH = srcCG.height
+        let patchSide = min(384, min(imgW, imgH))
+        let regionFrac = CGSize(
+            width: CGFloat(patchSide) / CGFloat(max(1, imgW)),
+            height: CGFloat(patchSide) / CGFloat(max(1, imgH))
+        )
+        Task.detached(priority: .userInitiated) {
+            do {
+                let out = try SuperRes.upscalePatch(
+                    sourceCGImage: srcCG,
+                    center: center,
+                    scale: scale,
+                    detail: detail,
+                    progress: { p in
+                        if let progress {
+                            Task { @MainActor in progress(p) }
+                        }
+                    }
+                )
+                let baseUI = UIImage(cgImage: out.base, scale: 1, orientation: .up)
+                let srUI = UIImage(cgImage: out.sr, scale: 1, orientation: .up)
+                await MainActor.run {
+                    completion(baseUI, srUI, regionFrac, out.modelName, nil)
+                }
+            } catch {
+                let msg = error.localizedDescription
+                await MainActor.run {
+                    completion(nil, nil, nil, nil, msg)
+                }
+            }
         }
     }
 

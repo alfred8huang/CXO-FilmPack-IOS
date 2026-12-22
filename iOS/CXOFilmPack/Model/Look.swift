@@ -129,7 +129,9 @@ struct PortraitConfig: Equatable, Codable, Sendable {
     var smooth: Float = 0            // 0...1 neutral-gray or frequency-separation skin smoothing
     var texture: Float = 0.65        // 0...1 pore/micro-texture preservation (default 65% prevents plastic look)
     var skinTone: Float = 0          // -1...1 skin tone brightening & evening
-    var skinEven: Float = 0          // 0...1 chromatic skin evening (reduces local redness/yellowness drift)
+    var skinEven: Float = 0          // 0...1 Oklch hue evening (reduces local redness/yellowness drift)
+    var skinSatEven: Float = 0       // 0...1 Oklch chroma/saturation evening (reduces uneven blotchy saturation)
+    var skinShadowLift: Float = 0    // 0...1 gentle low-frequency shadow softening on skin (preserves pores/structure)
     var skinRosy: Float = 0          // 0...1 healthy natural rosy glow
 
     // ③ 面部自动重塑 & 眼牙气色 (Pass 3)
@@ -151,7 +153,7 @@ struct PortraitConfig: Equatable, Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case enabled
         case acne, freckles, deShine, wrinkles, blemishSpots, darkCircles, smileLines
-        case smoothMode, smooth, texture, skinTone, skinEven, skinRosy
+        case smoothMode, smooth, texture, skinTone, skinEven, skinSatEven, skinShadowLift, skinRosy
         case faceSlim, vFace, cheekboneSlim, eyeEnlarge, eyeBrighten, teethWhiten, lipTint
         case bodySlim, waistSlim, legLengthen, headShrink, limbSlim
     }
@@ -170,6 +172,8 @@ struct PortraitConfig: Equatable, Codable, Sendable {
         texture: Float = 0.65,
         skinTone: Float = 0,
         skinEven: Float = 0,
+        skinSatEven: Float = 0,
+        skinShadowLift: Float = 0,
         skinRosy: Float = 0,
         faceSlim: Float = 0,
         vFace: Float = 0,
@@ -197,6 +201,8 @@ struct PortraitConfig: Equatable, Codable, Sendable {
         self.texture = texture
         self.skinTone = skinTone
         self.skinEven = skinEven
+        self.skinSatEven = skinSatEven
+        self.skinShadowLift = skinShadowLift
         self.skinRosy = skinRosy
         self.faceSlim = faceSlim
         self.vFace = vFace
@@ -229,6 +235,8 @@ struct PortraitConfig: Equatable, Codable, Sendable {
         texture = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .texture) ?? 0.65))
         skinTone = min(1, max(-1, try c.decodeIfPresent(Float.self, forKey: .skinTone) ?? 0))
         skinEven = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinEven) ?? 0))
+        skinSatEven = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinSatEven) ?? 0))
+        skinShadowLift = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinShadowLift) ?? 0))
         skinRosy = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .skinRosy) ?? 0))
 
         faceSlim = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .faceSlim) ?? 0))
@@ -252,7 +260,8 @@ struct PortraitConfig: Equatable, Codable, Sendable {
     }
 
     var hasSkinWork: Bool {
-        smooth > 0.0001 || abs(skinTone) > 0.0001 || skinEven > 0.0001 || skinRosy > 0.0001
+        smooth > 0.0001 || abs(skinTone) > 0.0001 || skinEven > 0.0001 ||
+        skinSatEven > 0.0001 || skinShadowLift > 0.0001 || skinRosy > 0.0001
     }
 
     var hasFaceReshapeWork: Bool {
@@ -310,6 +319,8 @@ struct PortraitConfig: Equatable, Codable, Sendable {
         texture = 0.65
         skinTone = 0
         skinEven = 0
+        skinSatEven = 0
+        skinShadowLift = 0
         skinRosy = 0
     }
 
@@ -523,30 +534,80 @@ struct BokehConfig: Equatable, Codable, Sendable {
     }
 }
 
-/// Optional external Real-ESRGAN 2× AI Super-Resolution parameters (export-only, 50MP cap).
-struct SuperResConfig: Equatable, Codable, Sendable {
-    var enabled: Bool = false
-    var detail: Float = 0.75   // 0...1 blend between Lanczos upscale and AI detail (default 75%)
+/// Export super-resolution target scale (Off / 2× / 4×).
+enum SuperResScale: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case off = 0
+    case x2 = 2
+    case x4 = 4
 
-    enum CodingKeys: String, CodingKey {
-        case enabled, detail
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: "关闭"
+        case .x2: "2×"
+        case .x4: "4×"
+        }
     }
 
-    init(enabled: Bool = false, detail: Float = 0.75) {
-        self.enabled = enabled
+    var title: String { label }
+
+    var factor: Int { rawValue }
+}
+
+/// PurePhoto-SPAN 16-bit Display P3 AI Super-Resolution parameters (export-only, 50MP cap).
+struct SuperResConfig: Equatable, Codable, Sendable {
+    var scale: SuperResScale = .off
+    var detail: Float = 0.75   // 0...1 linear luminance detail transfer strength (default 75%)
+
+    /// Backward-compatible toggle accessor (false = .off, true = .x2 if currently off).
+    var enabled: Bool {
+        get { scale != .off }
+        set {
+            if newValue {
+                if scale == .off { scale = .x2 }
+            } else {
+                scale = .off
+            }
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scale, enabled, detail
+    }
+
+    init(scale: SuperResScale = .off, detail: Float = 0.75) {
+        self.scale = scale
+        self.detail = detail
+    }
+
+    init(enabled: Bool, detail: Float = 0.75) {
+        self.scale = enabled ? .x2 : .off
         self.detail = detail
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        if let decodedScale = try c.decodeIfPresent(SuperResScale.self, forKey: .scale) {
+            scale = decodedScale
+        } else {
+            let legacyEnabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            scale = legacyEnabled ? .x2 : .off
+        }
         detail = min(1, max(0, try c.decodeIfPresent(Float.self, forKey: .detail) ?? 0.75))
     }
 
-    var isActive: Bool { enabled }
+    func encode(to encoder: Swift.Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(scale, forKey: .scale)
+        try c.encode(scale != .off, forKey: .enabled)
+        try c.encode(detail, forKey: .detail)
+    }
+
+    var isActive: Bool { scale != .off }
 
     var hasChanges: Bool {
-        enabled || abs(detail - 0.75) > 0.001
+        scale != .off || abs(detail - 0.75) > 0.001
     }
 }
 
@@ -584,13 +645,14 @@ struct Look: Equatable, Codable {
     var portrait = PortraitConfig()
     var bokeh = BokehConfig()
     var superRes = SuperResConfig()
+    var watermark: Watermark? = nil
 
     enum CodingKeys: String, CodingKey {
         case strength, lightOn, colorOn, edgeOn, grainOn, grainID, grainIntensity, grainFormat, grainSize, grainSeed
         case exposure, brightness, contrast, highlights, shadows, whites, blacks
         case temperature, tint, hue, saturation, vibrance, curve
         case edgeID, edgeIntensity, edgePosition, edgeSeed
-        case denoise, perspective, portrait, bokeh, superRes
+        case denoise, perspective, portrait, bokeh, superRes, watermark
     }
 
     init() {}
@@ -629,6 +691,7 @@ struct Look: Equatable, Codable {
         portrait = try c.decodeIfPresent(PortraitConfig.self, forKey: .portrait) ?? PortraitConfig()
         bokeh = try c.decodeIfPresent(BokehConfig.self, forKey: .bokeh) ?? BokehConfig()
         superRes = try c.decodeIfPresent(SuperResConfig.self, forKey: .superRes) ?? SuperResConfig()
+        watermark = try c.decodeIfPresent(Watermark.self, forKey: .watermark)
     }
 
     mutating func resetLight() {
@@ -678,6 +741,9 @@ struct Look: Equatable, Codable {
     mutating func resetSuperRes() {
         superRes = SuperResConfig()
     }
+    mutating func resetWatermark() {
+        watermark = nil
+    }
     mutating func resetAdjustments() {
         lightOn = true
         colorOn = true
@@ -721,6 +787,9 @@ struct Look: Equatable, Codable {
     }
     var hasSuperResChanges: Bool {
         superRes.hasChanges
+    }
+    var hasWatermarkChanges: Bool {
+        watermark != nil
     }
     var hasAnyAdjustChanges: Bool {
         hasLightChanges || hasColorChanges || hasCurveChanges || hasEdgeChanges
@@ -767,6 +836,9 @@ struct Look: Equatable, Codable {
             bokeh = source.bokeh
             superRes = source.superRes
         }
+        if modules.contains(.watermark) {
+            watermark = source.watermark
+        }
     }
 }
 
@@ -776,7 +848,8 @@ struct CopyModules: OptionSet, Equatable {
     static let film = CopyModules(rawValue: 1 << 0)
     static let grain = CopyModules(rawValue: 1 << 1)
     static let adjustAndEdge = CopyModules(rawValue: 1 << 2)
-    static let all: CopyModules = [.film, .grain, .adjustAndEdge]
+    static let watermark = CopyModules(rawValue: 1 << 3)
+    static let all: CopyModules = [.film, .grain, .adjustAndEdge, .watermark]
 
     var label: String {
         if self == .all { return "全部设置" }
@@ -784,6 +857,7 @@ struct CopyModules: OptionSet, Equatable {
         if contains(.film) { parts.append("胶片与强度") }
         if contains(.grain) { parts.append("颗粒") }
         if contains(.adjustAndEdge) { parts.append("调色与边缘") }
+        if contains(.watermark) { parts.append("装裱") }
         return parts.joined(separator: "、")
     }
 }
@@ -805,24 +879,6 @@ enum OutputFormat: String, CaseIterable, Identifiable, Codable {
     case jpeg = "JPEG", tiff = "TIFF"
     var id: String { rawValue }
     var fileExtension: String { self == .jpeg ? "jpg" : "tif" }
-}
-
-/// Watermark drawn on an exported photo.
-enum WatermarkStyle: String, CaseIterable, Identifiable, Codable {
-    case none = "无", film135 = "胶片 135", film120 = "中画幅扫描", infoBar = "参数信息条"
-    case dateStamp = "日期戳", print = "相纸白边", cornerTag = "角标"
-    var id: String { rawValue }
-    var symbol: String {
-        switch self {
-        case .none: "nosign"
-        case .film135: "film"
-        case .film120: "film.stack"
-        case .infoBar: "rectangle.bottomthird.inset.filled"
-        case .dateStamp: "calendar"
-        case .print: "photo.on.rectangle"
-        case .cornerTag: "tag"
-        }
-    }
 }
 
 enum ExportMode: Hashable { case single, sheet }
@@ -851,8 +907,6 @@ struct ExportOptions: Equatable, Codable {
     var sheetFormat: SheetFormat = .f135
     var sheetColumns = 4
     var sheetVertical = false          // strips run top-to-bottom (portrait sheet)
-    var style: WatermarkStyle = .none
-    var orientation: StripOrientation = .auto
     var format: OutputFormat = .jpeg
     var quality = 98
     var maxEdge = 0                    // 0 = original size
@@ -865,8 +919,6 @@ struct ExportOptions: Equatable, Codable {
         sheetFormat = try c.decodeIfPresent(SheetFormat.self, forKey: .sheetFormat) ?? .f135
         sheetColumns = try c.decodeIfPresent(Int.self, forKey: .sheetColumns) ?? 4
         sheetVertical = try c.decodeIfPresent(Bool.self, forKey: .sheetVertical) ?? false
-        style = try c.decodeIfPresent(WatermarkStyle.self, forKey: .style) ?? .none
-        orientation = try c.decodeIfPresent(StripOrientation.self, forKey: .orientation) ?? .auto
         format = try c.decodeIfPresent(OutputFormat.self, forKey: .format) ?? .jpeg
         quality = try c.decodeIfPresent(Int.self, forKey: .quality) ?? 98
         maxEdge = try c.decodeIfPresent(Int.self, forKey: .maxEdge) ?? 0

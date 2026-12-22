@@ -11,6 +11,7 @@ enum PhoneModule: String, CaseIterable, Identifiable {
     case adjust = "影调"
     case portrait = "人像"
     case optics = "光学"
+    case framing = "装裱"
 
     var id: String { rawValue }
     var icon: String {
@@ -19,6 +20,7 @@ enum PhoneModule: String, CaseIterable, Identifiable {
         case .adjust: "slider.horizontal.3"
         case .portrait: "face.smiling"
         case .optics: "camera.aperture"
+        case .framing: "photo.artframe"
         }
     }
 }
@@ -101,9 +103,19 @@ struct RenderStatusBar: View {
         case .idle:
             EmptyView()
         case .rendering:
-            HStack(spacing: 6) {
+            let label = model.renderStageLabel.isEmpty ? "正在渲染…" : model.renderStageLabel
+            HStack(spacing: 7) {
                 ProgressView().controlSize(.mini)
-                Text("正在渲染…").font(.caption2.weight(.medium))
+                Text(label)
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                if let fraction = model.renderStageFraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .tint(Color.accentColor)
+                        .frame(width: 54)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
@@ -150,6 +162,7 @@ struct RenderStatusBar: View {
 /// Docked dual-tier iPhone workbench replacing the half-screen editing sheets.
 struct PhoneWorkbench: View {
     @Environment(EditorModel.self) private var model
+    @Environment(\.phoneSliderFocus) private var sliderFocus
     @Binding var activeModule: PhoneModule?
     @State private var filmTab: FilmSubTab = .film
     @State private var opticsTab: OpticsSubTab = .bokeh
@@ -160,6 +173,9 @@ struct PhoneWorkbench: View {
     @State private var confirmResetAll = false
     @State private var showDenoiseSigma = false
     @State private var showModelImporter = false
+    @State private var showSRCompare = false
+
+    private var isSliding: Bool { sliderFocus?.isActive == true }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -168,25 +184,40 @@ struct PhoneWorkbench: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             mainModuleBar
+                .hideWhileSliding(isSliding)
         }
         .animation(.smooth(duration: 0.22), value: activeModule)
         .animation(.smooth(duration: 0.2), value: activeAdjustTab)
         .onChange(of: activeModule) { _, newValue in
+            sliderFocus?.activeID = nil
             model.isBokehFocusTapActive = (newValue == .optics && opticsTab == .bokeh)
             if newValue != .portrait { model.isBlemishSpotTapActive = false }
         }
+        .onChange(of: filmTab) { _, _ in
+            sliderFocus?.activeID = nil
+        }
         .onChange(of: opticsTab) { _, newTab in
+            sliderFocus?.activeID = nil
             model.isBokehFocusTapActive = (activeModule == .optics && newTab == .bokeh)
         }
+        .onChange(of: activeAdjustTab) { _, _ in
+            sliderFocus?.activeID = nil
+        }
         .onChange(of: portraitTab) { _, newTab in
+            sliderFocus?.activeID = nil
             if newTab != .blemish { model.isBlemishSpotTapActive = false }
         }
         .onAppear {
             model.isBokehFocusTapActive = (activeModule == .optics && opticsTab == .bokeh)
         }
         .onDisappear {
+            sliderFocus?.activeID = nil
             model.isBokehFocusTapActive = false
             model.isBlemishSpotTapActive = false
+        }
+        .sheet(isPresented: $showSRCompare) {
+            SRCompareView()
+                .environment(model)
         }
         .fileImporter(
             isPresented: $showModelImporter,
@@ -213,7 +244,7 @@ struct PhoneWorkbench: View {
         }
     }
 
-    // MARK: - Bottom Fixed Module Bar (6 modules + dedicated Composition entry, >=44pt HIG targets)
+    // MARK: - Bottom Fixed Module Bar (5 balanced modules: 胶片 · 影调 · 人像 · 光学 · 装裱)
 
     private var mainModuleBar: some View {
         GlassGroup(spacing: 4) {
@@ -260,36 +291,6 @@ struct PhoneWorkbench: View {
                         tint: selected ? Color.accentColor : nil
                     )
                 }
-
-                // Dedicated Composition Mode (full-screen crop + perspective)
-                Button {
-                    activeModule = nil
-                    model.enterCompositionMode()
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "crop.rotate")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("构图")
-                            .font(.caption2.weight(.medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(Color.primary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .overlay(alignment: .topTrailing) {
-                        if model.look.hasPerspectiveChanges {
-                            Circle()
-                                .fill(warmGoldDot)
-                                .frame(width: 5, height: 5)
-                                .padding(.top, 6)
-                                .padding(.trailing, 6)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .glass(in: Capsule(), interactive: true)
             }
         }
     }
@@ -304,6 +305,8 @@ struct PhoneWorkbench: View {
             model.look.hasPortraitChanges
         case .optics:
             model.look.hasBokehChanges || model.look.hasDenoiseChanges || model.look.hasSuperResChanges
+        case .framing:
+            model.look.hasWatermarkChanges
         }
     }
 
@@ -324,6 +327,7 @@ struct PhoneWorkbench: View {
                         }
                     }
             )
+            .hideWhileSliding(isSliding)
     }
 
     // MARK: - Inline Module Panels
@@ -339,6 +343,8 @@ struct PhoneWorkbench: View {
             portraitInlinePanel
         case .optics:
             opticsInlinePanel
+        case .framing:
+            CXOWatermarkPanel(isPadSidebar: false, onCollapse: { activeModule = nil })
         }
     }
 
@@ -417,6 +423,7 @@ struct PhoneWorkbench: View {
                 .glass(in: Capsule(), interactive: true)
                 .disabled(!portraitCurrentGroupHasChanges)
             }
+            .hideWhileSliding(isSliding)
 
             // 4-Section 44pt Liquid Glass Segmented Pills: 祛瑕 / 磨皮肤色 / 面部 / 瘦身
             GlassGroup(spacing: 6) {
@@ -438,6 +445,7 @@ struct PhoneWorkbench: View {
                     }
                 }
             }
+            .hideWhileSliding(isSliding)
 
             // Contextual detection notices
             if model.look.portrait.enabled && portraitTab != .body && model.currentPortraitFaceCount == 0 {
@@ -453,6 +461,7 @@ struct PhoneWorkbench: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .hideWhileSliding(isSliding)
             }
 
             if model.look.portrait.enabled && portraitTab == .body && model.currentPortraitBodyCount == 0 {
@@ -468,6 +477,7 @@ struct PhoneWorkbench: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .hideWhileSliding(isSliding)
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -487,6 +497,7 @@ struct PhoneWorkbench: View {
                             .padding(.vertical, 4)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .hideWhileSliding(isSliding)
                         }
                         CompactParamSlider(
                             title: "自动祛痘",
@@ -587,6 +598,7 @@ struct PhoneWorkbench: View {
                             .disabled(model.look.portrait.blemishSpots.isEmpty)
                         }
                         .padding(.top, 2)
+                        .hideWhileSliding(isSliding)
 
                     case .skin:
                         // Neutral Gray vs Frequency Separation 44pt mode toggle
@@ -610,6 +622,7 @@ struct PhoneWorkbench: View {
                             }
                         }
                         .padding(.bottom, 2)
+                        .hideWhileSliding(isSliding)
 
                         CompactParamSlider(
                             title: "磨皮强度",
@@ -633,8 +646,22 @@ struct PhoneWorkbench: View {
                             onModify: enablePortrait
                         )
                         CompactParamSlider(
-                            title: "肤色统一",
+                            title: "统一色相",
                             value: model.floatBinding(\.portrait.skinEven),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "统一饱和度",
+                            value: model.floatBinding(\.portrait.skinSatEven),
+                            range: 0...1, step: 0.01, defaultValue: 0,
+                            format: { "\(Int(($0 * 100).rounded()))%" },
+                            onModify: enablePortrait
+                        )
+                        CompactParamSlider(
+                            title: "柔化阴影",
+                            value: model.floatBinding(\.portrait.skinShadowLift),
                             range: 0...1, step: 0.01, defaultValue: 0,
                             format: { "\(Int(($0 * 100).rounded()))%" },
                             onModify: enablePortrait
@@ -742,7 +769,12 @@ struct PhoneWorkbench: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background {
+            Color.clear
+                .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .opacity(isSliding ? 0 : 1)
+                .animation(.easeOut(duration: 0.16), value: isSliding)
+        }
     }
 
     // MARK: Optics Inline Panel (Optical Bokeh | AI Denoise | AI SuperRes)
@@ -788,6 +820,7 @@ struct PhoneWorkbench: View {
                     }
                 }
             }
+            .hideWhileSliding(isSliding)
 
             switch opticsTab {
             case .bokeh:
@@ -800,7 +833,12 @@ struct PhoneWorkbench: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background {
+            Color.clear
+                .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .opacity(isSliding ? 0 : 1)
+                .animation(.easeOut(duration: 0.16), value: isSliding)
+        }
     }
 
     // MARK: Optical Lens Bokeh Content
@@ -853,6 +891,7 @@ struct PhoneWorkbench: View {
                     model.look.resetBokeh()
                 }
             }
+            .hideWhileSliding(isSliding)
 
             // Lens profile selector strip
             ScrollView(.horizontal, showsIndicators: false) {
@@ -881,60 +920,64 @@ struct PhoneWorkbench: View {
                     }
                 }
             }
+            .hideWhileSliding(isSliding)
 
             if !model.isDepthModelAvailable && model.currentDepthSource != .hardwareDisparity {
-                if let depthSpec = model.depthModelSpec, model.downloadingModelID == depthSpec.id {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: model.modelDownloadProgress)
-                        HStack {
-                            Text(model.modelDownloadDetail.isEmpty ? "正在下载深度模型…" : model.modelDownloadDetail)
-                                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                            Spacer()
-                            Button("取消") { model.cancelModelDownload() }
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                } else {
-                    HStack(spacing: 6) {
-                        Text("人像分割兜底 · 下载深度模型解锁完整景深")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer(minLength: 0)
-                        if let depthSpec = model.depthModelSpec, depthSpec.downloadURL != nil {
-                            Button {
-                                model.downloadModel(depthSpec)
-                            } label: {
-                                Text("一键下载")
+                Group {
+                    if let depthSpec = model.depthModelSpec, model.downloadingModelID == depthSpec.id {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: model.modelDownloadProgress)
+                            HStack {
+                                Text(model.modelDownloadDetail.isEmpty ? "正在下载深度模型…" : model.modelDownloadDetail)
+                                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                                Spacer()
+                                Button("取消") { model.cancelModelDownload() }
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Color.black)
-                                    .padding(.horizontal, 10)
-                                    .frame(minHeight: 32)
-                                    .background(Color.accentColor, in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("人像分割兜底 · 下载深度模型解锁完整景深")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Spacer(minLength: 0)
+                            if let depthSpec = model.depthModelSpec, depthSpec.downloadURL != nil {
+                                Button {
+                                    model.downloadModel(depthSpec)
+                                } label: {
+                                    Text("一键下载")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(Color.black)
+                                        .padding(.horizontal, 10)
+                                        .frame(minHeight: 32)
+                                        .background(Color.accentColor, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                            }
+                            Button {
+                                showModelImporter = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.accentColor.opacity(0.14), in: Circle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(model.downloadingModelID != nil || model.isImportingModel)
+                            .disabled(model.isImportingModel || model.downloadingModelID != nil)
                         }
-                        Button {
-                            showModelImporter = true
-                        } label: {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                                .frame(width: 32, height: 32)
-                                .background(Color.accentColor.opacity(0.14), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.isImportingModel || model.downloadingModelID != nil)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+                .hideWhileSliding(isSliding)
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -985,6 +1028,7 @@ struct PhoneWorkbench: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .hideWhileSliding(isSliding)
                 }
                 .padding(.vertical, 2)
             }
@@ -1169,6 +1213,7 @@ struct PhoneWorkbench: View {
                         model.showOriginal = $0
                     })
                 }
+                .hideWhileSliding(isSliding)
 
                 if model.look.denoise.enabled {
                     VStack(spacing: 6) {
@@ -1203,6 +1248,7 @@ struct PhoneWorkbench: View {
                                     ))
                                     .font(.caption)
                                     .controlSize(.mini)
+                                    .hideWhileSliding(isSliding)
 
                                     if model.look.denoise.sigma != nil {
                                         CompactParamSlider(
@@ -1231,6 +1277,7 @@ struct PhoneWorkbench: View {
                                         .monospacedDigit()
                                         .foregroundStyle(.secondary)
                                 }
+                                .hideWhileSliding(isSliding)
                             }
                             .tint(.secondary)
                         }
@@ -1244,30 +1291,21 @@ struct PhoneWorkbench: View {
 
     private var superResInlineContent: some View {
         let installed = model.isSuperResModelAvailable
+        let requestedScale: SuperResScale = model.look.superRes.scale == .off ? .x2 : model.look.superRes.scale
         let plan: SuperResPlan? = model.currentPhoto.map { photo in
             let eff = model.estimatedPostCropSize(for: photo)
-            return SuperRes.plan(width: eff.width, height: eff.height)
+            return SuperRes.plan(width: eff.width, height: eff.height, requestedScale: requestedScale)
         }
         let bypassed = plan?.bypassedBecauseAlreadyHighRes ?? false
 
         return VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { installed && model.look.superRes.enabled },
-                    set: { newVal in
-                        guard installed else { return }
-                        model.look.superRes.enabled = newVal
-                    }
-                )) {
-                    Text("AI 超分").font(.subheadline.weight(.semibold))
-                }
-                .controlSize(.mini)
-                .disabled(!installed)
-                .fixedSize()
+                Text("AI 超分").font(.subheadline.weight(.semibold))
 
-                Text("导出时执行 AI 超分")
+                Text(installed ? model.activeSuperResModelName : "导出时执行")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(Color.white.opacity(0.07), in: Capsule())
@@ -1278,14 +1316,30 @@ struct PhoneWorkbench: View {
                     model.look.resetSuperRes()
                 }
             }
+            .hideWhileSliding(isSliding)
+
+            Picker("超分倍率", selection: Binding(
+                get: { installed ? model.look.superRes.scale : .off },
+                set: { newScale in
+                    guard installed else { return }
+                    model.look.superRes.scale = newScale
+                }
+            )) {
+                ForEach(SuperResScale.allCases) { scale in
+                    Text(scale.title).tag(scale)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!installed)
+            .hideWhileSliding(isSliding)
 
             if !installed {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("未检测到本地超分模型（sr_x2_512.mlpackage）", systemImage: "cube.transparent")
+                    Label("未检测到本地超分模型（优先 PurePhoto_SPAN_x4.mlpackage）", systemImage: "cube.transparent")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
 
-                    if let srSpec = model.superResModelSpec, srSpec.downloadURL != nil {
+                    if let srSpec = model.downloadableSuperResSpec {
                         if model.downloadingModelID == srSpec.id {
                             VStack(alignment: .leading, spacing: 4) {
                                 ProgressView(value: model.modelDownloadProgress)
@@ -1326,7 +1380,7 @@ struct PhoneWorkbench: View {
                             } else {
                                 Image(systemName: "square.and.arrow.down")
                             }
-                            Text(model.isImportingModel ? "正在导入模型…" : "或从本地文件导入（.mlpackage / .zip）")
+                            Text(model.isImportingModel ? "正在导入模型…" : "从本地导入 PurePhoto-SPAN / 超分模型（.mlpackage / .zip）")
                         }
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -1340,43 +1394,45 @@ struct PhoneWorkbench: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .hideWhileSliding(isSliding)
             } else {
                 if let plan {
-                    if bypassed {
-                        HStack(spacing: 6) {
-                            Image(systemName: "checkmark.seal")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                            Text("原图已达 5000 万像素以上，AI 超分已旁路")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        VStack(alignment: .leading, spacing: 3) {
+                    Group {
+                        if bypassed {
                             HStack(spacing: 6) {
-                                Text("预计输出")
-                                    .font(.caption2.weight(.medium))
+                                Image(systemName: "checkmark.seal")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Text("原图已达 5000 万像素以上，AI 超分已旁路")
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 Spacer(minLength: 0)
-                                Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight))
-                                    .font(.caption2.weight(.semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(model.look.superRes.enabled ? Color.accentColor : Color.primary)
                             }
-                            Text(plan.passes == 2
-                                 ? "极小裁切图自动 4× 串联超分 · 上限 5000 万像素"
-                                 : "Real-ESRGAN 2× 分块超分 · 上限 5000 万像素 · 颗粒原生合成")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("预计输出")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer(minLength: 0)
+                                    Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight, requestedScale: requestedScale))
+                                        .font(.caption2.weight(.semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(model.look.superRes.enabled ? Color.accentColor : Color.primary)
+                                }
+                                Text("16-bit Display P3 亮度细节迁移 · 上限 5000 万像素 · 颗粒原生合成")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    .hideWhileSliding(isSliding)
                 }
 
                 if model.look.superRes.enabled && !bypassed {
@@ -1389,6 +1445,22 @@ struct PhoneWorkbench: View {
                         format: { "\(Int(($0 * 100).rounded()))%" }
                     )
                 }
+
+                Button {
+                    showSRCompare = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.split.2x1")
+                        Text("局部对比（\(model.activeSuperResModelName)）")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.currentPhoto == nil)
+                .hideWhileSliding(isSliding)
             }
         }
     }
@@ -1462,6 +1534,7 @@ struct PhoneWorkbench: View {
                     }
                 }
             }
+            .hideWhileSliding(isSliding)
 
             switch filmTab {
             case .film:
@@ -1527,6 +1600,7 @@ struct PhoneWorkbench: View {
             .onChange(of: filmGroupMode) { _, _ in
                 filmFilter = "全部"
             }
+            .hideWhileSliding(isSliding)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -1556,33 +1630,37 @@ struct PhoneWorkbench: View {
                 .padding(.horizontal, 2)
                 .padding(.vertical, 2)
             }
+            .hideWhileSliding(isSliding)
 
-            if filteredFilms.isEmpty {
-                Text(filmFilter == "收藏" ? "点右上角星标或长按卡片可收藏胶片" : "暂无胶片")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(height: 108)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(alignment: .top, spacing: 8) {
-                            ForEach(filteredFilms) { film in
-                                FilmCard(film: film, showBrand: !hideBrandInCard)
-                                    .frame(width: 92)
-                                    .id(film.id)
+            Group {
+                if filteredFilms.isEmpty {
+                    Text(filmFilter == "收藏" ? "点右上角星标或长按卡片可收藏胶片" : "暂无胶片")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(height: 108)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: 8) {
+                                ForEach(filteredFilms) { film in
+                                    FilmCard(film: film, showBrand: !hideBrandInCard)
+                                        .frame(width: 92)
+                                        .id(film.id)
+                                }
                             }
+                            .padding(.horizontal, 2)
                         }
-                        .padding(.horizontal, 2)
-                    }
-                    .frame(height: hideBrandInCard ? 100 : 112)
-                    .onAppear {
-                        if let id = model.selectedFilm?.id { proxy.scrollTo(id, anchor: .center) }
-                    }
-                    .onChange(of: model.selectedFilm) { _, film in
-                        if let film { withAnimation { proxy.scrollTo(film.id, anchor: .center) } }
+                        .frame(height: hideBrandInCard ? 100 : 112)
+                        .onAppear {
+                            if let id = model.selectedFilm?.id { proxy.scrollTo(id, anchor: .center) }
+                        }
+                        .onChange(of: model.selectedFilm) { _, film in
+                            if let film { withAnimation { proxy.scrollTo(film.id, anchor: .center) } }
+                        }
                     }
                 }
             }
+            .hideWhileSliding(isSliding)
 
             CompactParamSlider(
                 title: "强度",
@@ -1600,7 +1678,12 @@ struct PhoneWorkbench: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 10)
-        .glass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background {
+            Color.clear
+                .glass(in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .opacity(isSliding ? 0 : 1)
+                .animation(.easeOut(duration: 0.16), value: isSliding)
+        }
     }
 
     // MARK: Grain Inline Content
@@ -1623,6 +1706,7 @@ struct PhoneWorkbench: View {
                     model.look.resetGrain()
                 }
             }
+            .hideWhileSliding(isSliding)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 8) {
@@ -1631,6 +1715,7 @@ struct PhoneWorkbench: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .hideWhileSliding(isSliding)
                     } else {
                         HStack {
                             Text("颗粒样式").font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -1648,6 +1733,7 @@ struct PhoneWorkbench: View {
                             .pickerStyle(.menu)
                             .labelsHidden()
                         }
+                        .hideWhileSliding(isSliding)
 
                         Picker("画幅", selection: Binding(
                             get: { model.look.grainFormat },
@@ -1661,6 +1747,7 @@ struct PhoneWorkbench: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .hideWhileSliding(isSliding)
 
                         CompactParamSlider(
                             title: "强度",
@@ -1695,6 +1782,7 @@ struct PhoneWorkbench: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                         }
+                        .hideWhileSliding(isSliding)
                     }
                 }
                 .padding(.vertical, 2)
@@ -1718,6 +1806,7 @@ struct PhoneWorkbench: View {
                     model.look.resetEdge()
                 }
             }
+            .hideWhileSliding(isSliding)
 
             ScrollView(.vertical, showsIndicators: false) {
                 edgeControlsBody
@@ -1737,6 +1826,7 @@ struct PhoneWorkbench: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             adjustSubBar
+                .hideWhileSliding(isSliding)
         }
     }
 
@@ -1764,10 +1854,12 @@ struct PhoneWorkbench: View {
                     resetGroup(tab)
                 }
             }
+            .hideWhileSliding(isSliding)
 
             if tab == .curve {
                 curveCapsules
                     .padding(.vertical, 4)
+                    .hideWhileSliding(isSliding)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 6) {
@@ -1785,7 +1877,12 @@ struct PhoneWorkbench: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxHeight: 210)
-        .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background {
+            Color.clear
+                .glass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .opacity(isSliding ? 0 : 1)
+                .animation(.easeOut(duration: 0.16), value: isSliding)
+        }
     }
 
     private var adjustSubBar: some View {
@@ -1956,6 +2053,7 @@ struct PhoneWorkbench: View {
                 .pickerStyle(.menu)
                 .labelsHidden()
             }
+            .hideWhileSliding(isSliding)
 
             if current != nil {
                 CompactParamSlider(
@@ -1979,6 +2077,7 @@ struct PhoneWorkbench: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .hideWhileSliding(isSliding)
                 }
 
                 HStack {
@@ -1994,6 +2093,7 @@ struct PhoneWorkbench: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+                .hideWhileSliding(isSliding)
             }
         }
     }

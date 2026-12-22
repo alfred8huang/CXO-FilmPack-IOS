@@ -4,6 +4,7 @@ import Metal
 import CryptoKit
 
 // Minimal stubs needed to link RenderTelemetry, MetalBufferCache, MetalOutput, DNGProfile standalone on macOS.
+enum RuntimeEnvironment { static let isLiveContainer = false }
 enum AppError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
@@ -597,6 +598,40 @@ do {
     assertEq(RenderTelemetry.shared.currentMemory().evictedButRetainedBytes, 0, "releasing retained buffer must drop evictedButRetainedBytes to 0")
     MetalBufferCache.shared.clearAll(resetPause: true)
     print("[PASS] Phase 4 tiered LRU cache, 24/6/16/48/64 MiB budgets & memory warning verified")
+}
+
+// Exercise the production resolver with a valid left face and a failed right sample.
+do {
+    let source = try String(contentsOf: coreDir.appendingPathComponent("PortraitRetouch.metal"), encoding: .utf8)
+    let probe = """
+
+    static_assert(sizeof(PortraitUniforms) == 144 && sizeof(PortraitFaceSkinAnchor) == 32, "portrait ABI");
+    static_assert(__builtin_offsetof(PortraitUniforms, faceAnchorCount) == 124, "anchor count offset");
+    constant PortraitFaceSkinAnchor testFaces[2] = {
+        {float4(0.6f, 0.1f, 0.7f, 1.f), float4(0.25f, 0.3f, 0.2f, 0.2f)},
+        {float4(0.f), float4(0.75f, 0.3f, 0.2f, 0.2f)}
+    };
+    kernel void probeAnchors(device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+        float2 uv = float2((i % 2) ? 0.75f : 0.25f, i < 2 ? 0.3f : 0.65f);
+        out[i] = resolveSkinAnchor(uv, testFaces, 2u, testFaces[0].refLch).w;
+    }
+    """
+    let lib = try device.makeLibrary(source: source + probe, options: nil)
+    let pipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: "probeAnchors")!)
+    let output = device.makeBuffer(length: 4 * MemoryLayout<Float>.stride, options: .storageModeShared)!
+    let command = device.makeCommandQueue()!.makeCommandBuffer()!
+    let encoder = command.makeComputeCommandEncoder()!
+    encoder.setComputePipelineState(pipeline)
+    encoder.setBuffer(output, offset: 0, index: 0)
+    let size = MTLSize(width: 4, height: 1, depth: 1)
+    encoder.dispatchThreads(size, threadsPerThreadgroup: size)
+    encoder.endEncoding()
+    command.commit()
+    command.waitUntilCompleted()
+    assertTrue(command.status == .completed, "Portrait anchor probe failed")
+    let flags = output.contents().assumingMemoryBound(to: Float.self)
+    assertEq(Array(UnsafeBufferPointer(start: flags, count: 4)), [1, 0, 1, 0], "Invalid face and neck must retain local fallback")
+    print("[PASS] Portrait anchor isolation and Metal layout")
 }
 
 // MARK: - Test 4: DNGProfile MaskSubArea + Indigo HDR/SDR Detection + IndigoRender.metal Compilation

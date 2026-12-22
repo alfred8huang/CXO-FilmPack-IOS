@@ -667,10 +667,28 @@ struct PortraitSection: View {
                         format: { String(format: "%+d", Int(($0 * 100).rounded())) }
                     )
                     ParamSlider(
-                        title: "肤色统一",
+                        title: "统一色相",
                         value: Binding(
                             get: { Double(model.look.portrait.skinEven) },
                             set: { model.look.portrait.skinEven = Float($0); enablePortrait() }
+                        ),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" }
+                    )
+                    ParamSlider(
+                        title: "统一饱和度",
+                        value: Binding(
+                            get: { Double(model.look.portrait.skinSatEven) },
+                            set: { model.look.portrait.skinSatEven = Float($0); enablePortrait() }
+                        ),
+                        range: 0...1, step: 0.01, defaultValue: 0,
+                        format: { "\(Int(($0 * 100).rounded()))%" }
+                    )
+                    ParamSlider(
+                        title: "柔化阴影",
+                        value: Binding(
+                            get: { Double(model.look.portrait.skinShadowLift) },
+                            set: { model.look.portrait.skinShadowLift = Float($0); enablePortrait() }
                         ),
                         range: 0...1, step: 0.01, defaultValue: 0,
                         format: { "\(Int(($0 * 100).rounded()))%" }
@@ -1079,15 +1097,20 @@ struct CompositionEntryCard: View {
     }
 }
 
-/// Optional external Real-ESRGAN 2× Super-Resolution inspector section (export-only, 50MP cap).
+/// Optional external PurePhoto-SPAN / Real-ESRGAN Super-Resolution inspector section (export-only, 50MP cap).
 struct SuperResSection: View {
     @Environment(EditorModel.self) private var model
     @State private var showModelImporter = false
+    @State private var showSRCompare = false
+
+    private var requestedScaleForPlan: SuperResScale {
+        model.look.superRes.scale == .off ? .x2 : model.look.superRes.scale
+    }
 
     private var predictedPlan: SuperResPlan? {
         guard let photo = model.currentPhoto else { return nil }
         let eff = model.estimatedPostCropSize(for: photo)
-        return SuperRes.plan(width: eff.width, height: eff.height)
+        return SuperRes.plan(width: eff.width, height: eff.height, requestedScale: requestedScaleForPlan)
     }
 
     var body: some View {
@@ -1098,21 +1121,12 @@ struct SuperResSection: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Toggle(isOn: Binding(
-                    get: { installed && model.look.superRes.enabled },
-                    set: { newVal in
-                        guard installed else { return }
-                        model.look.superRes.enabled = newVal
-                    }
-                )) {
-                    Text("AI 超分").font(.subheadline.weight(.semibold))
-                }
-                .disabled(!installed)
-                .fixedSize()
+                Text("AI 超分").font(.subheadline.weight(.semibold))
 
-                Text("导出时执行 AI 超分")
+                Text(installed ? model.activeSuperResModelName : "导出时执行")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.07), in: Capsule())
@@ -1128,13 +1142,27 @@ struct SuperResSection: View {
                 .disabled(!model.look.hasSuperResChanges)
             }
 
+            Picker("超分倍率", selection: Binding(
+                get: { installed ? model.look.superRes.scale : .off },
+                set: { newScale in
+                    guard installed else { return }
+                    model.look.superRes.scale = newScale
+                }
+            )) {
+                ForEach(SuperResScale.allCases) { scale in
+                    Text(scale.title).tag(scale)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(!installed)
+
             if !installed {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label("未安装外置 AI 超分模型（sr_x2_512.mlpackage）", systemImage: "cube.transparent")
+                    Label("未安装外置 AI 超分模型（优先 PurePhoto_SPAN_x4.mlpackage）", systemImage: "cube.transparent")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
 
-                    if let srSpec = model.superResModelSpec, srSpec.downloadURL != nil {
+                    if let srSpec = model.downloadableSuperResSpec {
                         if model.downloadingModelID == srSpec.id {
                             VStack(alignment: .leading, spacing: 4) {
                                 ProgressView(value: model.modelDownloadProgress)
@@ -1175,7 +1203,7 @@ struct SuperResSection: View {
                             } else {
                                 Image(systemName: "square.and.arrow.down")
                             }
-                            Text(model.isImportingModel ? "正在导入模型…" : "或从本地文件导入（.mlpackage / .zip）")
+                            Text(model.isImportingModel ? "正在导入模型…" : "从本地导入 PurePhoto-SPAN / 超分模型（.mlpackage / .zip）")
                         }
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -1209,14 +1237,12 @@ struct SuperResSection: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                                 Spacer(minLength: 0)
-                                Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight))
+                                Text(SuperRes.formattedSummary(width: plan.inputWidth, height: plan.inputHeight, requestedScale: requestedScaleForPlan))
                                     .font(.caption.weight(.semibold))
                                     .monospacedDigit()
                                     .foregroundStyle(model.look.superRes.enabled ? Color.accentColor : Color.primary)
                             }
-                            Text(plan.passes == 2
-                                 ? "小尺寸裁切图自动串联 4× 超分 · 上限 5000 万像素"
-                                 : "Real-ESRGAN 2× 分块超分 · 上限 5000 万像素 · 颗粒在超分后原生合成")
+                            Text("16-bit Display P3 亮度细节迁移 · 上限 5000 万像素 · 胶片颗粒在超分后原生合成")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1238,10 +1264,29 @@ struct SuperResSection: View {
                         format: { "\(Int(($0 * 100).rounded()))%" }
                     )
                 }
+
+                Button {
+                    showSRCompare = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "rectangle.split.2x1")
+                        Text("局部对比（\(model.activeSuperResModelName)）")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.currentPhoto == nil)
             }
         }
         .padding(12)
         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .sheet(isPresented: $showSRCompare) {
+            SRCompareView()
+                .environment(model)
+        }
         .fileImporter(
             isPresented: $showModelImporter,
             allowedContentTypes: modelImportContentTypes,
@@ -1272,41 +1317,6 @@ struct CustomizeView: View {
             ColorSection()
             GroupHeader("图形效果")
             EdgeView()
-            FrameSection()
-        }
-    }
-}
-
-/// Watermark / film-frame style, chosen like any other tool; the export page just renders it.
-struct FrameSection: View {
-    @Environment(EditorModel.self) private var model
-
-    var body: some View {
-        @Bindable var m = model
-        PanelSection(title: "边框 / 水印") {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
-                ForEach(WatermarkStyle.allCases) { style in
-                    let selected = m.exportOptions.style == style
-                    Button { m.exportOptions.style = style } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: style.symbol).font(.system(size: 18))
-                            Text(style.rawValue).font(.caption)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 56)
-                        .foregroundStyle(selected ? Color.accentColor : Color.primary)
-                        .background(selected ? Color.accentColor.opacity(0.15) : Color.white.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            if m.exportOptions.style == .film135 {
-                Picker("方向", selection: $m.exportOptions.orientation) {
-                    ForEach(StripOrientation.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            }
         }
     }
 }
@@ -1410,7 +1420,7 @@ struct ExportView: View {
     }
 
     private struct PreviewKey: Hashable {
-        let mode: ExportMode, style: WatermarkStyle, orientation: StripOrientation, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>, indigoMode: IndigoColorMode, renderVersion: Int
+        let mode: ExportMode, watermark: Watermark?, format: SheetFormat, columns: Int, vertical: Bool, perPhoto: [Bool], crops: [SheetCrop], photo: UUID?, count: Int, picked: Set<UUID>, indigoMode: IndigoColorMode, renderVersion: Int
     }
 
     @State private var encodedSummary: String?
@@ -1440,12 +1450,13 @@ struct ExportView: View {
             let superResActive = photo.look.superRes.enabled && model.isSuperResModelAvailable
             if superResActive {
                 let eff = model.estimatedPostCropSize(for: photo, maxEdge: 0)
-                let srPlan = SuperRes.plan(width: eff.width, height: eff.height)
+                let reqScale = photo.look.superRes.scale
+                let srPlan = SuperRes.plan(width: eff.width, height: eff.height, requestedScale: reqScale)
                 if srPlan.bypassedBecauseAlreadyHighRes {
                     Text("预计输出  \(dimensions((srPlan.outputWidth, srPlan.outputHeight)))")
                     Text("原图已达 5000 万像素以上，AI 超分已旁路。").foregroundStyle(.secondary)
                 } else {
-                    Text("预计输出  \(SuperRes.formattedSummary(width: srPlan.inputWidth, height: srPlan.inputHeight))")
+                    Text("预计输出  \(SuperRes.formattedSummary(width: srPlan.inputWidth, height: srPlan.inputHeight, requestedScale: reqScale))")
                         .foregroundStyle(Color.accentColor)
                 }
             } else {
@@ -1458,7 +1469,7 @@ struct ExportView: View {
                     Text("长边限制为 \(edge) px，需要全像素请选择「原尺寸」。").foregroundStyle(.orange)
                 }
             }
-            if photo.look.perspective.appliesGeometry || model.exportOptions.style != .none {
+            if photo.look.perspective.appliesGeometry || photo.look.watermark != nil {
                 Text("估算未计入透视裁切和边框。")
             }
             if !source.isRaw {
@@ -1478,14 +1489,14 @@ struct ExportView: View {
         } else {
             switch effectiveScope {
             case .current:
-                targetIDs = "\(model.currentID?.uuidString ?? "none"):\(model.selectedFilm?.id ?? ""):\(model.renderVersion)"
+                targetIDs = "\(model.currentID?.uuidString ?? "none"):\(model.selectedFilm?.id ?? ""):\(model.renderVersion):\(model.look.watermark?.hashValue ?? 0)"
             case .selected:
-                targetIDs = model.photos.filter { model.selection.contains($0.id) }.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
+                targetIDs = model.photos.filter { model.selection.contains($0.id) }.map { "\($0.id.uuidString):\($0.filmID):\($0.look.watermark?.hashValue ?? 0)" }.joined(separator: ",")
             case .all:
-                targetIDs = model.photos.map { "\($0.id.uuidString):\($0.filmID)" }.joined(separator: ",")
+                targetIDs = model.photos.map { "\($0.id.uuidString):\($0.filmID):\($0.look.watermark?.hashValue ?? 0)" }.joined(separator: ",")
             }
         }
-        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(model.indigoColorMode.rawValue)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.style.rawValue)|\(o.orientation.rawValue)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)|\(o.stripGPS)"
+        return "\(mode)|\(effectiveScope)|\(targetIDs)|\(model.indigoColorMode.rawValue)|\(o.format.rawValue)|\(o.quality)|\(o.maxEdge)|\(o.sheetFormat.rawValue)|\(o.sheetColumns)|\(o.sheetVertical)|\(o.stripGPS)"
     }
 
     var body: some View {
@@ -1516,7 +1527,7 @@ struct ExportView: View {
                 .presentationDetents([.large])
                 .interactiveDismissDisabled()      // dragging the photo must not pull the sheet down; use 完成
         }
-        .task(id: PreviewKey(mode: mode, style: o.style, orientation: o.orientation, format: o.sheetFormat, columns: o.sheetColumns, vertical: o.sheetVertical,
+        .task(id: PreviewKey(mode: mode, watermark: model.look.watermark, format: o.sheetFormat, columns: o.sheetColumns, vertical: o.sheetVertical,
                              perPhoto: model.photos.map(\.sheetVertical), crops: model.photos.map(\.sheetCrop), photo: model.currentID, count: model.photos.count, picked: model.selection, indigoMode: model.indigoColorMode, renderVersion: model.renderVersion)) {
             try? await Task.sleep(nanoseconds: 80_000_000)
             if Task.isCancelled { return }

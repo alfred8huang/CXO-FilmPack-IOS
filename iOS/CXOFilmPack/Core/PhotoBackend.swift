@@ -98,7 +98,7 @@ enum PhotoBackend {
     let anaTag = analysis.map {
       "\($0.analysisID.uuidString):\($0.personMask?.isAccurate == true ? 1 : 0):\($0.usedBiSeNet ? 1 : 0):\($0.faces.count):\($0.bodies.count)"
     } ?? "none"
-    return "on|a\(fBits(p.acne))|fr\(fBits(p.freckles))|ds\(fBits(p.deShine))|wr\(fBits(p.wrinkles))|sp[\(spots)]|dc\(fBits(p.darkCircles))|sl\(fBits(p.smileLines))|sm\(p.smoothMode.rawValue)|s\(fBits(p.smooth))|tx\(fBits(p.texture))|st\(fBits(p.skinTone))|se\(fBits(p.skinEven))|sr\(fBits(p.skinRosy))|fs\(fBits(p.faceSlim))|vf\(fBits(p.vFace))|cs\(fBits(p.cheekboneSlim))|ee\(fBits(p.eyeEnlarge))|eb\(fBits(p.eyeBrighten))|tw\(fBits(p.teethWhiten))|lt\(fBits(p.lipTint))|bs\(fBits(p.bodySlim))|ws\(fBits(p.waistSlim))|ll\(fBits(p.legLengthen))|hs\(fBits(p.headShrink))|ls\(fBits(p.limbSlim))|iq\(interactiveQuality ? 1 : 0)|an\(anaTag)"
+    return "on|a\(fBits(p.acne))|fr\(fBits(p.freckles))|ds\(fBits(p.deShine))|wr\(fBits(p.wrinkles))|sp[\(spots)]|dc\(fBits(p.darkCircles))|sl\(fBits(p.smileLines))|sm\(p.smoothMode.rawValue)|s\(fBits(p.smooth))|tx\(fBits(p.texture))|st\(fBits(p.skinTone))|se\(fBits(p.skinEven))|sse\(fBits(p.skinSatEven))|ssl\(fBits(p.skinShadowLift))|sr\(fBits(p.skinRosy))|fs\(fBits(p.faceSlim))|vf\(fBits(p.vFace))|cs\(fBits(p.cheekboneSlim))|ee\(fBits(p.eyeEnlarge))|eb\(fBits(p.eyeBrighten))|tw\(fBits(p.teethWhiten))|lt\(fBits(p.lipTint))|bs\(fBits(p.bodySlim))|ws\(fBits(p.waistSlim))|ll\(fBits(p.legLengthen))|hs\(fBits(p.headShrink))|ls\(fBits(p.limbSlim))|iq\(interactiveQuality ? 1 : 0)|an\(anaTag)"
   }
 
   // RAW film cores all finish with the same rational transfer. Undo it
@@ -364,9 +364,23 @@ enum PhotoBackend {
             }
           }
 
+          // Stage 2.5 (Export-only, uncropped RAW): PurePhoto-SPAN 16-bit linear SuperRes BEFORE film LUT & grain.
+          let ranPreFilmSR = superResActive && !geometry
+          if ranPreFilmSR {
+            f = try measureStage(.superRes, "PhotoStage.super_res") {
+              try SuperRes.apply(
+                f,
+                config: o.superRes,
+                isLinearSpace: true,
+                interactive: interactive,
+                progress: { try report("super_res", $0) }
+              )
+            }
+          }
+
           // Publish immutable Stage 1 RAW snapshot BEFORE in-place `hook.filmBand` mutates `f`.
           // 3-phase reserve -> snapshot -> commit evicts LRU BEFORE allocating `FrozenLinearFrame`.
-          if stageCacheActive, !ticket.isCancelled,
+          if stageCacheActive, !ticket.isCancelled, !ranPreFilmSR,
              shouldStoreCheckpoint(stage: .stage1PreFilm, frameBytes: f.byteCount),
              let s1Key = makeStage1Key(depth: resolvedDepth),
              let reservation = PipelineStageCache.shared.reserve(key: s1Key, byteCount: f.byteCount, expectedEpoch: cacheEpoch) {
@@ -378,22 +392,30 @@ enum PhotoBackend {
           }
         }
 
-        // Stage 3a: Film development.
+        // Stage 3a: Film development (uses `f.w` / `f.h`, seamlessly supporting pre-film SuperRes dimensions).
+        let fw = f.w
+        let fh = f.h
+        let filmBandRows = max(1, min(96, 262144 / max(1, fw)))
         try measureStage(.film, "PhotoStage.film") {
-          for top in stride(from: 0, to: h, by: band) {
-            try report("film", Double(top) / Double(h))
-            let n = min(band, h - top) * w
-            try hook.filmBand(buffer: f.data.advanced(by: top * w * 3), count: Int32(n))
-            if geometry { for i in top * w..<top * w + n { f[i] = transfer(f[i], inverse: true) } }
+          for top in stride(from: 0, to: fh, by: filmBandRows) {
+            try report("film", Double(top) / Double(fh))
+            let n = min(filmBandRows, fh - top) * fw
+            try hook.filmBand(buffer: f.data.advanced(by: top * fw * 3), count: Int32(n))
+            if geometry { for i in top * fw..<top * fw + n { f[i] = transfer(f[i], inverse: true) } }
           }
         }
       } else {
         // Display RGB path (Indigo Adobe SDR 16-bit sRGB + JPEG/HEIC/PNG).
-        // Stage 2: When Bokeh is active, linearize sRGB -> apply linear-light optical bokeh -> re-encode sRGB before film dev.
+        // Stage 2 / 2.5: When Bokeh or uncropped export SuperRes is active, linearize sRGB -> apply linear-light
+        // optical bokeh and/or PurePhoto-SPAN 16-bit linear SuperRes -> re-encode sRGB before film dev.
         var filmInputBytes: Data
-        if let cachedPixels = stage1DisplayPixels {
+        var displayW = w
+        var displayH = h
+        var displayJob = job
+        let runDisplayPreFilmSR = superResActive && !geometry
+        if let cachedPixels = stage1DisplayPixels, !runDisplayPreFilmSR {
           filmInputBytes = cachedPixels.data
-        } else if bokehActive {
+        } else if bokehActive || runDisplayPreFilmSR {
           var linearSrc = try LinearFrame(w, h)
           rawBytes.withUnsafeBytes { input in
             if src.is16 {
@@ -413,42 +435,83 @@ enum PhotoBackend {
             }
           }
 
-          let depth: DepthMapData = try measureStage(.depth, "PhotoStage.depth") {
-            try report("depth", 0)
-            let d: DepthMapData
-            if let cached = o.cachedDepthMap {
-              d = cached
-            } else {
-              d = LensBokeh.estimateDepth(
-                frame: linearSrc,
-                isLinearRaw: false,
-                sourceURL: o.sourceURL,
-                sourceProperties: o.sourceProperties,
-                modelsRoot: o.models,
-                interactive: o.interactiveQuality
-              )
-              o.onDepthEstimated?(d)
+          if bokehActive {
+            let depth: DepthMapData = try measureStage(.depth, "PhotoStage.depth") {
+              try report("depth", 0)
+              let d: DepthMapData
+              if let cached = o.cachedDepthMap {
+                d = cached
+              } else {
+                d = LensBokeh.estimateDepth(
+                  frame: linearSrc,
+                  isLinearRaw: false,
+                  sourceURL: o.sourceURL,
+                  sourceProperties: o.sourceProperties,
+                  modelsRoot: o.models,
+                  interactive: o.interactiveQuality
+                )
+                o.onDepthEstimated?(d)
+              }
+              try report("depth", 1)
+              return d
             }
-            try report("depth", 1)
-            return d
-          }
-          resolvedDepth = depth
+            resolvedDepth = depth
 
-          linearSrc = try measureStage(.bokeh, "PhotoStage.bokeh") {
-            try LensBokeh.apply(
-              linearSrc,
-              config: o.bokeh,
-              depth: depth,
-              interactive: o.interactiveQuality,
-              progress: { try report("bokeh", $0) }
-            )
+            linearSrc = try measureStage(.bokeh, "PhotoStage.bokeh") {
+              try LensBokeh.apply(
+                linearSrc,
+                config: o.bokeh,
+                depth: depth,
+                interactive: o.interactiveQuality,
+                progress: { try report("bokeh", $0) }
+              )
+            }
           }
 
-          var encoded = PixelBuffer.fileBackedBitmap(count: w * h * pitch) ?? Data(count: w * h * pitch)
+          if runDisplayPreFilmSR {
+            linearSrc = try measureStage(.superRes, "PhotoStage.super_res") {
+              try SuperRes.apply(
+                linearSrc,
+                config: o.superRes,
+                isLinearSpace: true,
+                interactive: interactive,
+                progress: { try report("super_res", $0) }
+              )
+            }
+            displayW = linearSrc.w
+            displayH = linearSrc.h
+            if displayW != w || displayH != h {
+              f = try LinearFrame(displayW, displayH)
+              if let film {
+                var cleanPost = clean
+                if !cleanPost.lightOn { cleanPost.resetLight() }
+                if !cleanPost.colorOn { cleanPost.resetColor() }
+                cleanPost.edgeID = ""
+                let emptyGrain = try IosBridgeKt.makeGrainSettings(
+                  enabled: false, identifier: "", intensity: 0, format: 0, manualSize: 1, seed: 0)
+                let post = try IosBridgeKt.makePostSettings(
+                  exposureEv: cleanPost.exposure, brightness: Int32(cleanPost.brightness), contrast: Int32(cleanPost.contrast),
+                  temperature: Int32(cleanPost.temperature), tint: Int32(cleanPost.tint), hue: Int32(cleanPost.hue),
+                  saturation: Int32(cleanPost.saturation), vibrance: Int32(cleanPost.vibrance),
+                  highlights: Int32(cleanPost.highlights), shadows: Int32(cleanPost.shadows),
+                  whites: Int32(cleanPost.whites), blacks: Int32(cleanPost.blacks), curve: Int32(cleanPost.curve),
+                  edgeId: "", edgeIntensity: 0, edgePosition: 0, edgeSeed: 0)
+                let root = runtime.assetsRoot
+                displayJob = try runtime.engineLock.withLock {
+                  try IosBridgeKt.prepareJob(
+                    engine: runtime.engine, width: Int32(displayW), height: Int32(displayH), film: film.choice,
+                    intensity: Int32(cleanPost.strength), grain: emptyGrain, post: post,
+                    loadTexture: { path in TextureLoader.load(path: path, root: root) })
+                }
+              }
+            }
+          }
+
+          var encoded = PixelBuffer.fileBackedBitmap(count: displayW * displayH * pitch) ?? Data(count: displayW * displayH * pitch)
           encoded.withUnsafeMutableBytes { out in
             if src.is16 {
               let p = out.bindMemory(to: UInt16.self)
-              for i in 0..<(w * h) {
+              for i in 0..<(displayW * displayH) {
                 p[i * 4] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3]) * 65535.0).rounded()))))
                 p[i * 4 + 1] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 1]) * 65535.0).rounded()))))
                 p[i * 4 + 2] = UInt16(min(65535, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 2]) * 65535.0).rounded()))))
@@ -456,7 +519,7 @@ enum PhotoBackend {
               }
             } else {
               let p = out.bindMemory(to: UInt8.self)
-              for i in 0..<(w * h) {
+              for i in 0..<(displayW * displayH) {
                 p[i * 4] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3]) * 255.0).rounded()))))
                 p[i * 4 + 1] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 1]) * 255.0).rounded()))))
                 p[i * 4 + 2] = UInt8(min(255, max(0, Int((LensBokeh.linearToSRGB(linearSrc.data[i * 3 + 2]) * 255.0).rounded()))))
@@ -467,7 +530,7 @@ enum PhotoBackend {
           filmInputBytes = encoded
 
           // Cache domain-tagged DisplayRGB post-bokeh encoded bytes preserving exact 8/16-bit quantization.
-          if stageCacheActive, !ticket.isCancelled,
+          if stageCacheActive, !ticket.isCancelled, !runDisplayPreFilmSR,
              shouldStoreCheckpoint(stage: .stage1PreFilm, frameBytes: encoded.count),
              let s1Key = makeStage1Key(depth: resolvedDepth) {
             let frozenPixels = FrozenPixelData(
@@ -482,17 +545,18 @@ enum PhotoBackend {
         }
 
         // Stage 3a: Film development into native output color space.
+        let dispBand = max(1, min(96, 262144 / max(1, displayW)))
         try measureStage(.film, "PhotoStage.film") {
           try filmInputBytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
-            for top in stride(from: 0, to: h, by: band) {
-              try report("film", Double(top) / Double(h))
-              let rows = min(band, h - top)
-              let pixels = w * rows
-              let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * w * pitch))
+            for top in stride(from: 0, to: displayH, by: dispBand) {
+              try report("film", Double(top) / Double(displayH))
+              let rows = min(dispBand, displayH - top)
+              let pixels = displayW * rows
+              let ptr = UnsafeMutableRawPointer(mutating: input.baseAddress!.advanced(by: top * displayW * pitch))
               try IosBridgeKt.rawTile(
-                job: job, input: ptr, inputBytes: Int32(pixels * pitch), channels: 4,
+                job: displayJob, input: ptr, inputBytes: Int32(pixels * pitch), channels: 4,
                 linear: false, top: Int32(top), rows: Int32(rows), wide: true, preFilm: false,
-                dest: f.data.advanced(by: top * w * 3), capacity: Int32(pixels * 12))
+                dest: f.data.advanced(by: top * displayW * 3), capacity: Int32(pixels * 12))
             }
           }
         }
@@ -602,12 +666,14 @@ enum PhotoBackend {
       }
     }
 
-    // Stage 4.5: Export-Only AI Super-Resolution (50MP cap, AFTER denoise/film/bokeh/portrait, BEFORE grain & edge).
-    if superResActive {
+    // Stage 4.5 (Cropped export fallback): When geometry/crop is active, run SuperRes on the cropped frame
+    // BEFORE grain & edge so heavily cropped photos benefit from full 2×/4× upscaling within the 50MP cap.
+    if superResActive && geometry {
       f = try measureStage(.superRes, "PhotoStage.super_res") {
         try SuperRes.apply(
           f,
           config: o.superRes,
+          isLinearSpace: false,
           interactive: interactive,
           progress: { try report("super_res", $0) }
         )

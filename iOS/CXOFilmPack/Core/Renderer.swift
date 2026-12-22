@@ -111,6 +111,7 @@ final class QueuedJob: @unchecked Sendable {
     private let runtime: FilmRuntime
     private let film: FilmEntry?
     private let look: Look
+    private let stageContext: StageSourceContext?
     private let input: () throws -> PixelBuffer
     private let completion: (Result<PixelBuffer?, Error>) -> Void
 
@@ -128,6 +129,13 @@ final class QueuedJob: @unchecked Sendable {
     private var grainBuffer: MTLBuffer?
     private var grainPooled = false
 
+    // PR 3: Preview-only Stage 0 (`preFilm` 6-byte/px RGB16) cache state.
+    private var preFilmHitData: FrozenPixelData?
+    private var preFilmHitLease: StageInFlightLease?
+    private var preFilmReservation: StageStoreReservation?
+    private var preFilmStaging: Data?
+    private var preFilmNextCaptureRow = 0
+
     // Phase 1 execution mode tracking (exactly 1 outcome recorded per rendered job).
     private var startedOnGPU = false
     private var fellBackToCPU = false
@@ -140,9 +148,11 @@ final class QueuedJob: @unchecked Sendable {
     private var jobID: ObjectIdentifier { ObjectIdentifier(self) }
 
     init(priority: JobPriority, key: String?, ticket: RenderTicket, runtime: FilmRuntime, film: FilmEntry?, look: Look,
+         stageContext: StageSourceContext? = nil,
          input: @escaping () throws -> PixelBuffer, completion: @escaping (Result<PixelBuffer?, Error>) -> Void) {
         self.priority = priority; self.key = key; self.ticket = ticket
         self.runtime = runtime; self.film = film; self.look = look
+        self.stageContext = stageContext
         self.input = input; self.completion = completion
     }
 
@@ -174,6 +184,7 @@ final class QueuedJob: @unchecked Sendable {
         if let plan {
             attemptMetalSetup(src: src, rawInput: rawInput, plan: plan, traceID: traceID)
         }
+        setupPreFilmStageCache(src: src)
         if rawInput || gpu != nil { chunk = max(1, min(128, MetalOutput.limit / src.width)) }
         let outputBytes = src.width * src.height * 4
         if priority == .export, let bitmap = PixelBuffer.fileBackedBitmap(count: outputBytes) {
@@ -181,6 +192,147 @@ final class QueuedJob: @unchecked Sendable {
         } else {
             out = Data(count: outputBytes)
         }
+    }
+
+    private func setupPreFilmStageCache(src: PixelBuffer) {
+        guard priority == .preview,
+              RenderPerfConfig.enableStageCache,
+              let ctx = stageContext,
+              gpu != nil,
+              parameters != nil,
+              src.width > 0,
+              src.height > 0
+        else { return }
+        let (pixelCount, pxOverflow) = src.width.multipliedReportingOverflow(by: src.height)
+        guard !pxOverflow else { return }
+        let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 6)
+        guard !byteOverflow, expectedBytes > 0 else { return }
+
+        let pipelineID: String
+        let inputToken: String
+        switch src.engineInputRoute {
+        case .cameraRaw:
+            pipelineID = "cameraRaw"
+            inputToken = src.cameraRaw?.cacheURL.lastPathComponent ?? ""
+        case .linearRaw:
+            pipelineID = "linearRaw"
+            inputToken = src.linearRaw?.sourceId ?? ""
+        case .displayRGB:
+            pipelineID = "displayRGB"
+            inputToken = ""
+        }
+        let key = PreFilmKey(
+            source: ctx,
+            width: src.width,
+            height: src.height,
+            pipelineID: pipelineID,
+            inputToken: inputToken,
+            isFloat: src.isFloat,
+            is16: src.is16,
+            bytesPerPixel: src.bytesPerPixel,
+            cacheBacked: src.cacheBacked,
+            filmID: film?.id ?? "",
+            strength: look.strength,
+            lightOn: look.lightOn,
+            exposure: Double(look.exposure),
+            brightness: look.brightness,
+            contrast: look.contrast,
+            highlights: look.highlights,
+            shadows: look.shadows,
+            whites: look.whites,
+            blacks: look.blacks,
+            curve: look.curve,
+            colorOn: look.colorOn,
+            temperature: look.temperature,
+            tint: look.tint,
+            hue: look.hue,
+            saturation: look.saturation,
+            vibrance: look.vibrance
+        ).cacheKey
+
+        if let hit = PipelineStageCache.shared.checkout(key: key) {
+            if case .preFilmRgb16(let frozen) = hit.payload,
+               frozen.width == src.width,
+               frozen.height == src.height,
+               frozen.bytesPerPixel == 6,
+               frozen.data.count == expectedBytes {
+                preFilmHitData = frozen
+                preFilmHitLease = hit.lease
+                return
+            }
+            hit.lease.release()
+        }
+
+        let epoch = PipelineStageCache.shared.currentEpoch
+        if let reservation = PipelineStageCache.shared.reserve(key: key, byteCount: expectedBytes, expectedEpoch: epoch) {
+            preFilmReservation = reservation
+            preFilmStaging = Data(count: expectedBytes)
+            preFilmNextCaptureRow = 0
+        }
+    }
+
+    private func fillMetalPreFilmTile(
+        plan: RenderJob, src: PixelBuffer, inputBase: UnsafeRawPointer, stride: Int,
+        dest: UnsafeMutableRawPointer, top: Int, lines: Int
+    ) throws {
+        let rowBytes = src.width * 6
+        let byteOffset = top * rowBytes
+        let byteCount = lines * rowBytes
+        if let cached = preFilmHitData, byteOffset + byteCount <= cached.data.count {
+            cached.data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(dest, base.advanced(by: byteOffset), byteCount)
+                }
+            }
+            return
+        }
+        try renderRawTileCPU(
+            plan: plan, src: src, inputBase: inputBase, stride: stride,
+            dest: dest, top: top, lines: lines, wide: false, film: true
+        )
+        if preFilmReservation != nil, preFilmStaging != nil {
+            if top == preFilmNextCaptureRow {
+                preFilmStaging?.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress, byteOffset + byteCount <= raw.count else { return }
+                    memcpy(base.advanced(by: byteOffset), dest, byteCount)
+                }
+                preFilmNextCaptureRow = top + lines
+            } else {
+                cancelPreFilmStaging()
+            }
+        }
+    }
+
+    private func commitPreFilmCacheIfComplete() {
+        guard !fellBackToCPU,
+              !ticket.isCancelled,
+              let src = source,
+              let reservation = preFilmReservation,
+              let staging = preFilmStaging,
+              preFilmNextCaptureRow == src.height,
+              staging.count == src.width * src.height * 6 else {
+            cancelPreFilmStaging()
+            return
+        }
+        preFilmReservation = nil
+        preFilmStaging = nil
+        preFilmNextCaptureRow = 0
+        let payload = FrozenPixelData(width: src.width, height: src.height, is16: true, bytesPerPixel: 6, data: staging)
+        PipelineStageCache.shared.commit(reservation, payload: .preFilmRgb16(payload))
+    }
+
+    private func cancelPreFilmStaging() {
+        preFilmReservation?.cancel()
+        preFilmReservation = nil
+        preFilmStaging = nil
+        preFilmNextCaptureRow = 0
+    }
+
+    private func releasePreFilmCache() {
+        cancelPreFilmStaging()
+        preFilmHitLease?.release()
+        preFilmHitLease = nil
+        preFilmHitData = nil
     }
 
     /// Phase 1: Full-coverage eligibility + initialization classification (zero silent returns).
@@ -381,6 +533,7 @@ final class QueuedJob: @unchecked Sendable {
         }
         activeSlot = nil
         fellBackToCPU = true
+        cancelPreFilmStaging()
         os_signpost(.event, log: rawTrace, name: "Metal CPU fallback", signpostID: traceID)
         releaseMetalBuffersOnly()
         let w = src.width
@@ -406,6 +559,7 @@ final class QueuedJob: @unchecked Sendable {
             // Rewind nextRow to the failed flight's startRow and drop to CPU on resume.
             nextRow = min(nextRow, flight.startRow)
             fellBackToCPU = true
+            cancelPreFilmStaging()
             releaseMetalBuffersOnly()
         }
     }
@@ -441,6 +595,7 @@ final class QueuedJob: @unchecked Sendable {
         if let gpu, !gpu.available {
             // Another job triggered a driver-level GPU failure while we were preempted.
             fellBackToCPU = true
+            cancelPreFilmStaging()
             releaseMetalBuffersOnly()
         }
         if src.cameraRaw != nil || src.linearRaw != nil || gpu != nil {
@@ -482,7 +637,8 @@ final class QueuedJob: @unchecked Sendable {
                         if let parameters {
                             ok = try gpu.shade(parameters, first: n, second: w * extra,
                                                grain: grainBuffer, origin: first, to: dest) { slot, ptr in
-                                try render(ptr, nextRow + slot * rows, slot == 0 ? rows : extra, film: true)
+                                try fillMetalPreFilmTile(plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                                                         dest: ptr, top: nextRow + slot * rows, lines: slot == 0 ? rows : extra)
                             }
                         } else {
                             let tPrep = CFAbsoluteTimeGetCurrent()
@@ -504,6 +660,7 @@ final class QueuedJob: @unchecked Sendable {
                             RenderTelemetry.shared.recordFirstTileMismatch()
                         }
                         fellBackToCPU = true
+                        cancelPreFilmStaging()
                         os_signpost(.event, log: rawTrace, name: "Metal CPU fallback", signpostID: traceID)
                         releaseMetalBuffersOnly()
                     }
@@ -557,10 +714,17 @@ final class QueuedJob: @unchecked Sendable {
             let tPrep = CFAbsoluteTimeGetCurrent()
             do {
                 try bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
-                    try renderRawTileCPU(
-                        plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
-                        dest: ptr, top: top, lines: rows, wide: !useFilm, film: useFilm
-                    )
+                    if useFilm {
+                        try fillMetalPreFilmTile(
+                            plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                            dest: ptr, top: top, lines: rows
+                        )
+                    } else {
+                        try renderRawTileCPU(
+                            plan: plan, src: src, inputBase: input.baseAddress!, stride: stride,
+                            dest: ptr, top: top, lines: rows, wide: true, film: false
+                        )
+                    }
                 }
             } catch {
                 gpu.abortFilling(slot: slot)
@@ -779,6 +943,7 @@ final class QueuedJob: @unchecked Sendable {
 
     func takeResult() -> PixelBuffer {
         recordFinalExecutionModeIfNeeded()
+        commitPreFilmCacheIfComplete()
         let result: PixelBuffer
         if plan == nil, let source {
             result = source
@@ -804,6 +969,7 @@ final class QueuedJob: @unchecked Sendable {
     }
 
     func releaseBuffers() {
+        releasePreFilmCache()
         releaseMetalBuffersOnly()
         packed = nil
         source = nil
@@ -869,12 +1035,12 @@ final class RenderQueue: @unchecked Sendable {
     /// Renders `film`+`look` over `input()` and hands the result to `finish`, all on the single worker.
     /// Returns .success(nil) when cancelled or superseded.
     func run<T>(priority: JobPriority, key: String? = nil, runtime: FilmRuntime, film: FilmEntry?, look: Look,
-                options: PhotoOptions? = nil, input: @escaping () throws -> PixelBuffer,
+                options: PhotoOptions? = nil, stageContext: StageSourceContext? = nil, input: @escaping () throws -> PixelBuffer,
                 finish: @escaping (PixelBuffer) throws -> T) async -> Result<T?, Error> {
         let ticket = RenderTicket()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Result<T?, Error>, Never>) in
-                let job = QueuedJob(priority: priority, key: key, ticket: ticket, runtime: runtime, film: film, look: look, input: input) { result in
+                let job = QueuedJob(priority: priority, key: key, ticket: ticket, runtime: runtime, film: film, look: look, stageContext: stageContext, input: input) { result in
                     switch result {
                     case .success(let buffer?):
                         do { continuation.resume(returning: .success(try finish(buffer))) }

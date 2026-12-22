@@ -32,6 +32,11 @@ struct PortraitLegBand {
     float _pad;
 };
 
+struct PortraitFaceSkinAnchor {
+    float4 refLch;         // x = Oklch L_ref, y = C_ref, z = h_ref (rad), w = valid (0 or 1)
+    float4 centerAndSize;  // x = midX, y = midY, z = max(width, 0.04), w = max(height, 0.04)
+};
+
 struct PortraitUniforms {
     uint tileWidth;
     uint tileHeight;
@@ -54,18 +59,106 @@ struct PortraitUniforms {
     float smooth;
     float texture;
     float skinTone;
-    float skinEven;
+    float skinEven;         // Oklch hue unification (0...1)
+    float skinSatEven;      // Oklch luminance-aware saturation unification (0...1)
+    float skinShadowLift;   // Low-frequency skin shadow softening (0...1)
     float skinRosy;
     float eyeBrighten;
     float teethWhiten;
     float lipTint;
     float filterRadiusPx;
     float sigmaColor;
-    float4 refSkinChroma;   // xyz = reference cheek skin RGB, w = valid (0 or 1)
+    float hasLowFreq;       // 1.0 when lowTex/macroTex hold valid filtered passes, else 0.0
+    uint faceAnchorCount;   // Number of per-face skin anchors (including invalid placeholders) in buffer(1)
+    float4 refSkinChroma;   // Fallback Oklch anchor: x = L_ref, y = C_ref, z = h_ref (rad), w = valid (0 or 1)
 };
 
 static inline float luma709(float3 c) {
     return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// ============================================================================
+// Perceptual Oklab / Oklch Color Space Helpers (exact Björn Ottosson matrices)
+// ============================================================================
+static inline float3 srgbToLinear(float3 c) {
+    c = clamp(c, 0.0f, 1.0f);
+    float3 lo = c / 12.92f;
+    float3 hi = pow((c + 0.055f) / 1.055f, float3(2.4f));
+    return select(hi, lo, c <= 0.04045f);
+}
+
+static inline float3 linearToSrgb(float3 c) {
+    c = max(c, float3(0.0f));
+    float3 lo = c * 12.92f;
+    float3 hi = 1.055f * pow(c, float3(1.0f / 2.4f)) - 0.055f;
+    return clamp(select(hi, lo, c <= 0.0031308f), 0.0f, 1.0f);
+}
+
+static inline float3 srgbToOklab(float3 srgb) {
+    float3 lin = srgbToLinear(srgb);
+    float l = 0.4122214708f * lin.r + 0.5363325363f * lin.g + 0.0514459929f * lin.b;
+    float m = 0.2119034982f * lin.r + 0.6806995451f * lin.g + 0.1073969566f * lin.b;
+    float s = 0.0883024619f * lin.r + 0.2817188376f * lin.g + 0.6299787005f * lin.b;
+    float l_ = pow(max(l, 0.0f), 1.0f / 3.0f);
+    float m_ = pow(max(m, 0.0f), 1.0f / 3.0f);
+    float s_ = pow(max(s, 0.0f), 1.0f / 3.0f);
+    return float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_
+    );
+}
+
+static inline float3 oklabToLinear(float3 lab) {
+    float l_ = lab.x + 0.3963377774f * lab.y + 0.2158037573f * lab.z;
+    float m_ = lab.x - 0.1055613458f * lab.y - 0.0638541728f * lab.z;
+    float s_ = lab.x - 0.0894841775f * lab.y - 1.2914855480f * lab.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    return float3(
+         4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s
+    );
+}
+
+static inline float3 oklabToSrgb(float3 lab) {
+    float3 lin = oklabToLinear(lab);
+    if (any(lin < 0.0f) || any(lin > 1.0f)) {
+        // Equal-L, equal-hue chroma binary search into [0, 1] linear sRGB gamut.
+        float lo = 0.0f;
+        float hi = 1.0f;
+        for (int i = 0; i < 8; ++i) {
+            float mid = 0.5f * (lo + hi);
+            float3 cand = oklabToLinear(float3(lab.x, lab.y * mid, lab.z * mid));
+            if (all(cand >= 0.0f) && all(cand <= 1.0f)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lin = oklabToLinear(float3(lab.x, lab.y * lo, lab.z * lo));
+    }
+    return linearToSrgb(lin);
+}
+
+static inline float3 oklabToOklch(float3 lab) {
+    float C = sqrt(lab.y * lab.y + lab.z * lab.z);
+    float h = (C > 1e-5f) ? atan2(lab.z, lab.y) : 0.0f;
+    return float3(lab.x, C, h);
+}
+
+static inline float3 oklchToOklab(float3 lch) {
+    return float3(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z));
+}
+
+static inline float wrapAnglePi(float a) {
+    const float PI = 3.14159265f;
+    const float TWO_PI = 6.28318531f;
+    a = fmod(a + PI, TWO_PI);
+    if (a < 0.0f) { a += TWO_PI; }
+    return a - PI;
 }
 
 // Smooth skin chromaticity weight in YCbCr with relaxed highlight upper bound (fixes y > 0.95 deShine cutoff).
@@ -81,6 +174,67 @@ static inline float skinChromaWeight(float3 rgb) {
     float specRelax = smoothstep(0.72f, 0.92f, y);
     float warmBias = mix(smoothstep(-0.05f, 0.025f, c.r - c.b), 1.0f, specRelax);
     return clamp(wY * wCb * wCr * warmBias, 0.0f, 1.0f);
+}
+
+// Adaptive Oklab/Oklch skin weight anchored to the subject's clean cheek median.
+// strictBody == true uses tighter chromaticity gating so full-body personMask includes neck/arms/legs
+// while cleanly rejecting clothing, hair, and accessories.
+static inline float oklabAdaptiveSkinWeight(float3 srgb, float4 refLch, bool strictBody) {
+    float ycbcrW = skinChromaWeight(srgb);
+    if (refLch.w < 0.5f) {
+        return strictBody ? 0.0f : ycbcrW;
+    }
+    float3 lch = oklabToOklch(srgbToOklab(srgb));
+    float L = lch.x;
+    float C = lch.y;
+    float dh = abs(wrapAnglePi(lch.z - refLch.z));
+    float dC = abs(C - refLch.y);
+    float dL = abs(L - refLch.x);
+
+    if (strictBody) {
+        float wL = smoothstep(0.18f, 0.30f, L) * (1.0f - smoothstep(0.95f, 1.02f, L))
+                 * (1.0f - smoothstep(0.28f, 0.48f, dL));
+        float wH = 1.0f - smoothstep(0.18f, 0.42f, dh);
+        float wC = smoothstep(0.014f, 0.032f, C) * (1.0f - smoothstep(0.055f, 0.115f, dC));
+        return clamp(wL * wH * wC * smoothstep(0.15f, 0.55f, ycbcrW), 0.0f, 1.0f);
+    } else {
+        // Face region: combine perceptual Oklch anchor with YCbCr fallback for cool-lit/shadowed/specular skin.
+        float specRelax = smoothstep(0.76f, 0.94f, L);
+        float wL = smoothstep(0.08f, 0.20f, L);
+        float wH = mix(1.0f - smoothstep(0.32f, 0.72f, dh), 1.0f, specRelax);
+        float wC = mix(1.0f - smoothstep(0.085f, 0.175f, dC), 1.0f, specRelax);
+        float okW = clamp(wL * wH * wC, 0.0f, 1.0f);
+        return max(ycbcrW, okW * 0.92f);
+    }
+}
+
+// Resolve per-person Oklch skin anchor so multi-person portraits with differing skin tones never cross-contaminate.
+// Spatial nearest-face assignment runs across all detected faces first; if the nearest face failed cheek sampling
+// (refLch.w == 0), return that invalid anchor so downstream falls back to local low-frequency reference instead of
+// borrowing another person's skin tone.
+static inline float4 resolveSkinAnchor(
+    float2 uvFull,
+    constant PortraitFaceSkinAnchor *anchors,
+    uint count,
+    float4 fallbackRef
+) {
+    if (count == 0u) { return fallbackRef; }
+    if (count == 1u) { return anchors[0].refLch; }
+    float bestD2 = 1e9f;
+    float4 bestRef = float4(0.0f);
+    for (uint i = 0u; i < count; ++i) {
+        PortraitFaceSkinAnchor a = anchors[i];
+        float dx = (uvFull.x - a.centerAndSize.x) / max(a.centerAndSize.z, 0.04f);
+        float dy = (uvFull.y - a.centerAndSize.y) / max(a.centerAndSize.w, 0.04f);
+        // Downward neck/torso bias keeps each person's neck/shoulders bound to their own face anchor.
+        float dyEff = (dy > 0.0f) ? (dy * 0.55f) : dy;
+        float d2 = dx * dx + dyEff * dyEff;
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            bestRef = a.refLch;
+        }
+    }
+    return bestRef;
 }
 
 static inline float3 sampleLinearRGB(texture2d<float, access::sample> tex, float2 uv) {
@@ -99,7 +253,7 @@ static inline float4 sampleMask(texture2d<float, access::sample> tex, float2 uv)
 kernel void cxoPortraitBlemish(
     texture2d<float, access::sample> srcTex [[texture(0)]],
     texture2d<float, access::sample> maskATex [[texture(1)]], // R: skin
-    texture2d<float, access::sample> maskCTex [[texture(2)]], // R: wrinkles, G: personMask
+    texture2d<float, access::sample> maskCTex [[texture(2)]], // R: wrinkles, G: personMask, B: bodySkinAllow
     texture2d<float, access::write> dstTex [[texture(3)]],
     constant PortraitUniforms &u [[buffer(0)]],
     constant PortraitBlemishSpot *spots [[buffer(1)]],
@@ -177,8 +331,6 @@ kernel void cxoPortraitBlemish(
             float darkRedScore = smoothstep(0.030f, 0.11f, darkDeficit) * smoothstep(0.004f, 0.025f, origRG - bgRG + 0.01f);
 
             // 3D dipole closed-comedone / small bump detection under strong side lighting:
-            // Detect isolated bright cap or dark shadow pocket paired with opposite-polarity neighbor at 0.55r ~ 1.05r,
-            // excluding broad smooth nose-bridge / cheekbone highlights.
             float brightExcess = max(0.0f, origY - bgY);
             float bumpScore = 0.0f;
             if (brightExcess > 0.012f || darkDeficit > 0.014f) {
@@ -225,7 +377,6 @@ kernel void cxoPortraitBlemish(
         if (u.freckles > 0.001f && effSkin > 0.002f) {
             float curY = luma709(color);
             float brownDeficit = max(0.0f, bgY - curY);
-            // Guard against large dark shadows (only target localized small spots with moderate contrast).
             float spotW = smoothstep(0.022f, 0.095f, brownDeficit) * (1.0f - smoothstep(0.28f, 0.45f, brownDeficit));
             float maskFreckle = clamp(spotW * u.freckles * effSkin * 0.92f, 0.0f, 0.92f);
             if (maskFreckle > 0.001f) {
@@ -246,7 +397,6 @@ kernel void cxoPortraitBlemish(
             float shineScore = brightW * max(lowSatW * 0.85f, smoothstep(0.03f, 0.14f, specExcess));
             float amt = clamp(shineScore * u.deShine * skinMask, 0.0f, 0.88f);
             if (amt > 0.001f) {
-                // Target luminance slightly above bg (preserve 3D form, remove greasy peak) + surrounding skin chroma.
                 float targetY = mix(curY, min(curY, bgY + 0.06f), amt * 0.78f);
                 float3 bgChroma = bg / max(bgY, 0.08f);
                 float3 matteSkin = clamp(bgChroma * targetY, 0.0f, 1.0f);
@@ -273,13 +423,12 @@ kernel void cxoPortraitBlemish(
         for (uint i = 0u; i < u.blemishSpotCount; ++i) {
             PortraitBlemishSpot sp = spots[i];
             float2 diff = uvFull - sp.center;
-            diff.y /= max(0.25f, sp.aspect); // isotropic distance in normalized X units
+            diff.y /= max(0.25f, sp.aspect);
             float dist = length(diff);
             if (dist < sp.radius && sp.radius > 1e-4f) {
                 float t = dist / sp.radius;
                 float feather = 1.0f - smoothstep(0.35f, 1.0f, t);
 
-                // Sample 12 points on clean outer ring (1.35r ~ 1.85r) around spot center.
                 float3 ringAcc = float3(0.0f);
                 float ringW = 0.0f;
                 for (int k = 0; k < 12; ++k) {
@@ -293,7 +442,6 @@ kernel void cxoPortraitBlemish(
                     ringW += 1.0f;
                 }
                 float3 patchBase = ringAcc / max(ringW, 1.0f);
-                // Borrow subtle high-frequency texture from a mirrored clean point outside the spot.
                 float2 texSrcFull = clamp(sp.center + float2(sp.radius * 1.65f, 0.0f) + (uvFull - sp.center), float2(0.0f), float2(1.0f));
                 float ty = texSrcFull.y * float(u.fullHeight) - float(u.srcTop);
                 float2 tUV = float2(texSrcFull.x, clamp(ty / float(u.srcHeight), 0.0f, 1.0f));
@@ -312,14 +460,137 @@ kernel void cxoPortraitBlemish(
 }
 
 // ============================================================================
-// Pass 2: Neutral Gray (Dodge & Burn) / Frequency Separation + Skin & Features
+// Pass 2A & 2B: 2-Pass Separable Oklab Edge-Preserving Filter (Zero-Noise 61MP)
+// ============================================================================
+kernel void cxoPortraitSkinFilterH(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> dstLowHTex [[texture(1)]],
+    texture2d<float, access::write> dstMacroHTex [[texture(2)]],
+    constant PortraitUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.tileWidth || gid.y >= u.srcHeight) { return; }
+
+    float2 texel = float2(1.0f / float(u.tileWidth), 1.0f / float(u.srcHeight));
+    float2 uv = float2((float(gid.x) + 0.5f) * texel.x, (float(gid.y) + 0.5f) * texel.y);
+    float3 center = sampleLinearRGB(srcTex, uv);
+    float3 centerLab = srgbToOklab(center);
+
+    float rad = max(1.5f, u.filterRadiusPx);
+    float stepLow = rad / 5.0f;
+    float invSpaceLow = 1.0f / (2.0f * (rad * 0.55f) * (rad * 0.55f));
+    float invLabLow = 1.0f / (2.0f * 0.072f * 0.072f);
+
+    float3 lowAcc = center;
+    float lowWSum = 1.0f;
+    for (int k = -5; k <= 5; ++k) {
+        if (k == 0) { continue; }
+        float dx = float(k) * stepLow;
+        float2 sUV = clamp(uv + float2(dx * texel.x, 0.0f), float2(0.0f), float2(1.0f));
+        float3 sCol = sampleLinearRGB(srcTex, sUV);
+        float3 dLab = srgbToOklab(sCol) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96f * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dx * dx) * invSpaceLow - labDist2 * invLabLow);
+        lowAcc += sCol * w;
+        lowWSum += w;
+    }
+    dstLowHTex.write(float4(lowAcc / max(lowWSum, 1e-5f), 1.0f), gid);
+
+    float macroRad = rad * 2.15f;
+    float stepMacro = macroRad / 6.0f;
+    float invSpaceMacro = 1.0f / (2.0f * (macroRad * 0.58f) * (macroRad * 0.58f));
+    float invLabMacro = 1.0f / (2.0f * 0.135f * 0.135f);
+
+    float3 macroAcc = center;
+    float macroWSum = 1.0f;
+    for (int k = -6; k <= 6; ++k) {
+        if (k == 0) { continue; }
+        float dx = float(k) * stepMacro;
+        float2 sUV = clamp(uv + float2(dx * texel.x, 0.0f), float2(0.0f), float2(1.0f));
+        float3 sCol = sampleLinearRGB(srcTex, sUV);
+        float3 dLab = srgbToOklab(sCol) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96f * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dx * dx) * invSpaceMacro - labDist2 * invLabMacro);
+        macroAcc += sCol * w;
+        macroWSum += w;
+    }
+    dstMacroHTex.write(float4(macroAcc / max(macroWSum, 1e-5f), 1.0f), gid);
+}
+
+kernel void cxoPortraitSkinFilterV(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::sample> lowHTex [[texture(1)]],
+    texture2d<float, access::sample> macroHTex [[texture(2)]],
+    texture2d<float, access::write> dstLowTex [[texture(3)]],
+    texture2d<float, access::write> dstMacroTex [[texture(4)]],
+    constant PortraitUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.tileWidth || gid.y >= u.tileHeight) { return; }
+
+    float2 texel = float2(1.0f / float(u.tileWidth), 1.0f / float(u.srcHeight));
+    float srcY = float((u.tileTop - u.srcTop) + int(gid.y)) + 0.5f;
+    float2 uv = float2((float(gid.x) + 0.5f) * texel.x, srcY * texel.y);
+
+    float3 centerGuide = sampleLinearRGB(srcTex, uv);
+    float3 centerLab = srgbToOklab(centerGuide);
+    float3 centerLowH = sampleLinearRGB(lowHTex, uv);
+    float3 centerMacroH = sampleLinearRGB(macroHTex, uv);
+
+    float rad = max(1.5f, u.filterRadiusPx);
+    float stepLow = rad / 5.0f;
+    float invSpaceLow = 1.0f / (2.0f * (rad * 0.55f) * (rad * 0.55f));
+    float invLabLow = 1.0f / (2.0f * 0.072f * 0.072f);
+
+    float3 lowAcc = centerLowH;
+    float lowWSum = 1.0f;
+    for (int k = -5; k <= 5; ++k) {
+        if (k == 0) { continue; }
+        float dy = float(k) * stepLow;
+        float2 sUV = clamp(uv + float2(0.0f, dy * texel.y), float2(0.0f), float2(1.0f));
+        float3 gCol = sampleLinearRGB(srcTex, sUV);
+        float3 dLab = srgbToOklab(gCol) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96f * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dy * dy) * invSpaceLow - labDist2 * invLabLow);
+        lowAcc += sampleLinearRGB(lowHTex, sUV) * w;
+        lowWSum += w;
+    }
+    dstLowTex.write(float4(lowAcc / max(lowWSum, 1e-5f), 1.0f), gid);
+
+    float macroRad = rad * 2.15f;
+    float stepMacro = macroRad / 6.0f;
+    float invSpaceMacro = 1.0f / (2.0f * (macroRad * 0.58f) * (macroRad * 0.58f));
+    float invLabMacro = 1.0f / (2.0f * 0.135f * 0.135f);
+
+    float3 macroAcc = centerMacroH;
+    float macroWSum = 1.0f;
+    for (int k = -6; k <= 6; ++k) {
+        if (k == 0) { continue; }
+        float dy = float(k) * stepMacro;
+        float2 sUV = clamp(uv + float2(0.0f, dy * texel.y), float2(0.0f), float2(1.0f));
+        float3 gCol = sampleLinearRGB(srcTex, sUV);
+        float3 dLab = srgbToOklab(gCol) - centerLab;
+        float labDist2 = dLab.x * dLab.x + 1.96f * (dLab.y * dLab.y + dLab.z * dLab.z);
+        float w = exp(-(dy * dy) * invSpaceMacro - labDist2 * invLabMacro);
+        macroAcc += sampleLinearRGB(macroHTex, sUV) * w;
+        macroWSum += w;
+    }
+    dstMacroTex.write(float4(macroAcc / max(macroWSum, 1e-5f), 1.0f), gid);
+}
+
+// ============================================================================
+// Pass 2C: Neutral Gray / Frequency Separation + Oklch Hue/Sat Unification + Features
 // ============================================================================
 kernel void cxoPortraitRetouch(
     texture2d<float, access::sample> srcTex [[texture(0)]],
-    texture2d<float, access::sample> maskATex [[texture(1)]], // R: skin, G: darkCircles, B: smileLines, A: eyeIris
-    texture2d<float, access::sample> maskBTex [[texture(2)]], // R: teeth, G: sclera, B: slimGuard, A: lips
-    texture2d<float, access::write> dstTex [[texture(3)]],
+    texture2d<float, access::sample> lowTex [[texture(1)]],
+    texture2d<float, access::sample> macroTex [[texture(2)]],
+    texture2d<float, access::sample> maskATex [[texture(3)]], // R: skin, G: darkCircles, B: smileLines, A: eyeIris
+    texture2d<float, access::sample> maskBTex [[texture(4)]], // R: teeth, G: sclera, B: slimGuard, A: lips
+    texture2d<float, access::sample> maskCTex [[texture(5)]], // R: wrinkles, G: personMask, B: bodySkinAllow
+    texture2d<float, access::write> dstTex [[texture(6)]],
     constant PortraitUniforms &u [[buffer(0)]],
+    constant PortraitFaceSkinAnchor *faceAnchors [[buffer(1)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= u.tileWidth || gid.y >= u.tileHeight) { return; }
@@ -330,12 +601,15 @@ kernel void cxoPortraitRetouch(
 
     float srcY = float((u.tileTop - u.srcTop) + int(gid.y)) + 0.5f;
     float2 srcUV = float2(globalX / float(u.tileWidth), srcY / float(u.srcHeight));
+    float2 tileUV = float2(globalX / float(u.tileWidth), (float(gid.y) + 0.5f) / float(u.tileHeight));
 
     float3 orig = sampleLinearRGB(srcTex, srcUV);
     float4 mA = sampleMask(maskATex, uvFull);
     float4 mB = sampleMask(maskBTex, uvFull);
+    float4 mC = sampleMask(maskCTex, uvFull);
 
     float skinMask = mA.r;
+    float bodySkinAllow = mC.b;
     float darkMask = mA.g;
     float smileMask = mA.b;
     float irisMask = mA.a;
@@ -343,109 +617,116 @@ kernel void cxoPortraitRetouch(
     float scleraMask = mB.g;
     float lipMask = mB.a;
 
-    float anyMask = max(max(skinMask, max(darkMask, smileMask)), max(max(irisMask, lipMask), max(teethMask, scleraMask)));
+    float anyMask = max(max(max(skinMask, bodySkinAllow), max(darkMask, smileMask)),
+                        max(max(irisMask, lipMask), max(teethMask, scleraMask)));
     if (anyMask <= 0.001f) {
         dstTex.write(float4(orig, 1.0f), gid);
         return;
     }
 
-    float skinW = skinChromaWeight(orig);
-    float effSkin = skinMask * skinW;
-    float effDark = darkMask * mix(0.35f, 1.0f, skinW);
-    float effSmile = smileMask * mix(0.35f, 1.0f, skinW);
+    float4 skinRef = resolveSkinAnchor(uvFull, faceAnchors, u.faceAnchorCount, u.refSkinChroma);
+    float faceSkinW = (skinMask > 0.001f) ? (skinMask * oklabAdaptiveSkinWeight(orig, skinRef, false)) : 0.0f;
+    float bodySkinW = (bodySkinAllow > 0.001f) ? (bodySkinAllow * oklabAdaptiveSkinWeight(orig, skinRef, true)) : 0.0f;
+    float effSkin = max(faceSkinW, bodySkinW);
+    float baseSkinW = skinChromaWeight(orig);
+    float effDark = darkMask * mix(0.35f, 1.0f, baseSkinW);
+    float effSmile = smileMask * mix(0.35f, 1.0f, baseSkinW);
 
     float3 color = orig;
     float2 texel = float2(1.0f / float(u.tileWidth), 1.0f / float(u.srcHeight));
-    float rad = max(1.5f, u.filterRadiusPx);
-
-    bool needLowFreq = (effSkin * u.smooth > 0.001f) || (effSkin * u.skinEven > 0.001f) ||
-                       (effDark * u.darkCircles > 0.001f) || (effSmile * u.smileLines > 0.001f);
 
     float3 low = orig;
     float3 macroLow = orig;
-
-    if (needLowFreq) {
-        const float golden = 2.39996323f;
-
-        // Edge-preserving bilateral filter (16 taps) for standard low-freq & regional softening.
-        float invTwoSigmaSpace = 1.0f / (2.0f * rad * rad * 0.32f);
-        float invTwoSigmaColor = 1.0f / max(1e-4f, 2.0f * u.sigmaColor * u.sigmaColor);
-
-        float3 acc = orig;
-        float wSum = 1.0f;
-        for (int i = 1; i <= 16; ++i) {
-            float fi = float(i);
-            float rNorm = sqrt(fi / 16.0f);
-            float angle = fi * golden;
-            float2 dPx = float2(cos(angle), sin(angle)) * (rNorm * rad);
-            float2 sampleUV = clamp(srcUV + dPx * texel, float2(0.0f), float2(1.0f));
-            float3 sCol = sampleLinearRGB(srcTex, sampleUV);
-            float3 diff = sCol - orig;
-            float dist2 = dot(dPx, dPx);
-            float colorDist2 = dot(diff, diff);
-            float w = exp(-dist2 * invTwoSigmaSpace - colorDist2 * invTwoSigmaColor);
-            acc += sCol * w;
-            wSum += w;
-        }
-        low = acc / max(wSum, 1e-5f);
-
-        // Neutral Gray (Dodge & Burn) macro-scale illumination pass (larger radius, wider color tolerance).
-        if ((u.smoothMode == 0u && effSkin * u.smooth > 0.001f) || (effSkin * u.skinEven > 0.001f)) {
-            float macroRad = rad * 1.95f;
-            float invMacroSpace = 1.0f / (2.0f * macroRad * macroRad * 0.38f);
-            float invMacroColor = 1.0f / max(1e-4f, 2.0f * (u.sigmaColor * 1.75f) * (u.sigmaColor * 1.75f));
-            float3 mAcc = orig;
-            float mWSum = 1.0f;
-            for (int i = 1; i <= 16; ++i) {
-                float fi = float(i);
-                float rNorm = sqrt(fi / 16.0f);
-                float angle = fi * golden + 1.1f;
-                float2 dPx = float2(cos(angle), sin(angle)) * (rNorm * macroRad);
-                float2 sampleUV = clamp(srcUV + dPx * texel, float2(0.0f), float2(1.0f));
-                float3 sCol = sampleLinearRGB(srcTex, sampleUV);
-                float3 diff = sCol - orig;
-                float dist2 = dot(dPx, dPx);
-                float colorDist2 = dot(diff, diff);
-                float w = exp(-dist2 * invMacroSpace - colorDist2 * invMacroColor);
-                mAcc += sCol * w;
-                mWSum += w;
-            }
-            macroLow = mAcc / max(mWSum, 1e-5f);
-        }
+    if (u.hasLowFreq > 0.5f) {
+        low = sampleLinearRGB(lowTex, tileUV);
+        macroLow = sampleLinearRGB(macroTex, tileUV);
     }
 
-    // 2A. Skin Smoothing: Neutral Gray (Dodge & Burn) vs Frequency Separation.
+    // 2A. Skin Smoothing: Neutral Gray (Dodge & Burn) vs Frequency Separation (powered by zero-noise separable Oklab filter).
     if (effSkin * u.smooth > 0.001f) {
         float amt = clamp(effSkin * u.smooth, 0.0f, 1.0f);
         if (u.smoothMode == 0u) {
-            // Neutral Gray Dodge & Burn:
-            // Preserve fine pores (orig - low) while evening out medium/large blotchy shading (low - macroLow).
             float3 finePores = orig - low;
             float3 midUneven = low - macroLow;
             float poreKeep = mix(0.62f, 1.0f, clamp(u.texture, 0.0f, 1.0f));
-            // Smooth out uneven tonal bumps without flattening 3D highlights or destroying pores.
-            float3 dodgeBurn = macroLow + midUneven * (1.0f - amt * 0.78f) + finePores * poreKeep;
+            // Intentional gentle quadratic roll-off (0.82 * amt^2) so low slider values stay ultra-natural.
+            float3 dodgeBurn = macroLow + midUneven * (1.0f - amt * 0.82f) + finePores * poreKeep;
             color = mix(color, clamp(dodgeBurn, 0.0f, 1.0f), amt);
         } else {
-            // Frequency Separation: low + high * texture.
             float3 high = orig - low;
             float3 recomposed = low + high * clamp(u.texture, 0.0f, 1.0f);
             color = mix(color, clamp(recomposed, 0.0f, 1.0f), amt);
         }
     }
 
-    // 2B. Skin Even (converge local redness / sallow yellow chromaticity drift toward clean cheek reference).
+    // 2B. Oklch Hue Unification (locks L & C; pulls redness / sallow yellow cast toward clean cheek median hue with natural deadzone).
     if (effSkin * u.skinEven > 0.001f) {
         float amt = clamp(effSkin * u.skinEven, 0.0f, 1.0f);
-        float curY = max(0.05f, luma709(color));
-        float3 targetRef = (u.refSkinChroma.w > 0.5f) ? u.refSkinChroma.rgb : macroLow;
-        float refY = max(0.05f, luma709(targetRef));
-        float3 targetChroma = targetRef / refY;
-        float3 evened = clamp(targetChroma * curY, 0.0f, 1.0f);
-        color = mix(color, evened, amt * 0.58f);
+        float3 lch = oklabToOklch(srgbToOklab(color));
+        float hRef = (skinRef.w > 0.5f)
+            ? skinRef.z
+            : oklabToOklch(srgbToOklab(macroLow)).z;
+        float dh = wrapAnglePi(hRef - lch.z);
+        float absDh = abs(dh);
+        // Preserve tiny ±2° natural warmth variation so skin never turns painted/flat.
+        float excess = max(0.0f, absDh - 0.035f);
+        if (excess > 1e-4f) {
+            float outlierBoost = smoothstep(0.0f, 0.26f, excess);
+            float pull = excess * clamp(amt * (0.48f + 0.44f * outlierBoost), 0.0f, 0.94f);
+            lch.z = lch.z + ((dh >= 0.0f) ? pull : -pull);
+            color = oklabToSrgb(oklchToOklab(lch));
+        }
     }
 
-    // 2C. Skin Rosy (healthy natural warm-rose glow).
+    // 2C. Oklch Luminance-Aware Saturation Unification (locks L & h; tames oversaturated blotches & lifts gray/pale patches).
+    if (effSkin * u.skinSatEven > 0.001f) {
+        float amt = clamp(effSkin * u.skinSatEven, 0.0f, 1.0f);
+        float3 lch = oklabToOklch(srgbToOklab(color));
+        float3 macroLch = oklabToOklch(srgbToOklab(macroLow));
+        float LRef = (skinRef.w > 0.5f) ? skinRef.x : macroLch.x;
+        float CRef = (skinRef.w > 0.5f) ? skinRef.y : macroLch.y;
+        // Natural skin chroma envelope: peaks in midtones, rolls off softly in specular highlights & deep shadows.
+        float lumaEnv = smoothstep(0.16f, 0.44f, lch.x) * (1.0f - 0.65f * smoothstep(0.76f, 0.96f, lch.x));
+        float refEnv = max(0.25f, smoothstep(0.16f, 0.44f, LRef) * (1.0f - 0.65f * smoothstep(0.76f, 0.96f, LRef)));
+        float cTarget = CRef * (lumaEnv / refEnv);
+        float dC = cTarget - lch.y;
+        float absDC = abs(dC);
+        float excessC = max(0.0f, absDC - 0.006f);
+        if (excessC > 1e-4f) {
+            // When boosting chroma on near-gray/pale patches, stabilize undefined hue toward reference cheek hue.
+            if (dC > 0.0f && lch.y < 0.014f && skinRef.w > 0.5f) {
+                float grayW = 1.0f - smoothstep(0.003f, 0.014f, lch.y);
+                lch.z = lch.z + wrapAnglePi(skinRef.z - lch.z) * grayW;
+            }
+            // Pull oversaturated red/orange blotches slightly firmer than pale areas.
+            float rate = (dC < 0.0f) ? 0.80f : 0.62f;
+            float shift = excessC * clamp(amt * rate, 0.0f, 0.88f);
+            lch.y = max(0.0f, lch.y + ((dC >= 0.0f) ? shift : -shift));
+            color = oklabToSrgb(oklchToOklab(lch));
+        }
+    }
+
+    // 2D. Low-Frequency Skin Shadow Softening (lifts harsh facial/neck shadows strictly on macroLow illumination layer).
+    if (effSkin * u.skinShadowLift > 0.001f) {
+        float amt = clamp(effSkin * u.skinShadowLift, 0.0f, 1.0f);
+        float macroL = srgbToOklab(macroLow).x;
+        float refL = (skinRef.w > 0.5f) ? skinRef.x : 0.68f;
+        float shadowDeficit = max(0.0f, refL - macroL);
+        if (shadowDeficit > 0.01f) {
+            float3 lab = srgbToOklab(color);
+            // Protect deep hair/nostril blacks (macroL < 0.16) while softening harsh facial shadows.
+            float shadowGate = smoothstep(0.15f, 0.36f, macroL);
+            float liftL = clamp(shadowDeficit * 0.42f * amt * shadowGate, 0.0f, 0.14f);
+            lab.x = min(0.98f, lab.x + liftL);
+            // Gently keep chroma proportional so lifted shadows stay warm and never turn chalky.
+            float chromaScale = 1.0f - 0.25f * liftL;
+            lab.y *= chromaScale;
+            lab.z *= chromaScale;
+            color = oklabToSrgb(lab);
+        }
+    }
+
+    // 2E. Skin Rosy (healthy natural warm-rose glow).
     if (effSkin * u.skinRosy > 0.001f) {
         float amt = clamp(effSkin * u.skinRosy, 0.0f, 1.0f);
         float y = luma709(color);
@@ -454,7 +735,7 @@ kernel void cxoPortraitRetouch(
         color = clamp(color + rosyShift, 0.0f, 1.0f);
     }
 
-    // 2D. Under-eye dark circles softening (preserves aegyo-sal 3D ridge via feathered maskA.g).
+    // 2F. Under-eye dark circles softening (preserves aegyo-sal 3D ridge via feathered maskA.g).
     if (effDark * u.darkCircles > 0.001f) {
         float amt = clamp(effDark * u.darkCircles, 0.0f, 1.0f);
         float3 high = orig - low;
@@ -465,7 +746,7 @@ kernel void cxoPortraitRetouch(
         color = mix(color, lifted, amt * 0.82f);
     }
 
-    // 2E. Nasolabial smile lines softening.
+    // 2G. Nasolabial smile lines softening.
     if (effSmile * u.smileLines > 0.001f) {
         float amt = clamp(effSmile * u.smileLines, 0.0f, 1.0f);
         float3 high = orig - low;
@@ -475,7 +756,7 @@ kernel void cxoPortraitRetouch(
         color = mix(color, softened + float3(lift), amt * 0.78f);
     }
 
-    // 2F. Skin tone brightening (-1...1).
+    // 2H. Skin tone brightening (-1...1).
     if (effSkin > 0.001f && abs(u.skinTone) > 0.001f) {
         float amt = effSkin * u.skinTone;
         float y = luma709(color);
